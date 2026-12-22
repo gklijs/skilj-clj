@@ -7,6 +7,8 @@
     skilj.migrate-test
     skilj.schema-test
     skilj.projections-test
+    skilj.cron-test
+    skilj.tokens-test
     skilj.integration-test])
 
 (defn run [& _]

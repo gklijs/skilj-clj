@@ -28,15 +28,29 @@ listed here as a gap.
 - Partitioned catch-up of async projections (`:partition-count`), sharing partitions with
   skilj instances.
 - `QueryProjection`, in-process and without access checks.
+- `AuthoriseCommandTrigger`, `DryRunTriggerCommand` and `TriggerCommandBatch`, with the
+  command token's credential, and `DryRunCommand` and `SubmitCommandBatch` in-process,
+  without access checks.
+- `CreateExternalEvent`, `CreateExternalEventBatch` and `CreateDirectEvent`, in-process:
+  the adapter presents its token's credential, redeliveries are recognised by skilj's
+  watermarks and message keys, and `RegisterEventType` reconciles
+  `external_creation_allowed`, `direct_creation_allowed` and `event_read_allowed`.
+- `CreateExternalEventToken`, `CreateDirectCreationToken`, `CreateCommandToken`,
+  `CreateEventReadToken`, `RevokeToken` and `AccessTokenStartsActive`, in-process: with no
+  RoleAccessMapping, they act as an unscoped admin of the context would.
+- `CreateSystemEvent` and `SkipMissedOccurrences`: scheduled event types, with
+  `next_occurrence_after` evaluated as skilj's `jiff-cron` dialect does it (checked against
+  recorded output, `test/skilj/cron_occurrences.tsv`), and `RegisterEventType` reconciling
+  `system_triggered_schedule` and `missed_occurrence_policy` and anchoring
+  `schedule_position` when scheduling is switched on. A scheduler only raises the types its
+  own application declares.
 - The `derive_tags` number rule, checked against recorded serde_json output
   (`test/skilj/serde_numbers.tsv`).
 
 ## Not yet
 
 - **Every wire surface:** GraphQL (and `FederatedSubgraph`), REST, MCP (`AgentToolCall`).
-  With them go `AuthoriseCommandSubmission` and `AuthoriseCommandTrigger`; the token rules
-  (`CreateExternalEventToken`, `CreateDirectCreationToken`, `CreateCommandToken`,
-  `CreateEventReadToken`, `RevokeToken`, `AccessTokenStartsActive`); `FetchEvents`,
+  With them goes `AuthoriseCommandSubmission`; `FetchEvents`,
   `ConsumeEvents`, `AcknowledgeEvents`, `QueryEvents`, `CountEvents`, `InspectEvent`,
   `FetchCommands`, `SearchUsedTags` and `SearchFetchedTags`; and the GraphQL subscriptions
   (`CreateAllEventsSubscription`, `CreateEventTypeSubscription`,
@@ -52,14 +66,10 @@ listed here as a gap.
   declares any of these, and to change such a registration.
 - **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`)
   and **payload limits** (`SetPayloadLimits`).
-- **Event creation other than by a command:** `CreateExternalEvent`,
-  `CreateExternalEventBatch`, `CreateDirectEvent`, `CreateSystemEvent`,
-  `SkipMissedOccurrences`.
 - **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), retraction and doubt,
   **command approval** (`SetCommandApprovalPolicy` through `ExpireCommandProposals`),
   **deadlines** (`ScheduleDeadline` through `RetryDeadline`), cross-context routes and
-  parked deliveries, dry runs and command batches (`DryRunCommand`, `DryRunTriggerCommand`,
-  `SubmitCommandBatch`, `TriggerCommandBatch`), upcasting.
+  parked deliveries, upcasting.
 - **Bounded context administration** beyond creating the contexts an application declares:
   `ListBoundedContexts`, `ArchiveBoundedContext`, `DeleteBoundedContext` and templating.
 - A projection's owner tag key and required capability are stored, not enforced.
@@ -68,3 +78,6 @@ listed here as a gap.
 
 - A bare `-0` in a payload is read as `0`, where the spec says `-0.0`. skilj-clj never
   writes a bare `-0`, so only a hand-written JSON payload could reach it.
+- Recorded idempotency keys, of commands and of external messages, aren't deleted after
+  `config.idempotency_key_retention`. A skilj instance on the same database deletes them; on
+  its own, skilj-clj recognises a redelivery for as long as the database keeps the record.

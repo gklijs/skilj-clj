@@ -9,7 +9,9 @@
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
+            [skilj.cron :as cron]
             [skilj.db :as db]
+            [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.projections :as projections]
             [skilj.query :as q]
@@ -150,19 +152,58 @@
                                 (conj name)))
             true)))))
 
+(def missed-occurrence-policies
+  "A scheduled event type's missed occurrence policy, as skilj stores it."
+  {:replay-backlog "replay_backlog" :fire-once "fire_once" :skip "skip"})
+
+(defn- check-schedule! [{:keys [name schedule missed-occurrence-policy scheduled-payload]}]
+  (let [refuse (fn [msg] (throw (ex-info (str "event type " name " " msg)
+                                         {:skilj/error :invalid-registration :name name})))]
+    (cond
+      (some? schedule)
+      (do (when-not (cron/valid? schedule)
+            (refuse (str "has a :schedule that isn't a valid cron expression: " (pr-str schedule))))
+          (when-not (missed-occurrence-policies missed-occurrence-policy)
+            (refuse (str "is scheduled, so it needs a :missed-occurrence-policy, one of "
+                         (vec (keys missed-occurrence-policies)))))
+          (when-not (fn? scheduled-payload)
+            (refuse "is scheduled, so it needs a :scheduled-payload function")))
+      (or missed-occurrence-policy scheduled-payload)
+      (refuse "has a :missed-occurrence-policy or :scheduled-payload but no :schedule"))))
+
 (defn register-event-type!
   "Upserts an event type. `{:name :schema :tag-mappings [] :owner-tag-key
-  nil}`. A new type takes no external, direct or system-triggered creation,
-  and no event reads; this port doesn't change those flags on an existing
-  one. Returns true when it wrote anything."
-  [tx context definition app-version]
-  (if (db/query-one tx [(str "SELECT 1 FROM " (db/schema-ident context) ".event_types WHERE name = ?")
-                        (:name definition)])
-    (register-type! tx context "event_types" "event type" definition {} app-version)
-    (register-type! tx context "event_types" "event type" definition
-                    {"external_creation_allowed" false "direct_creation_allowed" false
-                     "system_triggered_allowed" false "event_read_allowed" false}
-                    app-version)))
+  nil}`, with the ways its events may be created and read -
+  `:external-creation-allowed`, `:direct-creation-allowed` and
+  `:event-read-allowed` (each false unless declared) - and for a scheduled
+  type `:schedule` (a cron expression, see `skilj.cron`),
+  `:missed-occurrence-policy` (`:replay-backlog`, `:fire-once` or `:skip`)
+  and `:scheduled-payload`.
+
+  Like everything else in the declaration, these are reconciled on every
+  registration, as skilj does it: a type declared without a schedule has
+  scheduling switched off, one declared without `:external-creation-allowed`
+  takes no external events. Switching scheduling on (a new scheduled type
+  included) sets the schedule position to now, so the occurrences before it
+  never fire; nothing else moves the position or the last firing. Returns
+  true when it wrote anything."
+  [tx context {:keys [schedule missed-occurrence-policy] :as definition} app-version]
+  (check-schedule! definition)
+  (let [s (db/schema-ident context)
+        existing (db/query-one tx [(str "SELECT system_triggered_allowed FROM " s
+                                        ".event_types WHERE name = ? FOR UPDATE")
+                                   (:name definition)])
+        declared {"external_creation_allowed" (boolean (:external-creation-allowed definition))
+                  "direct_creation_allowed" (boolean (:direct-creation-allowed definition))
+                  "event_read_allowed" (boolean (:event-read-allowed definition))
+                  "system_triggered_allowed" (some? schedule)
+                  "system_triggered_schedule" schedule
+                  "missed_occurrence_policy" (missed-occurrence-policies missed-occurrence-policy)}
+        wrote (register-type! tx context "event_types" "event type" definition declared app-version)]
+    (when (and wrote schedule (not (:system_triggered_allowed existing)))
+      (db/execute! tx [(str "UPDATE " s ".event_types SET schedule_position = ? WHERE name = ?")
+                       (ids/now) (:name definition)]))
+    wrote))
 
 (defn register-command-type!
   "Upserts a command type. `{:name :schema :tag-mappings [] :owner-tag-key

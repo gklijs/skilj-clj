@@ -10,6 +10,8 @@
             [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.projections :as projections]
+            [skilj.scheduler]
+            [skilj.tokens]
             [wallet.core :as wallet]))
 
 (def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
@@ -626,3 +628,562 @@
     (is (= :invalid-registration
            (error-of #(start {"wallet" (with-projections [(activity (state-schema "count") #{"Deposited"}
                                                                     :partition-count 0)])}))))))
+
+;; --- scheduled event types ----------------------------------------------------
+
+(def ^:private tick-schema
+  {"type" "object" "properties" {"zone" {"type" "string"}} "required" ["zone"]})
+
+(defn- clock
+  "A context with an hourly scheduled event type, Ticked, and a sync
+  projection counting its events."
+  [policy & {:keys [schedule payload] :or {schedule "0 0 * * * *"}}]
+  {:event-types [(cond-> {:name "Ticked" :schema tick-schema
+                          :tag-mappings [{:key "zone" :field "zone"}]}
+                   schedule (assoc :schedule schedule :missed-occurrence-policy policy
+                                   :scheduled-payload (or payload (fn [_] {:zone "eu"}))))]
+   :projections [{:name "Ticks" :sync true
+                  :schema {"type" "object" "properties" {"count" {"type" "integer"}}}
+                  :consumes #{"Ticked"} :initial {:count 0}
+                  :project (fn [state _] (update state :count inc))}]})
+
+(defn- at [s] (java.time.Instant/parse s))
+
+(defn- schedule-row [app]
+  (let [row (first (q app "SELECT system_triggered_allowed, system_triggered_schedule,
+                           missed_occurrence_policy, schedule_position, last_fired_at
+                           FROM bc_clock.event_types WHERE name = 'Ticked'"))]
+    (-> row
+        (update :schedule_position #(some-> % db/->instant str))
+        (update :last_fired_at #(some-> % db/->instant str)))))
+
+(defn- set-position! [app instant]
+  (db/execute! (:ds app) ["UPDATE bc_clock.event_types SET schedule_position = ? WHERE name = 'Ticked'"
+                          (java.time.OffsetDateTime/ofInstant (at instant) java.time.ZoneOffset/UTC)]))
+
+(deftest registering-a-schedule-anchors-its-position
+  (when-db
+    (let [before (java.time.Instant/now)
+          app (start {"clock" (clock :replay-backlog)} :background? false)]
+      (try
+        (let [row (schedule-row app)]
+          (is (= {:system_triggered_allowed true :system_triggered_schedule "0 0 * * * *"
+                  :missed_occurrence_policy "replay_backlog" :last_fired_at nil}
+                 (dissoc row :schedule_position)))
+          (is (not (.isBefore (at (:schedule_position row)) (.truncatedTo before java.time.temporal.ChronoUnit/MICROS)))))
+        (testing "registering again leaves the position where the scheduler left it"
+          (set-position! app "2026-01-01T00:00:00Z")
+          (skilj/stop! app)
+          (let [again (start {"clock" (clock :fire-once)} :background? false)]
+            (try
+              (is (= {:system_triggered_allowed true :system_triggered_schedule "0 0 * * * *"
+                      :missed_occurrence_policy "fire_once" :last_fired_at nil
+                      :schedule_position "2026-01-01T00:00:00Z"}
+                     (schedule-row again)))
+              (finally (skilj/stop! again)))))
+        (testing "declared without a schedule, scheduling is switched off; switched on again, re-anchored"
+          (let [off (start {"clock" (clock nil :schedule nil)} :background? false)]
+            (is (= {:system_triggered_allowed false :system_triggered_schedule nil
+                    :missed_occurrence_policy nil :last_fired_at nil
+                    :schedule_position "2026-01-01T00:00:00Z"}
+                   (schedule-row off)))
+            (skilj/stop! off))
+          (let [on (start {"clock" (clock :skip)} :background? false)]
+            (try
+              (is (.isAfter (at (:schedule_position (schedule-row on))) (at "2026-12-01T00:00:00Z")))
+              (finally (skilj/stop! on)))))
+        (finally (skilj/stop! app))))))
+
+(deftest replay-backlog-fires-every-missed-occurrence
+  (when-db
+    (let [app (start {"clock" (clock :replay-backlog)} :background? false)]
+      (try
+        (set-position! app "2026-01-01T00:00:00Z")
+        (let [written (skilj/run-scheduler! app (at "2026-01-01T03:30:00Z"))]
+          (is (= [0 1 2] (map :sequence written)))
+          (is (= {:system_triggered_allowed true :system_triggered_schedule "0 0 * * * *"
+                  :missed_occurrence_policy "replay_backlog"
+                  :schedule_position "2026-01-01T03:00:00Z" :last_fired_at "2026-01-01T03:00:00Z"}
+                 (schedule-row app)))
+          (testing "rows as skilj writes them"
+            (let [rows (q app "SELECT *, tags::text AS t FROM bc_clock.events ORDER BY sequence")]
+              (is (= ["system_triggered"] (distinct (map :origin_kind rows))))
+              (is (= ["system"] (distinct (map :metadata_client_id rows))))
+              (is (= [nil] (distinct (map :metadata_causation_id rows))))
+              (is (every? #(re-matches #"[0-9a-f]{32}" %) (map :metadata_correlation_id rows)))
+              (is (= 3 (count (distinct (map :metadata_correlation_id rows)))) "every occurrence is a root")
+              (is (= ["Ticked"] (distinct (map :metadata_type rows))))
+              (is (= [1] (distinct (map :metadata_version rows))))
+              (is (= ["{\"zone\":\"eu\"}"] (distinct (map :payload rows))))
+              (is (= [[{"key" "zone" "value" "eu"}]] (distinct (map #(json/read-str (:t %)) rows))))
+              (is (= [(at "2026-01-01T03:30:00Z")] (distinct (map #(db/->instant (:metadata_created_at %)) rows)))
+                  "created_at is the write's clock, not the occurrence")
+              (is (nil? (:origin_command_id (first rows))))))
+          (is (= {:count 3} (:state (skilj/projection app "clock" "Ticks"))) "sync projections fold them"))
+        (testing "nothing more is due"
+          (is (= [] (skilj/run-scheduler! app (at "2026-01-01T03:59:59Z")))))
+        (testing "the next occurrence fires once it is due"
+          (is (= [3] (map :sequence (skilj/run-scheduler! app (at "2026-01-01T04:00:00Z"))))))
+        (finally (skilj/stop! app))))))
+
+(deftest fire-once-collapses-a-backlog-into-its-last-occurrence
+  (when-db
+    (let [app (start {"clock" (clock :fire-once)} :background? false)]
+      (try
+        (set-position! app "2026-01-01T00:00:00Z")
+        (is (= [0] (map :sequence (skilj/run-scheduler! app (at "2026-01-01T05:10:00Z")))))
+        (is (= "2026-01-01T05:00:00Z" (:schedule_position (schedule-row app))))
+        (is (= "2026-01-01T05:00:00Z" (:last_fired_at (schedule-row app))))
+        (is (= [] (skilj/run-scheduler! app (at "2026-01-01T05:59:00Z"))))
+        (finally (skilj/stop! app))))))
+
+(deftest skip-closes-a-gap-without-firing
+  (when-db
+    (let [app (start {"clock" (clock :skip)} :background? false)]
+      (try
+        (set-position! app "2026-01-01T00:00:00Z")
+        (testing "a backlog of more than one occurrence is a gap"
+          (is (= [] (skilj/run-scheduler! app (at "2026-01-01T05:10:00Z"))))
+          (is (= "2026-01-01T05:10:00Z" (:schedule_position (schedule-row app))))
+          (is (nil? (:last_fired_at (schedule-row app)))))
+        (testing "with no gap, the next occurrence fires"
+          (is (= [0] (map :sequence (skilj/run-scheduler! app (at "2026-01-01T06:00:01Z")))))
+          (is (= "2026-01-01T06:00:00Z" (:last_fired_at (schedule-row app)))))
+        (testing "one missed occurrence with nothing later due isn't a gap"
+          (is (= [1] (map :sequence (skilj/run-scheduler! app (at "2026-01-01T07:59:00Z"))))))
+        (finally (skilj/stop! app))))))
+
+(deftest an-occurrence-fires-once-across-instances
+  (when-db
+    (let [a (start {"clock" (clock :replay-backlog)} :background? false)
+          b (start {"clock" (clock :replay-backlog)} :background? false)
+          definition (first (:event-types (clock :replay-backlog)))
+          sync {"Ticks" (first (:projections (clock :replay-backlog)))}]
+      (try
+        (set-position! a "2026-01-01T00:00:00Z")
+        (let [opts {:now (at "2026-01-01T01:00:30Z") :sync-projections sync}
+              results (pmap (fn [app] (skilj.scheduler/fire! (:ds app) "clock" definition
+                                                            (at "2026-01-01T01:00:00Z") opts))
+                            [a b a b])]
+          (is (= 1 (count (remove nil? results))))
+          (is (= 1 (count (q a "SELECT 1 FROM bc_clock.events")))))
+        (testing "an occurrence that isn't due yet, or isn't one, doesn't fire"
+          (is (nil? (skilj.scheduler/fire! (:ds a) "clock" definition (at "2026-01-01T02:00:00Z")
+                                           {:now (at "2026-01-01T01:59:59Z") :sync-projections sync}))))
+        (finally (skilj/stop! a) (skilj/stop! b))))))
+
+(deftest a-failing-scheduled-payload-holds-the-occurrence-back
+  (when-db
+    (let [bad (atom true)
+          app (start {"clock" (clock :replay-backlog
+                                     :payload (fn [_] (if @bad {:zone 7} {:zone "eu"})))}
+                     :background? false)]
+      (try
+        (set-position! app "2026-01-01T00:00:00Z")
+        (is (= :invalid-event-payload (error-of #(skilj/run-scheduler! app (at "2026-01-01T02:30:00Z")))))
+        (is (= "2026-01-01T00:00:00Z" (:schedule_position (schedule-row app))))
+        (is (= 0 (count (q app "SELECT 1 FROM bc_clock.events"))))
+        (reset! bad false)
+        (is (= [0 1] (map :sequence (skilj/run-scheduler! app (at "2026-01-01T02:30:00Z")))))
+        (finally (skilj/stop! app))))))
+
+(deftest the-worker-raises-scheduled-event-types
+  (when-db
+    (let [app (start {"clock" (clock :replay-backlog :schedule "* * * * * *")} :scheduler-interval-ms 100)]
+      (try
+        (Thread/sleep 2500)
+        (is (<= 1 (count (q app "SELECT 1 FROM bc_clock.events"))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-schedule-must-be-complete-and-valid
+  (when-db
+    (is (= :invalid-registration
+           (error-of #(start {"clock" (update-in (clock :skip) [:event-types 0] dissoc :missed-occurrence-policy)}))))
+    (is (= :invalid-registration
+           (error-of #(start {"clock" (update-in (clock :skip) [:event-types 0] dissoc :scheduled-payload)}))))
+    (is (= :invalid-registration (error-of #(start {"clock" (clock :skip :schedule "0 0 3 * *")}))))
+    (is (= :invalid-registration (error-of #(start {"clock" (clock :sometimes)}))))))
+
+;; --- access tokens ------------------------------------------------------------
+
+(deftest tokens-are-minted-and-revoked-in-skiljs-rows
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)]
+      (try
+        (let [t (skilj/create-external-event-token! app "wallet" "Deposited" {:scope "w1"})
+              row (first (q app "SELECT * FROM bc_wallet.access_tokens WHERE id = ?" (:id t)))]
+          (is (re-matches #"[0-9a-f]{32}" (:id t)))
+          (is (re-matches #"[0-9a-f]{64}" (:secret t)))
+          (is (= (str (:id t) "." (:secret t)) (:credential t)))
+          (is (= {:kind "external_event" :status "active" :event_type_name "Deposited"
+                  :command_type_name nil :scope "w1" :start_from "beginning" :revoked_at nil
+                  :start_at_sequence nil :start_at_time nil}
+                 (select-keys row [:kind :status :event_type_name :command_type_name :scope :start_from
+                                   :revoked_at :start_at_sequence :start_at_time])))
+          (is (= (skilj.tokens/hash-secret (:secret t)) (:secret row)) "only the hash is stored")
+          (is (= [{:bounded_context "wallet"}]
+                 (q app "SELECT bounded_context FROM access_token_index WHERE id = ?" (:id t))))
+          (is (= (dissoc t :secret :credential) (skilj/token app (:id t))))
+          (testing "the credential authenticates; a wrong secret doesn't"
+            (is (= (:id t) (:id (skilj.tokens/authenticate (:ds app) (:credential t)))))
+            (is (nil? (skilj.tokens/authenticate (:ds app) (str (:id t) "." (apply str (repeat 64 "0"))))))
+            (is (nil? (skilj.tokens/authenticate (:ds app) (:id t)))))
+          (testing "every kind"
+            (let [d (skilj/create-direct-creation-token! app "wallet" "Withdrawn")
+                  c (skilj/create-command-token! app "wallet" "Withdraw")
+                  r (skilj/create-event-read-token! app "wallet" "Deposited"
+                                                    {:start-from :at-sequence :start-at-sequence 5})]
+              (is (= [:external-event :direct-creation :command :event-read]
+                     (map :kind (skilj/tokens app "wallet"))))
+              (is (= "Withdraw" (:command-type (skilj/token app (:id c)))))
+              (is (nil? (:scope (skilj/token app (:id d)))))
+              (is (= {:start-from :at-sequence :start-at-sequence 5 :start-at-time nil}
+                     (select-keys (skilj/token app (:id r)) [:start-from :start-at-sequence :start-at-time])))))
+          (testing "revoked once"
+            (let [revoked (skilj/revoke-token! app (:id t))]
+              (is (= :revoked (:status revoked)))
+              (is (some? (:revoked-at revoked)))
+              (is (= revoked (skilj/token app (:id t))))
+              (is (= :revoked (:status (skilj.tokens/authenticate (:ds app) (:credential t))))))
+            (is (= :token-not-active (error-of #(skilj/revoke-token! app (:id t)))))
+            (is (= :unknown-token (error-of #(skilj/revoke-token! app "nope"))))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-token-needs-a-registered-type-and-a-coherent-start
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)]
+      (try
+        (is (= :unregistered-event-type (error-of #(skilj/create-external-event-token! app "wallet" "Nope"))))
+        (is (= :unregistered-command-type (error-of #(skilj/create-command-token! app "wallet" "Deposited"))))
+        (is (= :unknown-bounded-context (error-of #(skilj/create-command-token! app "nowhere" "Withdraw"))))
+        (is (= :start-at-sequence-mismatch
+               (error-of #(skilj/create-event-read-token! app "wallet" "Deposited" {:start-from :at-sequence}))))
+        (is (= :start-at-time-mismatch
+               (error-of #(skilj/create-event-read-token! app "wallet" "Deposited"
+                                                          {:start-from :at-time :start-at-sequence 1}))))
+        (is (= :start-at-value-not-allowed
+               (error-of #(skilj/create-event-read-token! app "wallet" "Deposited" {:start-at-sequence 1}))))
+        (is (= :start-at-value-not-allowed
+               (error-of #(skilj/create-command-token! app "wallet" "Withdraw" {:start-from :latest}))))
+        (is (empty? (skilj/tokens app "wallet")) "nothing refused is written")
+        (finally (skilj/stop! app))))))
+
+;; --- events created by adapters -----------------------------------------------
+
+(defn- sensors
+  "A context whose Reading events adapters create, owned by their sensor, and
+  a sync projection counting them per sensor. Calibrated takes neither kind."
+  [& {:keys [external direct] :or {external true direct true}}]
+  {:event-types [{:name "Reading"
+                  :schema {"type" "object" "properties" {"sensor_id" {"type" "string"}
+                                                          "value" {"type" "number"}}
+                           "required" ["sensor_id" "value"]}
+                  :tag-mappings [{:key "sensor" :field "sensor_id"}]
+                  :owner-tag-key "sensor"
+                  :external-creation-allowed external
+                  :direct-creation-allowed direct}
+                 {:name "Calibrated" :schema {"type" "object"}}]
+   :projections [{:name "Readings" :sync true
+                  :schema {"type" "object" "properties" {"count" {"type" "integer"}}}
+                  :consumes #{"Reading"} :initial {:count 0}
+                  :keys (fn [e] [(-> e :payload :sensor_id)])
+                  :project (fn [state _] (update state :count inc))}]})
+
+(defn- reading [sensor value & {:as more}]
+  (merge {:payload {:sensor_id sensor :value value}
+          :source-content (str "{\"s\":\"" sensor "\",\"v\":" value "}")}
+         more))
+
+(defn- event-count [app] (count (q app "SELECT 1 FROM bc_sensors.events")))
+
+(deftest an-external-event-is-written-as-skilj-writes-it
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false)]
+      (try
+        (let [t (skilj/create-external-event-token! app "sensors" "Reading")
+              {:keys [outcome event]} (skilj/submit-external-event!
+                                       app (:credential t)
+                                       (reading "s1" 21.5 :source-context "topic-a:0:17" :causation-id "msg-17"))
+              row (first (q app "SELECT * FROM bc_sensors.events"))]
+          (is (= :created outcome))
+          (is (= 0 (:sequence event)))
+          (is (= {:kind "external_triggered" :source-content "{\"s\":\"s1\",\"v\":21.5}"
+                  :source-context "topic-a:0:17"}
+                 (:origin event)))
+          (is (= {:origin_kind "external_triggered" :metadata_client_id (:id t) :metadata_causation_id "msg-17"
+                  :origin_source_content "{\"s\":\"s1\",\"v\":21.5}" :origin_source_context "topic-a:0:17"
+                  :payload "{\"sensor_id\":\"s1\",\"value\":21.5}" :metadata_type "Reading" :origin_command_id nil}
+                 (select-keys row [:origin_kind :metadata_client_id :metadata_causation_id :origin_source_content
+                                   :origin_source_context :payload :metadata_type :origin_command_id])))
+          (is (re-matches #"[0-9a-f]{32}" (:metadata_correlation_id row)))
+          (is (= (:origin event) (:origin (first (skilj/events app "sensors")))) "read back the same")
+          (is (= {:count 1} (:state (skilj/projection app "sensors" "Readings" "s1"))) "sync projections fold it"))
+        (finally (skilj/stop! app))))))
+
+(deftest a-watermark-recognises-redeliveries-per-adapter-and-partition
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false)]
+      (try
+        (let [{a :credential a-id :id} (skilj/create-external-event-token! app "sensors" "Reading")
+              {b :credential} (skilj/create-external-event-token! app "sensors" "Reading")
+              send (fn [cred partition n]
+                     (skilj/submit-external-event! app cred (reading "s1" n :dedupe {:partition-key partition :sequence n})))]
+          (is (= :created (:outcome (send a "p0" 5))))
+          (is (= {:outcome :redelivered :sequence nil} (send a "p0" 5)))
+          (is (= {:outcome :redelivered :sequence nil} (send a "p0" 4)))
+          (is (= :created (:outcome (send a "p0" 6))))
+          (is (= :created (:outcome (send a "p1" 1))) "another partition has its own watermark")
+          (is (= :created (:outcome (send b "p0" 1))) "another adapter has its own watermark")
+          (is (= 4 (event-count app)))
+          (is (= [{:partition_key "p0" :last_sequence 6} {:partition_key "p1" :last_sequence 1}]
+                 (q app "SELECT partition_key, last_sequence FROM bc_sensors.external_message_cursors
+                         WHERE adapter_id = ? ORDER BY partition_key" a-id))))
+        (finally (skilj/stop! app))))))
+
+(deftest an-idempotency-key-recognises-a-redelivery-in-any-order
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false)]
+      (try
+        (let [{c :credential id :id} (skilj/create-external-event-token! app "sensors" "Reading")
+              send (fn [k] (skilj/submit-external-event! app c (reading "s1" 1 :idempotency-key k)))]
+          (is (= :created (:outcome (send "m1"))))
+          (is (= :created (:outcome (send "m2"))))
+          (is (= {:outcome :redelivered :sequence 0} (send "m1")) "the key's record names its event")
+          (is (= 2 (event-count app)))
+          (is (= [{:message_key "m1" :event_sequence 0} {:message_key "m2" :event_sequence 1}]
+                 (q app "SELECT message_key, event_sequence FROM bc_sensors.external_message_keys
+                         WHERE adapter_id = ? ORDER BY message_key" id))))
+        (finally (skilj/stop! app))))))
+
+(deftest adapters-are-refused-what-the-spec-refuses
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false)]
+      (try
+        (let [ext (skilj/create-external-event-token! app "sensors" "Reading")
+              scoped (skilj/create-external-event-token! app "sensors" "Reading" {:scope "s1"})
+              direct (skilj/create-direct-creation-token! app "sensors" "Reading")
+              calibrated (skilj/create-external-event-token! app "sensors" "Calibrated")
+              revoked (skilj/create-external-event-token! app "sensors" "Reading")
+              submit #(skilj/submit-external-event! app (:credential %1) %2)]
+          (skilj/revoke-token! app (:id revoked))
+          (is (= :invalid-credential (error-of #(skilj/submit-external-event! app "nope.nope" (reading "s1" 1)))))
+          (is (= :invalid-credential
+                 (error-of #(skilj/submit-external-event! app (str (:id ext) ".wrong") (reading "s1" 1)))))
+          (is (= :wrong-token-kind (error-of #(submit direct (reading "s1" 1)))))
+          (is (= :wrong-token-kind (error-of #(skilj/create-direct-event! app (:credential ext) (reading "s1" 1)))))
+          (is (= :token-not-active (error-of #(submit revoked (reading "s1" 1)))))
+          (is (= :external-creation-not-allowed (error-of #(submit calibrated {:payload {} :source-content ""}))))
+          (is (= :invalid-event-payload (error-of #(submit ext (reading "s1" "warm")))))
+          (is (= :invalid-request (error-of #(submit ext {:payload {:sensor_id "s1" :value 1}}))))
+          (is (= :correlation-id-too-long
+                 (error-of #(submit ext (reading "s1" 1 :correlation-id (apply str (repeat 201 "x")))))))
+          (is (= :grant-scope-mismatch (error-of #(submit scoped (reading "s2" 1)))))
+          (is (= :malformed-dedupe
+                 (error-of #(submit ext (reading "s1" 1 :idempotency-key "k" :dedupe {:partition-key "p" :sequence 1})))))
+          (is (= :malformed-dedupe (error-of #(submit ext (reading "s1" 1 :dedupe {:partition-key "p"})))))
+          (is (= 0 (event-count app)) "nothing refused is written")
+          (is (= -1 (skilj/latest-sequence app "sensors")) "and no sequence is used")
+          (testing "a scoped token creates its own owner's events; 200 characters is fine"
+            (is (= :created (:outcome (submit scoped (reading "s1" 1 :correlation-id (apply str (repeat 200 "é"))))))))
+          (testing "switched off at the next registration"
+            (skilj/stop! app)
+            (let [off (start {"sensors" (sensors :external false)} :background? false)]
+              (try
+                (is (= :external-creation-not-allowed
+                       (error-of #(skilj/submit-external-event! off (:credential ext) (reading "s1" 1)))))
+                (finally (skilj/stop! off))))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-direct-event-is-written-as-skilj-writes-it
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false)]
+      (try
+        (let [t (skilj/create-direct-creation-token! app "sensors" "Reading")
+              {:keys [outcome event]} (skilj/create-direct-event! app (:credential t)
+                                                                  {:payload {:sensor_id "s1" :value 3}
+                                                                   :correlation-id "flow-1" :causation-id ""})
+              row (first (q app "SELECT * FROM bc_sensors.events"))]
+          (is (= :created outcome))
+          (is (= {:kind "directly_created"} (:origin event)))
+          (is (= {:origin_kind "directly_created" :metadata_client_id (:id t) :metadata_correlation_id "flow-1"
+                  :metadata_causation_id nil :origin_source_content nil}
+                 (select-keys row [:origin_kind :metadata_client_id :metadata_correlation_id
+                                   :metadata_causation_id :origin_source_content])))
+          (is (re-matches #"[0-9a-f]{32}"
+                          (get-in (skilj/create-direct-event! app (:credential t)
+                                                              {:payload {:sensor_id "s1" :value 4} :correlation-id ""})
+                                  [:event :metadata :correlation-id]))
+              "an empty correlation id is none, so one is generated")
+          (is (= {:count 2} (:state (skilj/projection app "sensors" "Readings" "s1"))))
+          (skilj/stop! app)
+          (let [off (start {"sensors" (sensors :direct false)} :background? false)]
+            (try
+              (is (= :direct-creation-not-allowed
+                     (error-of #(skilj/create-direct-event! off (:credential t) {:payload {:sensor_id "s1" :value 1}}))))
+              (finally (skilj/stop! off)))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-batch-answers-each-item-as-if-sent-alone
+  (when-db
+    (let [app (start {"sensors" (sensors)} :background? false :max-items-per-batch 5)]
+      (try
+        (let [{c :credential} (skilj/create-external-event-token! app "sensors" "Reading")
+              outcomes (skilj/submit-external-events!
+                        app c [(reading "s1" 1 :dedupe {:partition-key "p" :sequence 1})
+                               (reading "s1" 1 :dedupe {:partition-key "p" :sequence 1})
+                               (reading "s1" "bad")
+                               (reading "s2" 2 :idempotency-key "k")
+                               (reading "s2" 2 :idempotency-key "k")])]
+          (is (= [:created :redelivered :failed :created :redelivered] (map :outcome outcomes)))
+          (is (= [0 1] (keep #(get-in % [:event :sequence]) outcomes)) "a failed item uses no sequence")
+          (is (= :invalid-event-payload (:error (nth outcomes 2))))
+          (is (= 1 (:sequence (nth outcomes 4))) "the repeat of an earlier item's key names its event")
+          (is (= {:count 1} (:state (skilj/projection app "sensors" "Readings" "s2"))))
+          (testing "stopping at the first failure"
+            (is (= [:created :failed :not-processed :not-processed]
+                   (map :outcome (skilj/submit-external-events!
+                                  app c [(reading "s3" 1) (reading "s3" "bad") (reading "s3" 2) (reading "s3" 3)]
+                                  {:stop-at-first-failure true}))))
+            (is (= 3 (event-count app))))
+          (testing "a failure while writing is undone alone"
+            (let [outcomes (skilj/submit-external-events!
+                            app c [(reading "s4" 1 :idempotency-key "k2")
+                                   (assoc (reading "s4" 2) :source-content "x\u0000y")
+                                   (reading "s4" 3)])]
+              (is (= [:created :failed :created] (map :outcome outcomes)))
+              (is (= [3 4] (keep #(get-in % [:event :sequence]) outcomes)))))
+          (is (= [] (skilj/submit-external-events! app c [])))
+          (is (= :too-many-items (error-of #(skilj/submit-external-events! app c (repeat 6 (reading "s1" 1))))))
+          (is (= 5 (event-count app))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-command-refuses-an-overlong-correlation-id
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)]
+      (try
+        (is (= :correlation-id-too-long
+               (error-of #(skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1}
+                                         {:correlation-id (apply str (repeat 201 "x"))}))))
+        (let [{:keys [command events]} (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1}
+                                                      {:correlation-id "" :causation-id ""})]
+          (is (re-matches #"[0-9a-f]{32}" (get-in command [:metadata :correlation-id])))
+          (is (nil? (get-in command [:metadata :causation-id])))
+          (is (= (get-in command [:metadata :correlation-id]) (get-in (first events) [:metadata :correlation-id]))))
+        (finally (skilj/stop! app))))))
+
+;; --- dry runs, triggers and command batches -------------------------------------
+
+(defn- owned-wallet
+  "The wallet, with Withdraw owned by its wallet and Deposit not triggerable."
+  []
+  (-> wallet/context
+      (assoc-in [:command-types 0 :rest-trigger-allowed] false)
+      (assoc-in [:command-types 1 :owner-tag-key] "wallet")))
+
+(deftest a-dry-run-decides-without-writing
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)]
+      (try
+        (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 100})
+        (let [before (q app "SELECT (SELECT count(*) FROM bc_wallet.commands) AS c,
+                                    (SELECT next_value FROM bc_wallet.sequence) AS s")
+              ok (skilj/dry-run app "wallet" "Withdraw" {:wallet_id "w1" :amount 30})
+              no (skilj/dry-run app "wallet" "Withdraw" {:wallet_id "w1" :amount 300})]
+          (is (= {:accepted true
+                  :events [{:bounded-context "wallet" :event-type "Withdrawn"
+                            :payload {:wallet_id "w1" :amount 30}
+                            :payload-json "{\"amount\":30,\"wallet_id\":\"w1\"}"
+                            :tags [{:key "wallet" :value "w1"}]}]}
+                 (dissoc ok :matching-events)))
+          (is (= [0] (map :sequence (:matching-events ok))) "matching events on an acceptance too")
+          (is (= {:accepted false :kind "insufficient_funds"
+                  :reason "wallet w1 has balance 100, cannot withdraw 300"}
+                 (dissoc no :matching-events)))
+          (is (= before (q app "SELECT (SELECT count(*) FROM bc_wallet.commands) AS c,
+                                       (SELECT next_value FROM bc_wallet.sequence) AS s"))
+              "nothing is written and no sequence taken")
+          (is (= {:balance 100} (:state (skilj/projection app "wallet" "Balance" "w1"))))
+          (is (= :invalid-payload (error-of #(skilj/dry-run app "wallet" "Withdraw" {:wallet_id "w1"})))))
+        (finally (skilj/stop! app))))))
+
+(deftest a-command-token-triggers-commands
+  (when-db
+    (let [app (start {"wallet" (owned-wallet)} :background? false)]
+      (try
+        (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 100})
+        (skilj/submit! app "wallet" "Deposit" {:wallet_id "w2" :amount 100})
+        (let [t (skilj/create-command-token! app "wallet" "Withdraw")
+              scoped (skilj/create-command-token! app "wallet" "Withdraw" {:scope "w1"})
+              deposit (skilj/create-command-token! app "wallet" "Deposit")
+              r (skilj/trigger! app (:credential t) {:wallet_id "w1" :amount 10} {:idempotency-key "k1"})]
+          (is (= :accepted (:outcome r)))
+          (is (= (:id t) (get-in r [:command :metadata :client-id])) "the token is the client")
+          (is (= [(:id t)] (map :metadata_client_id (q app "SELECT metadata_client_id FROM bc_wallet.commands
+                                                             ORDER BY id DESC LIMIT 1"))))
+          (is (= :deduplicated
+                 (:outcome (skilj/trigger! app (:credential t) {:wallet_id "w1" :amount 10} {:idempotency-key "k1"})))
+              "an idempotency key is per token")
+          (is (= :rejected (:outcome (skilj/trigger! app (:credential t) {:wallet_id "w1" :amount 1000}))))
+          (testing "a scoped token triggers only its own owner's commands"
+            (is (= :accepted (:outcome (skilj/trigger! app (:credential scoped) {:wallet_id "w1" :amount 1}))))
+            (is (= :grant-scope-mismatch
+                   (error-of #(skilj/trigger! app (:credential scoped) {:wallet_id "w2" :amount 1})))))
+          (is (= :rest-trigger-not-allowed
+                 (error-of #(skilj/trigger! app (:credential deposit) {:wallet_id "w1" :amount 1}))))
+          (is (= :invalid-payload (error-of #(skilj/trigger! app (:credential t) {:wallet_id "w1"}))))
+          (is (= :wrong-token-kind
+                 (error-of #(skilj/trigger! app (:credential (skilj/create-direct-creation-token! app "wallet" "Deposited"))
+                                            {:wallet_id "w1" :amount 1}))))
+          (testing "a dry run tells the token only the decision"
+            (is (= {:accepted true} (skilj/dry-run-trigger app (:credential t) {:wallet_id "w2" :amount 5})))
+            (is (= {:accepted false :kind "insufficient_funds" :reason "wallet w2 has balance 100, cannot withdraw 500"}
+                   (skilj/dry-run-trigger app (:credential t) {:wallet_id "w2" :amount 500})))
+            (is (= :grant-scope-mismatch
+                   (error-of #(skilj/dry-run-trigger app (:credential scoped) {:wallet_id "w2" :amount 5})))))
+          (skilj/revoke-token! app (:id t))
+          (is (= :token-not-active (error-of #(skilj/trigger! app (:credential t) {:wallet_id "w1" :amount 1}))))
+          (is (= :token-not-active (error-of #(skilj/dry-run-trigger app (:credential t) {:wallet_id "w1" :amount 1}))))
+          (is (= {:balance 89} (:state (skilj/projection app "wallet" "Balance" "w1"))))
+          (is (= {:balance 100} (:state (skilj/projection app "wallet" "Balance" "w2")))))
+        (finally (skilj/stop! app))))))
+
+(deftest command-batches-answer-each-command-as-if-sent-alone
+  (when-db
+    (let [app (start {"wallet" (owned-wallet)} :background? false :max-items-per-batch 4)]
+      (try
+        (testing "submitted: a refusal doesn't stop the batch"
+          (is (= [:accepted :rejected :failed :accepted]
+                 (map :outcome (skilj/submit-batch! app "wallet"
+                                                    [{:command-type "Deposit" :payload {:wallet_id "w1" :amount 10}}
+                                                     {:command-type "Withdraw" :payload {:wallet_id "w1" :amount 50}}
+                                                     {:command-type "Nope" :payload {}}
+                                                     {:command-type "Withdraw" :payload {:wallet_id "w1" :amount 10}
+                                                      :idempotency-key "b1"}]))))
+          (is (= :unknown-command-type
+                 (:error (nth (skilj/submit-batch! app "wallet" [{:command-type "Nope" :payload {}}]) 0))))
+          (is (= [:deduplicated]
+                 (map :outcome (skilj/submit-batch! app "wallet" [{:command-type "Withdraw" :idempotency-key "b1"
+                                                                    :payload {:wallet_id "w1" :amount 10}}])))))
+        (testing "each command sees the ones before it"
+          (is (= [:accepted :accepted :rejected]
+                 (map :outcome (skilj/submit-batch! app "wallet"
+                                                    [{:command-type "Deposit" :payload {:wallet_id "w2" :amount 5}}
+                                                     {:command-type "Withdraw" :payload {:wallet_id "w2" :amount 5}}
+                                                     {:command-type "Withdraw" :payload {:wallet_id "w2" :amount 1}}])))))
+        (let [{c :credential} (skilj/create-command-token! app "wallet" "Withdraw" {:scope "w1"})]
+          (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 100})
+          (testing "triggered, stopping at the first refusal but not at a rejection"
+            (is (= [:rejected :accepted :failed :not-processed]
+                   (map :outcome (skilj/trigger-batch! app c [{:payload {:wallet_id "w1" :amount 1000}}
+                                                              {:payload {:wallet_id "w1" :amount 1}}
+                                                              {:payload {:wallet_id "w2" :amount 1}}
+                                                              {:payload {:wallet_id "w1" :amount 1}}]
+                                                       {:stop-at-first-failure true}))))
+            (is (= [:failed :accepted]
+                   (map :outcome (skilj/trigger-batch! app c [{:payload {:wallet_id "w2" :amount 1}}
+                                                              {:payload {:wallet_id "w1" :amount 1}}])))))
+          (is (= [] (skilj/trigger-batch! app c [])))
+          (is (= :too-many-items (error-of #(skilj/trigger-batch! app c (repeat 5 {:payload {:wallet_id "w1" :amount 1}})))))
+          (is (= :too-many-items (error-of #(skilj/submit-batch! app "wallet" (repeat 5 {:command-type "Deposit"}))))))
+        (is (= {:balance 98} (:state (skilj/projection app "wallet" "Balance" "w1"))))
+        (finally (skilj/stop! app))))))

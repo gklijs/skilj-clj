@@ -18,3 +18,24 @@
   "The current time at the microsecond precision Postgres stores."
   ^OffsetDateTime []
   (OffsetDateTime/ofInstant (.truncatedTo (Instant/now) ChronoUnit/MICROS) ZoneOffset/UTC))
+
+(def correlation-id-max-length
+  "The longest correlation or causation id skilj accepts, in characters."
+  200)
+
+(defn valid-correlation-id?
+  "skilj's `valid_correlation_id`: absent, empty, or at most 200 characters."
+  [id]
+  (or (nil? id) (and (string? id) (<= (.codePointCount ^String id 0 (count id)) correlation-id-max-length))))
+
+(defn check-correlation-ids!
+  "Throws `:correlation-id-too-long` unless both ids are valid."
+  [correlation-id causation-id]
+  (when-not (and (valid-correlation-id? correlation-id) (valid-correlation-id? causation-id))
+    (throw (ex-info (str "correlation_id/causation_id must be at most " correlation-id-max-length " characters")
+                    {:skilj/error :correlation-id-too-long}))))
+
+(defn present
+  "`id`, or nil when it is absent or empty - skilj treats an empty id as none."
+  [id]
+  (when (and (string? id) (seq id)) id))

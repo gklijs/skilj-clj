@@ -118,22 +118,17 @@
 
 ;; --- submit -------------------------------------------------------------------
 
-(defn submit!
-  "Submits a command. `definition` is the command type's code side:
-  `{:decide (fn [payload matching-events ctx] decision) :consistency-query
-  [item-mappings]}`. `opts`: `:client-id` (who submits it), `:correlation-id`,
-  `:causation-id`, `:idempotency-key`, `:instance-id`, `:sync-projections`
-  (the declared projections by name).
-
-  Returns `{:outcome :accepted :command {..} :events [..]}`, `{:outcome
-  :rejected :kind .. :reason .. :matching-events [..]}` or `{:outcome
-  :deduplicated :sequences [..]}`."
-  [ds context command-type payload definition
-   {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections]
-    :or {client-id "skilj-clj" instance-id ""}}]
+(defn prepare
+  "What a submission of `payload` checks and derives before it reads
+  anything - shared by submitting, triggering and dry runs: the bounded
+  context is active, the type registered and writable, the ids valid and the
+  payload on its schema. Returns the stored type (`:ct`), the `:decide`
+  function, the payload (`:payload`, `:payload-json`), its consistency
+  `:tags`, its `:consistency-query` and the effective `:query`."
+  [ds context command-type payload definition {:keys [correlation-id causation-id]}]
   (check-writable! ds context)
-  (let [schema (db/schema-ident context)
-        ct (or (registry/command-type ds context command-type)
+  (ids/check-correlation-ids! correlation-id causation-id)
+  (let [ct (or (registry/command-type ds context command-type)
                (fail :unregistered-command-type
                      (str "command type " command-type " isn't registered in " context)
                      {:command-type command-type}))
@@ -146,16 +141,67 @@
         payload-json (json/write-str payload)
         _ (validate! :invalid-payload (str "payload of " command-type) (:schema ct) payload-json)
         parsed (json/read-str payload-json)
-        payload (json/read-keywordized payload-json)
         tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct))) parsed)
         consistency-query (if-let [mappings (:consistency-query definition)]
                             (q/derive-query mappings parsed)
-                            [])
-        query (q/effective-query consistency-query tags)
+                            [])]
+    {:ct ct
+     :decide decide
+     :payload-json payload-json
+     :payload (json/read-keywordized payload-json)
+     :tags tags
+     :consistency-query consistency-query
+     :query (q/effective-query consistency-query tags)}))
+
+(defn dry-run
+  "What decide would say about the command right now - skilj's DryRunCommand,
+  in-process. Nothing is written, no sequence taken and no idempotency key
+  looked up. Returns `{:accepted true :events [..]}` with the events it would
+  append (type checked, payload validated, tags derived, but no sequence), or
+  `{:accepted false :kind .. :reason ..}`; either way with the last 1000
+  `:matching-events` decide saw. `opts` as `submit!` takes them; only
+  `:authorise` and the ids are read."
+  [ds context command-type payload definition {:keys [authorise] :as opts}]
+  (let [{:keys [decide payload query] :as prepared} (prepare ds context command-type payload definition opts)
+        _ (when authorise (authorise prepared))
+        now (ids/now)
+        {read-events :events} (read-for-decision ds context query)
+        matching (q/select-matching query read-events)
+        decision (run-decide decide payload matching command-type context now)
+        shown (vec (take-last 1000 matching))]
+    (if-let [{:keys [kind reason]} (:rejected decision)]
+      {:accepted false :kind kind :reason reason :matching-events shown}
+      {:accepted true
+       :events (mapv #(-> %
+                          (select-keys [:event-type :payload :payload-json :tags])
+                          (assoc :bounded-context context))
+                     (build-events ds context (:accepted decision)))
+       :matching-events shown})))
+
+(defn submit!
+  "Submits a command. `definition` is the command type's code side:
+  `{:decide (fn [payload matching-events ctx] decision) :consistency-query
+  [item-mappings]}`. `opts`: `:client-id` (who submits it), `:correlation-id`,
+  `:causation-id`, `:idempotency-key`, `:instance-id`, `:sync-projections`
+  (the declared projections by name), and `:authorise`, called with what
+  `prepare` returns before anything is read, to refuse the submission by
+  throwing.
+
+  Returns `{:outcome :accepted :command {..} :events [..]}`, `{:outcome
+  :rejected :kind .. :reason .. :matching-events [..]}` or `{:outcome
+  :deduplicated :sequences [..]}`."
+  [ds context command-type payload definition
+   {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections authorise]
+    :or {client-id "skilj-clj" instance-id ""} :as opts}]
+  (let [{:keys [ct decide payload-json payload tags consistency-query query] :as prepared}
+        (prepare ds context command-type payload definition opts)
+        _ (when authorise (authorise prepared))
+        causation-id (ids/present causation-id)
+        schema (db/schema-ident context)
         now (ids/now)
         {:keys [covered] read-events :events} (read-for-decision ds context query)
         initial (run-decide decide payload (q/select-matching query read-events) command-type context now)
-        correlation-id (or correlation-id (ids/token-id))
+        correlation-id (or (ids/present correlation-id) (ids/token-id))
         result
         (jdbc/with-transaction [tx ds]
           (let [locked (:next_value (db/query-one tx [(str "SELECT next_value FROM " schema
@@ -208,14 +254,7 @@
                       (db/execute! tx [(str "UPDATE " schema ".sequence SET next_value = ?") (peek sequences)]))
                     (let [sync-names (projections/sync-projection-names tx context)]
                       (doseq [e written]
-                        (db/execute! tx [(str "INSERT INTO " schema ".events (sequence, event_type_name,"
-                                              " payload, metadata_type, metadata_version, metadata_client_id,"
-                                              " metadata_created_at, metadata_correlation_id, metadata_causation_id,"
-                                              " tags, origin_kind, origin_command_id)"
-                                              " VALUES (?,?,?,?,?,?,?,?,?,?::jsonb,'command_triggered',?)")
-                                         (:sequence e) (:event-type e) (:payload-json e) (:event-type e)
-                                         (get-in e [:metadata :version]) client-id now correlation-id
-                                         external-id (json/write-str (mapv q/tag->json (:tags e))) command-id])
+                        (events/insert-event! tx context e)
                         (projections/fold-into-sync-projections! tx context sync-projections sync-names e)))
                     (when idempotency-key
                       (db/execute! tx [(str "INSERT INTO " schema ".idempotency_keys (command_type_name,"

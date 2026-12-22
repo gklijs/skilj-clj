@@ -42,6 +42,7 @@ The database is the contract, and this port writes it the way skilj does:
 | Idempotency keys | `idempotency_keys`, per command type and client, as skilj does. |
 | Projections | `projections` / `projection_state` rows with `as_of_sequence` and `caught_up_to`. A sync projection is folded in the writing transaction, as skilj requires. |
 | Registrations | `event_types` / `command_types` / `projections`, upserted idempotently, with `registered_by_version` respected. |
+| Access tokens | `access_tokens` and `access_token_index`, with the secret stored as skilj hashes it, so a token minted on either side authenticates on the other, and a revocation on either side holds on both. |
 | Notifications | `skilj_events` after each commit and `skilj_registration_changed` after registration changes, so Rust instances' subscriptions and schemas see Clojure's writes, and the other way round. |
 
 Checked against the Rust demo server (`scripts/interop-with-rust.sh`): Clojure creates a
@@ -130,18 +131,78 @@ advisory lock that tick. The hash, the lock keys and the progress rows are skilj
 (`PARTITION_COUNT`), so Rust and Clojure instances share the partitions. The count isn't
 registered, so changing it needs no rebuild. Sync projections and rebuilds ignore it.
 
+**Events from adapters.** An event type can also take events that aren't decided by a
+command. An adapter in front of a message broker submits external events, and a trusted
+service creates events directly. The type declares which kinds it takes, and each adapter
+holds an access token for that type:
+
+```clojure
+{:name "Reading" :schema reading-schema :tag-mappings [{:key "sensor" :field "sensor_id"}]
+ :external-creation-allowed true          ; and/or :direct-creation-allowed true
+ :owner-tag-key "sensor"}
+
+(def token (skilj/create-external-event-token! app "sensors" "Reading"))   ; :scope "s1" confines it to one owner
+(skilj/submit-external-event! app (:credential token)
+  {:payload {:sensor_id "s1" :value 21.5}
+   :source-content raw-message               ; the message as the source sent it
+   :source-context "readings:0:1042"         ; optional provenance
+   :dedupe {:partition-key "readings:0" :sequence 1042}})   ; or :idempotency-key "msg-id"
+;; => {:outcome :created :event {...}}, or {:outcome :redelivered ...} for a message seen before
+```
+
+`:dedupe` keeps one watermark per token and partition. It fits a source that replays a partition
+in order (Kafka and its kin), and it drops any message at or below the watermark.
+`:idempotency-key` records each message, which fits a source that redelivers out of order (NATS,
+AMQP). Both use skilj's tables, so Rust and Clojure instances recognise each other's messages.
+`submit-external-events!` takes up to 100 at once, each answered as if sent alone;
+`create-direct-event!` takes a `:payload` and optional correlation and causation ids. The
+events carry the token's id as their client id.
+
+**Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
+types do. The background worker writes one event per occurrence, with origin
+`system_triggered` and client `"system"`:
+
+```clojure
+{:name "DayStarted" :schema day-started-schema
+ :schedule "0 0 3 * * *"                     ; sec min hour day-of-month month day-of-week [year], UTC
+ :missed-occurrence-policy :skip             ; or :fire-once or :replay-backlog; there's no default
+ :scheduled-payload (fn [{:keys [occurrence-at]}] {:day (str (.toLocalDate (.atZone occurrence-at java.time.ZoneOffset/UTC)))})}
+```
+
+The schedule is in the cron dialect skilj uses (the `jiff-cron` crate's): 6 or 7 fields, with
+days of the week running from 1 (Sunday) to 7. Day of month and day of week may be `?`, and
+both must match. `@daily` and the other shorthands work too. `skilj.cron` parses and evaluates
+it exactly as Rust does, which is checked against 2000 recorded `jiff-cron` results. How far
+a schedule has fired is the type's `schedule_position`, shared through the database. An
+occurrence fires once however many instances run, Rust or Clojure. Enabling a schedule
+(registering a new scheduled type included) sets the position to now. The policy says what
+happens to occurrences missed while nothing ran:
+- `:replay-backlog` fires them all, in order.
+- `:fire-once` fires only the last one.
+- `:skip` fires none and resumes at the next occurrence.
+
+A type declared without `:schedule` has scheduling switched off, as in skilj.
+`(skilj/run-scheduler! app)` raises what's due without waiting for the worker.
+
 ## API
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`. |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
 | `(skilj/submit! app ctx command payload opts?)` | `opts`: `:idempotency-key`, `:correlation-id`, `:causation-id`, `:client-id`. Returns `:accepted`, `:rejected` or `:deduplicated`. Throws `ex-info` with `:skilj/error` for what isn't a decision (invalid payload, unregistered type, ...). |
+| `(skilj/dry-run app ctx command payload)` | What decide would say right now, writing nothing: `{:accepted true :events [..]}` or `{:accepted false :kind .. :reason ..}`, with the `:matching-events`. |
+| `(skilj/submit-batch! app ctx items)` | Submits `{:command-type :payload ...}` items in order, each answered as if sent alone; a refused one is `{:outcome :failed :error ..}` and the rest still run. Not a transaction. |
+| `(skilj/trigger! app credential payload opts?)` | Submits a command through a command token: the token names the type and is the client. `trigger-batch!` (`{:stop-at-first-failure true}`) and `dry-run-trigger` (only the decision) go with it. |
 | `(skilj/events app ctx {:after :limit :types})` | Events in sequence order. |
 | `(skilj/matching-events app ctx query)` | The events a query selects, e.g. `[{:event-types [] :tags [{:key "wallet" :value "w1"}]}]`. |
 | `(skilj/projection app ctx name key?)` | `{:state .. :as-of-sequence ..}` of one instance (`key` is `""` for an unkeyed projection). |
 | `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. |
 | `(skilj/catch-up! app)` | Catches up async projections and building rebuilds now, and promotes caught-up rebuilds. |
+| `(skilj/run-scheduler! app now?)` | Fires what's due for the scheduled event types now (or at the instant `now`). Returns the events written. |
+| `(skilj/create-external-event-token! app ctx event-type opts?)` | Mints a token for submitting external events of one type. `create-direct-creation-token!`, `create-command-token!` and `create-event-read-token!` (`:start-from` `:beginning`/`:latest`/`:at-sequence`/`:at-time`) mint the other kinds. `opts`: `:scope`. Returns the token with its `:credential` (`<id>.<secret>`), shown only this once. |
+| `(skilj/submit-external-event! app credential item)` | Creates an event through an external event token; `:created` or `:redelivered`. `submit-external-events!` takes a batch (`{:stop-at-first-failure true}`), `create-direct-event!` uses a direct creation token. |
+| `(skilj/revoke-token! app id)`, `(skilj/token app id)`, `(skilj/tokens app ctx)` | Revokes a token; reads one or all of a context's, without secrets. |
 | `(skilj/projection-rebuilds app ctx name)` | `{:pending .. :building ..}`: the projection's staged and running rebuilds. |
 | `(skilj/rebuild-projection! app ctx name)` | Starts the pending rebuild (`:no-projection-rebuild-staged` if there is none). |
 | `(skilj/discard-projection-rebuild! app ctx name)` | Drops the pending rebuild. |
@@ -175,9 +236,9 @@ Events handed to application code look like:
 ## Not ported (yet)
 
 The Rust library is much larger than this port. Not here: GraphQL, REST and MCP endpoints;
-roles, grants and access tokens; encryption of sensitive fields and subject erasure; blind
-tags; private fields; blobs; snapshots; retractions and doubts; deadlines and scheduled events;
-command approval; external and direct event creation; cross-context routes; upcasting;
+roles and grants (access tokens are here, minted in process as an unscoped admin); encryption of sensitive fields and subject erasure; blind
+tags; private fields; blobs; snapshots; retractions and doubts; deadlines;
+command approval; cross-context routes; upcasting;
 parked deliveries; broker bridges. The tables for all of these exist,
 since the schema is skilj's, and Rust instances keep using them.
 

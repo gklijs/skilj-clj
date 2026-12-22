@@ -1,0 +1,13 @@
+# Prints, per "expression TAB instant" line on stdin, whether the expression parses and
+# what skilj's next_occurrence_after and latest_occurrence_at_or_before give for it, with
+# jiff-cron pinned to the version in skilj's Cargo.lock. Regenerate the fixture with:
+#   python3 -I scripts/cron-probe/cases.py | CARGO_TARGET_DIR=target/rust-probe \
+#     cargo run -q --manifest-path scripts/cron-probe/Cargo.toml > body
+# and keep the comment lines at the top of test/skilj/cron_occurrences.tsv.
+[package]
+name = "cron-probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+jiff = "=0.2.46"
+jiff-cron = "=0.3.0"

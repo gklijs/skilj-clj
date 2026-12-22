@@ -43,8 +43,48 @@ grep -q 'balance 60,' <<<"$out" || { echo "FAIL: Rust didn't see Clojure's event
 out=$(trigger DepositMoney 5); echo "rust: DepositMoney 5 -> $out"
 grep -q '"triggeredEventSequences":\[2\]' <<<"$out" || { echo "FAIL: Rust didn't continue the sequence"; exit 1; }
 
+echo "--- A token Clojure mints works against Rust, until Clojure revokes it"
+credential=$(clj token mint DepositMoney | tail -1)
+send() {
+  curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $credential" -H 'content-type: application/json' \
+       -d '{"payload":{"account_id":"other","amount":1}}' "http://localhost:$port/v1/commands/trigger"
+}
+code=$(send); echo "rust, Clojure's token: $code"
+[ "$code" = 200 ] || { echo "FAIL: Rust refused a token Clojure minted"; exit 1; }
+clj token revoke "${credential%%.*}"
+code=$(send); echo "rust, revoked token: $code"
+[ "$code" = 401 ] || [ "$code" = 403 ] || { echo "FAIL: Rust accepted a token Clojure revoked"; exit 1; }
+out=$(clj token auth "$(token WithdrawMoney)" | tail -1); echo "$out"
+grep -q "authenticates as command WithdrawMoney active" <<<"$out" || { echo "FAIL: Clojure didn't authenticate Rust's token"; exit 1; }
+
+echo "--- A token triggers through either side, with one idempotency record"
+out=$(curl -s -H "authorization: Bearer $(token DepositMoney)" -H 'content-type: application/json' \
+           -H 'Idempotency-Key: interop-1' -d '{"payload":{"account_id":"acc","amount":2}}' \
+           "http://localhost:$port/v1/commands/trigger"); echo "rust: DepositMoney 2 (key interop-1) -> $out"
+grep -q '"accepted":true' <<<"$out" || { echo "FAIL: Rust didn't accept the keyed trigger"; exit 1; }
+out=$(clj token trigger "$(token DepositMoney)" 2 interop-1 | tail -1); echo "$out"
+grep -q "trigger 2 -> deduplicated" <<<"$out" || { echo "FAIL: Clojure didn't see Rust's idempotency record"; exit 1; }
+out=$(clj token trigger "$(token DepositMoney)" 2 interop-2 | tail -1); echo "$out"
+grep -q "trigger 2 -> accepted" <<<"$out" || { echo "FAIL: Clojure didn't trigger through Rust's token"; exit 1; }
+
+echo "--- External events through either side share redelivery watermarks"
+ext=$(clj token mint-external | tail -1)
+external() {
+  curl -s -H "authorization: Bearer $ext" -H 'content-type: application/json' \
+       -d "{\"payload\":{\"account_id\":\"ext\",\"amount\":1},\"sourceContent\":\"deposit\",\"dedupe\":{\"partitionKey\":\"p\",\"sequence\":$1}}" \
+       "http://localhost:$port/v1/events/external"; echo
+}
+out=$(external 5); echo "rust: external 5 -> $out"
+grep -q '"redelivered":false' <<<"$out" || { echo "FAIL: Rust refused an external event through Clojure's token"; exit 1; }
+out=$(clj token external "$ext" p 5 | tail -1); echo "$out"
+grep -q "external 5 -> redelivered" <<<"$out" || { echo "FAIL: Clojure didn't see Rust's watermark"; exit 1; }
+out=$(clj token external "$ext" p 6 | tail -1); echo "$out"
+grep -q "external 6 -> created" <<<"$out" || { echo "FAIL: Clojure didn't create the next message"; exit 1; }
+out=$(external 6); echo "rust: external 6 -> $out"
+grep -q '"redelivered":true' <<<"$out" || { echo "FAIL: Rust didn't see Clojure's watermark"; exit 1; }
+
 echo "--- Clojure again"
-out=$(clj acc 1 66); echo "$out"
-grep -q "WithdrawMoney 66 -> accepted \[4\]" <<<"$out" || { echo "FAIL: Clojure didn't see Rust's events"; exit 1; }
+out=$(clj acc 1 70); echo "$out"
+grep -q "WithdrawMoney 70 -> accepted \[9\]" <<<"$out" || { echo "FAIL: Clojure didn't see Rust's events"; exit 1; }
 grep -q "AccountBalance acc = 0" <<<"$out" || { echo "FAIL: projection out of step"; exit 1; }
 echo "OK: both directions"

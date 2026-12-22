@@ -4,7 +4,8 @@
   (:require [clojure.string :as str]
             [skilj.db :as db]
             [skilj.json :as json]
-            [skilj.query :as q]))
+            [skilj.query :as q])
+  (:import (java.time Instant OffsetDateTime ZoneOffset)))
 
 (def ^:private columns
   "sequence, event_type_name, payload, metadata_type, metadata_version,
@@ -29,6 +30,7 @@
               :causation-id (:metadata_causation_id row)}
    :origin (cond-> {:kind (:origin_kind row)}
              (:origin_command_id row) (assoc :command-id (:origin_command_id row))
+             (:origin_source_content row) (assoc :source-content (:origin_source_content row))
              (:origin_source_context row) (assoc :source-context (:origin_source_context row)))})
 
 (defn- strings [xs] (into-array String xs))
@@ -100,6 +102,23 @@
                       [(str "SELECT " columns " FROM " schema ".events"
                             " WHERE sequence > ? ORDER BY sequence LIMIT ?")
                        after limit])))))
+
+(defn insert-event!
+  "Inserts one event, as handed to application code (see `row->event`), with
+  the row's `metadata_*`, `tags` and `origin_*` columns as skilj writes them.
+  Doesn't move the bounded context's sequence; the caller holds its lock."
+  [tx context {:keys [sequence event-type payload-json tags metadata origin]}]
+  (let [{:keys [version client-id created-at correlation-id causation-id]} metadata]
+    (db/execute! tx [(str "INSERT INTO " (db/schema-ident context) ".events (sequence, event_type_name,"
+                          " payload, metadata_type, metadata_version, metadata_client_id,"
+                          " metadata_created_at, metadata_correlation_id, metadata_causation_id,"
+                          " tags, origin_kind, origin_command_id, origin_source_content,"
+                          " origin_source_context) VALUES (?,?,?,?,?,?,?,?,?,?::jsonb,?,?,?,?)")
+                     sequence event-type payload-json (:type metadata event-type) version client-id
+                     (OffsetDateTime/ofInstant ^Instant created-at ZoneOffset/UTC)
+                     correlation-id causation-id (json/write-str (mapv q/tag->json tags))
+                     (:kind origin) (:command-id origin) (:source-content origin)
+                     (:source-context origin)])))
 
 (defn latest-sequence
   "The highest sequence committed in the bounded context, -1 for none."

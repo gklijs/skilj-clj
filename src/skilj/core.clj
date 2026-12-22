@@ -13,7 +13,8 @@
     (skilj/submit! app \"wallet\" \"Withdraw\" {:wallet_id \"w1\" :amount 10})
 
   See README.md for defining a bounded context."
-  (:require [skilj.commands :as commands]
+  (:require [skilj.adapters :as adapters]
+            [skilj.commands :as commands]
             [skilj.context :as context]
             [skilj.db :as db]
             [skilj.events :as events]
@@ -22,6 +23,8 @@
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.registry :as registry]
+            [skilj.scheduler :as scheduler]
+            [skilj.tokens :as tokens]
             [skilj.worker :as worker]))
 
 ;; Decisions and query items, for decide functions and command types.
@@ -45,10 +48,13 @@
     :client-id                    recorded as the client of every command (default \"skilj-clj\")
     :application-version          optional integer, skilj's registered_by_version
     :background?                  run the worker (default true)
-    :poll-interval-ms             worker poll interval (default 1000)"
+    :poll-interval-ms             worker poll interval (default 1000)
+    :scheduler-interval-ms        how often the worker raises scheduled event types (default 1000)
+    :max-items-per-batch          the most items one batch call takes (default 100)"
   [{:keys [database-url datasource contexts client-id application-version background?
-           poll-interval-ms]
-    :or {client-id "skilj-clj" background? true poll-interval-ms 1000}}]
+           poll-interval-ms scheduler-interval-ms max-items-per-batch]
+    :or {client-id "skilj-clj" background? true poll-interval-ms 1000
+         scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}}]
   (let [ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
                                               {:skilj/error :invalid-config}))))]
@@ -64,11 +70,14 @@
                     :client-id client-id
                     :instance-id (ids/token-id)
                     :contexts contexts
+                    :max-items-per-batch max-items-per-batch
                     :subscriptions subscriptions}]
         (assoc engine :stop-worker
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
-                                 :poll-interval-ms poll-interval-ms}))))
+                                 :poll-interval-ms poll-interval-ms
+                                 :scheduler-interval-ms scheduler-interval-ms
+                                 :instance-id (:instance-id engine)}))))
       (catch Throwable t
         (when (nil? datasource) (db/close-datasource ds))
         (throw t)))))
@@ -105,6 +114,80 @@
                                :sync-projections (by-name (filter :sync projs))}
                               opts)))))
 
+(defn- command-definition [engine context command-type]
+  (or (get (by-name (:command-types (context-def engine context))) command-type)
+      (throw (ex-info (str "command type " command-type " isn't declared in " context)
+                      {:skilj/error :unknown-command-type :command-type command-type}))))
+
+(defn dry-run
+  "What the command's decide would say right now, without submitting it -
+  skilj's DryRunCommand, in-process. Nothing is written. Returns `{:accepted
+  true :events [..]}` with the events it would append, or `{:accepted false
+  :kind .. :reason ..}`, either way with the `:matching-events` it decided
+  from (the last 1000). Throws as `submit!` does for what isn't a decision."
+  [engine context command-type payload]
+  (commands/dry-run (:ds engine) context command-type payload
+                    (command-definition engine context command-type) {}))
+
+(defn submit-batch!
+  "Submits several commands in order - skilj's SubmitCommandBatch. Each item
+  is `{:command-type :payload}` plus `submit!`'s opts, and gets the outcome it
+  would get submitted alone right after the one before; a refused one is
+  `{:outcome :failed :error .. :message ..}` and the items after it still
+  run. More than `:max-items-per-batch` items are refused whole
+  (`:too-many-items`). Not a transaction."
+  [engine context items]
+  (adapters/batch items (:max-items-per-batch engine) false
+                  (fn [{:keys [command-type payload] :as item}]
+                    (submit! engine context command-type payload
+                             (select-keys item [:idempotency-key :correlation-id :causation-id :client-id])))))
+
+(defn- trigger-target [engine credential]
+  (let [token (adapters/command-token (:ds engine) credential)
+        context (:bounded-context token)]
+    [token context (command-definition engine context (:command-type token))]))
+
+(defn trigger!
+  "Submits a command through a command token - skilj's
+  AuthoriseCommandTrigger and ProcessCommand. `credential` is the token's
+  `<id>.<secret>`; its command type is the command's, and its id the
+  command's client id. `opts`: `:idempotency-key`, `:correlation-id`,
+  `:causation-id`. Returns what `submit!` returns; throws ex-info with
+  `:skilj/error` when refused (`:token-not-active`,
+  `:rest-trigger-not-allowed`, `:grant-scope-mismatch`, ...)."
+  ([engine credential payload] (trigger! engine credential payload {}))
+  ([engine credential payload opts]
+   (let [[token context definition] (trigger-target engine credential)
+         {projs :projections} (context-def engine context)]
+     (commands/submit! (:ds engine) context (:command-type token) payload definition
+                       (merge (select-keys opts [:idempotency-key :correlation-id :causation-id])
+                              {:client-id (:id token)
+                               :instance-id (:instance-id engine)
+                               :sync-projections (by-name (filter :sync projs))
+                               :authorise (adapters/owner-scope-check token)})))))
+
+(defn trigger-batch!
+  "Triggers several commands through one command token, in order - skilj's
+  TriggerCommandBatch. Each item is `{:payload ..}` plus `trigger!`'s opts.
+  As `submit-batch!`, and `opts` `:stop-at-first-failure` answers every item
+  after the first refused one `{:outcome :not-processed}`. A rejection is an
+  answer and never stops the batch."
+  ([engine credential items] (trigger-batch! engine credential items {}))
+  ([engine credential items {:keys [stop-at-first-failure]}]
+   (adapters/batch items (:max-items-per-batch engine) stop-at-first-failure
+                   (fn [{:keys [payload] :as item}] (trigger! engine credential payload item)))))
+
+(defn dry-run-trigger
+  "What triggering the command through the command token would decide right
+  now - skilj's DryRunTriggerCommand. Nothing is written. Answers only what
+  a trigger tells its token: `{:accepted true}` or `{:accepted false :kind ..
+  :reason ..}`."
+  [engine credential payload]
+  (let [[token context definition] (trigger-target engine credential)]
+    (select-keys (commands/dry-run (:ds engine) context (:command-type token) payload definition
+                                   {:authorise (adapters/owner-scope-check token)})
+                 [:accepted :kind :reason])))
+
 (defn events
   "Events of a bounded context in sequence order. `opts`: `:after`
   (exclusive, default -1), `:limit` (default 1000), `:types`."
@@ -138,6 +221,16 @@
       (while (pos? (projections/catch-up! (:ds engine) context p))))
     (projections/advance-rebuild! (:ds engine) context p)))
 
+(defn run-scheduler!
+  "Raises what came due for every declared scheduled event type now (or at
+  the Instant `now`), rather than waiting for the worker: skilj's
+  CreateSystemEvent and SkipMissedOccurrences. Returns the events written;
+  throws what fails."
+  ([engine] (run-scheduler! engine (java.time.Instant/now)))
+  ([engine now]
+   (scheduler/tick! (:ds engine) (:contexts engine) now
+                    {:instance-id (:instance-id engine) :throw? true})))
+
 (defn projection-rebuilds
   "The projection's rebuilds: `{:pending .. :building ..}`, each nil or
   `{:schema :schema-version :sync :consumes :caught-up-to}`. A registration
@@ -165,6 +258,96 @@
   In-process, so without access checks."
   [engine context projection-name]
   (projections/discard-rebuild! (:ds engine) context projection-name))
+
+(defn create-external-event-token!
+  "Mints a token that submits external events of `event-type` - skilj's
+  CreateExternalEventToken. `opts`: `:scope`. Returns the token with its
+  `:credential` (`<id>.<secret>`), shown only now. In-process, so acting as
+  an unscoped admin of the context."
+  ([engine context event-type] (create-external-event-token! engine context event-type {}))
+  ([engine context event-type opts]
+   (tokens/create! (:ds engine) context :external-event event-type opts)))
+
+(defn create-direct-creation-token!
+  "Mints a token that creates events of `event-type` directly - skilj's
+  CreateDirectCreationToken. As `create-external-event-token!`."
+  ([engine context event-type] (create-direct-creation-token! engine context event-type {}))
+  ([engine context event-type opts]
+   (tokens/create! (:ds engine) context :direct-creation event-type opts)))
+
+(defn create-command-token!
+  "Mints a token that triggers commands of `command-type` - skilj's
+  CreateCommandToken. As `create-external-event-token!`."
+  ([engine context command-type] (create-command-token! engine context command-type {}))
+  ([engine context command-type opts]
+   (tokens/create! (:ds engine) context :command command-type opts)))
+
+(defn create-event-read-token!
+  "Mints a token that reads events of `event-type` - skilj's
+  CreateEventReadToken. `opts`: `:scope`, and `:start-from` (`:beginning`,
+  the default, `:latest`, `:at-sequence` with `:start-at-sequence`, or
+  `:at-time` with `:start-at-time`). As `create-external-event-token!`."
+  ([engine context event-type] (create-event-read-token! engine context event-type {}))
+  ([engine context event-type opts]
+   (tokens/create! (:ds engine) context :event-read event-type opts)))
+
+(defn- adapter-opts [engine credential]
+  (let [context (:bounded-context (tokens/authenticate (:ds engine) credential))]
+    {:instance-id (:instance-id engine)
+     :max-items-per-batch (:max-items-per-batch engine)
+     :sync-projections (by-name (filter :sync (get-in engine [:contexts context :projections])))}))
+
+(defn submit-external-event!
+  "Creates an event through an external event token - skilj's
+  CreateExternalEvent. `credential` is the token's `<id>.<secret>`, and its
+  event type is the event's. `item`: `:payload`, `:source-content` (the
+  message as the source sent it), and optionally `:source-context`,
+  `:correlation-id`, `:causation-id`, and `:dedupe {:partition-key ..
+  :sequence ..}` or `:idempotency-key` to recognise a redelivery.
+
+  Returns `{:outcome :created :event ..}` or `{:outcome :redelivered
+  :sequence ..}`. Throws ex-info with `:skilj/error` when refused."
+  [engine credential item]
+  (adapters/create! (:ds engine) credential :external-event item (adapter-opts engine credential)))
+
+(defn submit-external-events!
+  "Creates several external events through one token - skilj's
+  CreateExternalEventBatch. Each item, as `submit-external-event!` takes it,
+  gets the outcome it would get alone right after the one before; one
+  outcome per item, in order, a failed one `{:outcome :failed :error ..
+  :message ..}`. `opts`: `:stop-at-first-failure` answers every item after
+  a failure `{:outcome :not-processed}`. More than `:max-items-per-batch`
+  items are refused whole (`:too-many-items`)."
+  ([engine credential items] (submit-external-events! engine credential items {}))
+  ([engine credential items opts]
+   (adapters/create-batch! (:ds engine) credential items
+                           (merge (adapter-opts engine credential) opts))))
+
+(defn create-direct-event!
+  "Creates an event through a direct creation token - skilj's
+  CreateDirectEvent. `item`: `:payload`, and optionally `:correlation-id`
+  and `:causation-id`. Returns `{:outcome :created :event ..}`; throws
+  ex-info with `:skilj/error` when refused."
+  [engine credential item]
+  (adapters/create! (:ds engine) credential :direct-creation
+                    (select-keys item [:payload :correlation-id :causation-id])
+                    (adapter-opts engine credential)))
+
+(defn revoke-token!
+  "Revokes the active token `id` - skilj's RevokeToken. Throws with
+  `:unknown-token` or `:token-not-active`."
+  [engine id]
+  (tokens/revoke! (:ds engine) id))
+
+(defn token
+  "The token `id`, without its secret, or nil."
+  [engine id]
+  (tokens/token (:ds engine) id))
+
+(defn tokens
+  "Every token of `context`, without secrets."
+  [engine context]
+  (tokens/tokens (:ds engine) context))
 
 (defn subscribe!
   "Calls `(handler event)` for every event of `context`, in order, on the

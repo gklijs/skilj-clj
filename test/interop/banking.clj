@@ -4,7 +4,8 @@
   run against a database the Rust demo server also serves.
 
     clojure -M:test -m interop.banking <database-url> <account> <deposit> <withdraw>"
-  (:require [skilj.core :as skilj]))
+  (:require [skilj.core :as skilj]
+            [skilj.tokens]))
 
 (defn- payload-schema [title]
   (str "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"title\":\"" title
@@ -23,7 +24,8 @@
 
 (def context
   {:event-types
-   [{:name "MoneyDeposited" :schema (payload-schema "MoneyDepositedPayload") :tag-mappings account-tag}
+   [{:name "MoneyDeposited" :schema (payload-schema "MoneyDepositedPayload") :tag-mappings account-tag
+     :external-creation-allowed true}
     {:name "MoneyWithdrawn" :schema (payload-schema "MoneyWithdrawnPayload") :tag-mappings account-tag}]
    :command-types
    [{:name "DepositMoney" :schema (payload-schema "DepositMoneyPayload") :tag-mappings account-tag
@@ -57,10 +59,37 @@
                   "MoneyDeposited" (update state :balance + (:amount payload))
                   "MoneyWithdrawn" (update state :balance - (:amount payload))))}]})
 
-(defn -main [url account deposit withdraw]
+(defn- tokens!
+  "`mint <command type>` prints a new command token's credential, `revoke <id>`
+  revokes it, `auth <credential>` prints the token it authenticates as,
+  `mint-external` prints a MoneyDeposited external event token's credential,
+  `external <credential> <partition> <sequence>` submits a deposit through
+  it with that dedupe cursor, and `trigger <credential> <amount> <key>`
+  triggers the token's command for account acc with that idempotency key."
+  [app [op arg & more]]
+  (case op
+    "mint" (println (:credential (skilj/create-command-token! app "banking" arg)))
+    "revoke" (println "clojure: revoked" (:id (skilj/revoke-token! app arg)))
+    "auth" (let [t (skilj.tokens/authenticate (:ds app) arg)]
+             (println "clojure: authenticates as" (some-> (:kind t) name) (:command-type t)
+                      (some-> (:status t) name)))
+    "trigger" (let [[amount key] more
+                    {:keys [outcome events sequences]}
+                    (skilj/trigger! app arg {:account_id "acc" :amount (parse-long amount)} {:idempotency-key key})]
+                (println "clojure: trigger" amount "->" (name outcome) (or (seq (map :sequence events)) sequences)))
+    "mint-external" (println (:credential (skilj/create-external-event-token! app "banking" "MoneyDeposited")))
+    "external" (let [[partition sequence] more
+                     {:keys [outcome event]} (skilj/submit-external-event!
+                                              app arg
+                                              {:payload {:account_id "ext" :amount 1} :source-content "deposit"
+                                               :dedupe {:partition-key partition :sequence (parse-long sequence)}})]
+                 (println "clojure: external" sequence "->" (name outcome) (or (:sequence event) "")))))
+
+(defn -main [url account & [deposit withdraw :as args]]
   (let [app (skilj/start! {:database-url url :client-id "interop-clojure" :background? false
                            :contexts {"banking" context}})]
     (try
+      (when (= "token" account) (tokens! app args) (System/exit 0))
       (doseq [[cmd amount] [["DepositMoney" deposit] ["WithdrawMoney" withdraw]]]
         (let [{:keys [outcome events kind reason]}
               (skilj/submit! app "banking" cmd {:account_id account :amount (parse-long amount)})]

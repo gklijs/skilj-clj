@@ -1,14 +1,16 @@
 (ns skilj.worker
   "One background thread per engine: it LISTENs on `skilj_events` (sent by
-  every skilj instance, Rust or Clojure, after each write), catches up async
-  projections and building rebuilds, promotes caught-up rebuilds, and feeds
-  subscriptions. Notifications are only a wake-up -
+  every skilj instance, Rust or Clojure, after each write), raises scheduled
+  event types, catches up async projections and building rebuilds, promotes
+  caught-up rebuilds, and feeds subscriptions. Notifications are only a wake-up -
   the thread also polls, so a lost notification delays nothing for long."
   (:require [clojure.tools.logging :as log]
             [skilj.events :as events]
             [skilj.json :as json]
-            [skilj.projections :as projections])
+            [skilj.projections :as projections]
+            [skilj.scheduler :as scheduler])
   (:import (java.sql Connection)
+           (java.time Instant)
            (org.postgresql PGConnection PGNotification)))
 
 (defn- drain-notifications
@@ -49,10 +51,20 @@
                    (inc @position))))))
 
 (defn start!
-  "Starts the worker; returns a function that stops it."
-  [{:keys [ds contexts subscriptions poll-interval-ms] :or {poll-interval-ms 1000}}]
+  "Starts the worker; returns a function that stops it. Scheduled event
+  types are raised at most every `:scheduler-interval-ms`."
+  [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id]
+    :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
+        scheduled? (some :schedule (mapcat :event-types (vals contexts)))
+        last-scheduled (atom 0)
+        run-scheduler! (fn []
+                         (let [t (System/currentTimeMillis)]
+                           (when (and scheduled? (>= (- t @last-scheduled) scheduler-interval-ms))
+                             (reset! last-scheduled t)
+                             (scheduler/tick! ds contexts (Instant/now) {:instance-id instance-id}))))
         tick (fn []
+               (run-scheduler!)
                (catch-up-projections! ds contexts)
                (feed-subscriptions! ds subscriptions))
         thread
