@@ -9,6 +9,7 @@
             [skilj.db :as db]
             [skilj.ids :as ids]
             [skilj.json :as json]
+            [skilj.projections :as projections]
             [wallet.core :as wallet]))
 
 (def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
@@ -515,3 +516,113 @@
           (skilj/submit! c "wallet" "Deposit" {:wallet_id "w1" :amount 1})
           (is (= 2 (:metadata_version (first (q c "SELECT metadata_version FROM bc_wallet.events")))))
           (finally (skilj/stop! c)))))))
+
+;; --- partitioned projections ---------------------------------------------------
+
+(def ^:private wallets (mapv #(str "w" %) (range 12)))
+
+(defn- deposit-to-every-wallet! [app times]
+  (dotimes [_ times]
+    (doseq [w wallets]
+      (skilj/submit! app "wallet" "Deposit" {:wallet_id w :amount 1}))))
+
+(defn- activity-counts [app]
+  (into {} (map (fn [w] [w (-> (skilj/projection app "wallet" "Activity" w) :state :count)])) wallets))
+
+(defn- partition-progress [app]
+  (into (sorted-map) (map (juxt :partition_index :caught_up_to))
+        (q app "SELECT partition_index, caught_up_to FROM bc_wallet.projection_partition_progress
+                WHERE projection_name = 'Activity'")))
+
+(defn- activity-caught-up-to [app]
+  (:caught_up_to (first (q app "SELECT caught_up_to FROM bc_wallet.projections WHERE name = 'Activity'"))))
+
+(deftest a-partitioned-projection-folds-every-key-once
+  (when-db
+    (let [context (with-projections [(activity (state-schema "count") #{"Deposited"} :partition-count 4)])
+          app (start {"wallet" context} :background? false)]
+      (try
+        (deposit-to-every-wallet! app 3)
+        (skilj/catch-up! app)
+        (is (= (zipmap wallets (repeat 3)) (activity-counts app)))
+        (testing "each partition's progress is recorded, and caught_up_to is the lowest"
+          (is (= (zipmap (range 4) (repeat 35)) (partition-progress app)))
+          (is (= 35 (activity-caught-up-to app))))
+        (testing "the keys spread over the partitions"
+          (is (< 1 (count (set (map #(projections/partition-for-key % 4) wallets))))))
+        (testing "an event of a type it doesn't consume moves only the positions"
+          (skilj/submit! app "wallet" "Withdraw" {:wallet_id "w0" :amount 1})
+          (skilj/catch-up! app)
+          (is (= 36 (activity-caught-up-to app)))
+          (is (= (zipmap wallets (repeat 3)) (activity-counts app))))
+        (finally (skilj/stop! app))))))
+
+(deftest concurrent-instances-share-a-partitioned-projection
+  (when-db
+    (let [context (with-projections [(activity (state-schema "count") #{"Deposited"} :partition-count 4)])
+          apps (vec (repeatedly 3 #(start {"wallet" context} :background? false)))]
+      (try
+        (deposit-to-every-wallet! (first apps) 5)
+        (run! deref (mapv #(future (skilj/catch-up! %)) apps))
+        (run! skilj/catch-up! apps)
+        (is (= (zipmap wallets (repeat 5)) (activity-counts (first apps))))
+        (is (= 59 (activity-caught-up-to (first apps))))
+        (finally (run! skilj/stop! apps))))))
+
+(deftest changing-the-partition-count-needs-no-rebuild
+  (when-db
+    (let [declare #(with-projections [(activity (state-schema "count") #{"Deposited"} :partition-count %)])
+          a (start {"wallet" (declare 1)} :background? false)]
+      (deposit-to-every-wallet! a 1)
+      (skilj/catch-up! a)
+      (is (empty? (partition-progress a)) "an unpartitioned projection has no partition rows")
+      (skilj/stop! a)
+      (let [b (start {"wallet" (declare 3)} :background? false)]
+        (try
+          (is (= {:pending nil :building nil} (skilj/projection-rebuilds b "wallet" "Activity")))
+          (deposit-to-every-wallet! b 1)
+          (skilj/catch-up! b)
+          (testing "new partitions start where the projection was, so nothing is folded twice"
+            (is (= (zipmap wallets (repeat 2)) (activity-counts b)))
+            (is (= (zipmap (range 3) (repeat 23)) (partition-progress b))))
+          (finally (skilj/stop! b))))
+      (let [c (start {"wallet" (declare 2)} :background? false)]
+        (try
+          (deposit-to-every-wallet! c 1)
+          (skilj/catch-up! c)
+          (testing "fewer partitions: a leftover partition row doesn't hold caught_up_to back"
+            (is (= (zipmap wallets (repeat 3)) (activity-counts c)))
+            (is (= 35 (activity-caught-up-to c)))
+            (is (= {0 35 1 35 2 23} (partition-progress c))))
+          (finally (skilj/stop! c)))))))
+
+(deftest a-partitioned-projection-pauses-while-a-rebuild-is-staged
+  (when-db
+    (let [a (start {"wallet" (with-projections [(activity (state-schema "count") #{"Deposited"} :partition-count 2)])}
+                   :background? false)]
+      (deposit-to-every-wallet! a 1)
+      (skilj/catch-up! a)
+      (skilj/stop! a)
+      (let [b (start {"wallet" (with-projections [(activity (state-schema "count" "extra") #{"Deposited"}
+                                                            :partition-count 2)])}
+                     :background? false)]
+        (try
+          (deposit-to-every-wallet! b 1)
+          (skilj/catch-up! b)
+          (is (= (zipmap wallets (repeat 1)) (activity-counts b)))
+          (is (= 11 (activity-caught-up-to b)))
+          (testing "promoted, it folds live again per partition"
+            (skilj/rebuild-projection! b "wallet" "Activity")
+            (skilj/catch-up! b)
+            (is (= (zipmap wallets (repeat 2)) (activity-counts b)))
+            (deposit-to-every-wallet! b 1)
+            (skilj/catch-up! b)
+            (is (= (zipmap wallets (repeat 3)) (activity-counts b)))
+            (is (= 35 (activity-caught-up-to b))))
+          (finally (skilj/stop! b)))))))
+
+(deftest a-partition-count-must-be-positive
+  (when-db
+    (is (= :invalid-registration
+           (error-of #(start {"wallet" (with-projections [(activity (state-schema "count") #{"Deposited"}
+                                                                    :partition-count 0)])}))))))

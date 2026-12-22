@@ -6,6 +6,7 @@
     skilj.json-test
     skilj.migrate-test
     skilj.schema-test
+    skilj.projections-test
     skilj.integration-test])
 
 (defn run [& _]

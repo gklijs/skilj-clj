@@ -46,7 +46,7 @@
 --   recurring deadlines, command approval where a type opts in,
 --   cross-context routes and operator-retryable parked deliveries,
 --   live projection-state subscriptions, master-key providers and
---   rotation, segmented parallel projection processing, a per-caller
+--   rotation, partitioned parallel catch-up of async projections, a per-caller
 --   GraphQL schema, and the optional required_role gate on a command
 --   type - and two independent
 --   authentication tracks:
@@ -99,10 +99,11 @@
 --     DeliverySpansInstances and TypeRegistration's
 --     RegistrationReachesEveryInstance). What stays excluded is
 --     everything that would require instances to know about each other
---     at all: nothing here elects, discovers, addresses or partitions
---     across them, and an instance reaches every other only through the
---     shared database, which remains the only shared infrastructure this
---     library assumes
+--     at all: nothing here elects, discovers or addresses them, and an
+--     instance reaches every other only through the shared database,
+--     which remains the only shared infrastructure this library assumes.
+--     Partitioned catch-up divides work between instances through claims
+--     in that database, without any instance knowing of another
 --   - The GraphQL wire contract itself, beyond identity resolution and
 --     the surfaces specified here: how a Projection.schema becomes a
 --     concrete GraphQL type, field and argument naming, paging and error
@@ -2139,16 +2140,12 @@ entity Projection {
     -- past.
     caught_up_to: Integer?
 
-    -- Optional segmentation (docs/architecture.md §51): a projection may
-    -- be split into N independent segments, each folded by its own consumer
-    -- in parallel, with seg = hash(tag value) mod segments. segment_key
-    -- names the tag key whose values choose the segment; null means no
-    -- segmentation. A segmented projection's instances in different
-    -- segments are independent read models even though they share the
-    -- projection's name and schema. Adding or changing segmentation is a
-    -- rebuild, because the fold boundaries moved.
-    segments: Integer?
-    segment_key: String?
+    -- No partitioning field: how many partitions an async projection's
+    -- catch-up is split into is declared in code, next to project(), and
+    -- never registered. It only divides the work between instances and
+    -- cannot change what is folded, so it has no place in what
+    -- RegisterProjection reconciles (see the partitioned catch-up note
+    -- above the rules).
 
     -- A projection's own instance data may be a single value or many,
     -- each independently addressed by a caller-supplied key (see
@@ -2190,7 +2187,7 @@ entity Projection {
 -- While any rebuild is pending or building, the deployed fold may update
 -- the live generation only with explicit LIVE_FOLD_COMPATIBLE permission:
 -- the developer asserts preservation of the live schema and its meaning.
--- Otherwise live folding and caught_up_to pause, for ordinary and segmented
+-- Otherwise live folding and caught_up_to pause, for ordinary and partitioned
 -- consumers. Sync writes fail with live_fold_paused rather than commit stale
 -- state. Fold updates are transactional; failures preserve prior live state.
 -- Queries continue serving that state; caught_up_to and the rebuild status
@@ -2207,8 +2204,6 @@ entity ProjectionRebuild {
     schema_version: Integer
     consumed_event_types: Set<EventType>
     sync: Boolean
-    segments: Integer?
-    segment_key: String?
 
     -- Highest Event.sequence within the projection's bounded context this
     -- rebuild has processed under the new definition, tracked exactly as
@@ -3044,6 +3039,29 @@ default SystemCreator skilj = { }
 --     (see Projection), the set to update is resolved statically, with no
 --     runtime discovery. This is deliberate friction, not a fast path:
 --     see Projection.sync.
+--
+-- Partitioned catch-up. A process may declare, next to an async
+-- projection's project(), a partition count above one, so that several
+-- instances share that projection's asynchronous catch-up instead of
+-- each walking all of it. Each instance key project() folds into belongs
+-- to exactly one partition: the 64-bit FNV-1a hash of the key's UTF-8
+-- bytes, taken unsigned, modulo the count. Every process must compute
+-- the same partition for a key, whatever language it is written in. Per
+-- pass, an instance folds a partition only if it wins that partition's
+-- claim, a non-blocking lock taken through the shared database and held
+-- for one transaction, and records the partition's own position.
+-- Projection.caught_up_to is then the lowest position among the
+-- partitions below the count, and never moves backwards; a partition
+-- with no position yet starts at caught_up_to, so raising the count
+-- replays nothing. The claim only saves work: each instance's state
+-- records the last event folded into it, and an event at or below that
+-- is never folded again, so two processes folding the same partition, or
+-- disagreeing on the count during a rolling deploy, waste work but fold
+-- nothing twice. Because every key still receives each of its events
+-- once and in order, the folded result is the same for any count, which
+-- is why the count is not registered and changing it is no rebuild. Sync
+-- projections, a sync projection's history fold at registration, and a
+-- rebuild's replay are never partitioned.
 --
 -- Both places run in a process, and project() is that process's own
 -- code. Processes of different versions can share one deployment (a
@@ -7905,7 +7923,7 @@ rule RegisterCommandType {
 
 rule RegisterProjection {
     when: RegisterProjection(access_mapping, bounded_context, name, schema,
-        consumed_event_types, sync, requires_capability?, owner_tag_key?, segments?, segment_key?)
+        consumed_event_types, sync, requires_capability?, owner_tag_key?)
     requires: access_mapping.status = active
     requires: access_mapping.level = admin
     -- Schema/rebuild changes affect every owner, so scoped admins cannot make them.
@@ -7915,10 +7933,6 @@ rule RegisterProjection {
     requires: valid_type_name(name)
     requires: valid_schema(schema)
     requires: requires_capability = null or valid_capability_name(requires_capability)
-    requires: (segments = null and segment_key = null)
-        or (segments != null and segments > 0 and segment_key != null
-            and bounded_context.event_types.any(et =>
-                et.tag_mappings.any(m => m.key = segment_key)))
 
     -- Every EventType a projection consumes must belong to the same
     -- bounded context: a projection is built from its own context's
@@ -7962,13 +7976,6 @@ rule RegisterProjection {
 
     let becoming_sync = exists existing and existing.sync = false and sync = true
 
-    -- Segmentation is part of the fold boundary, so changing it is a
-    -- non-trivial change like a schema change: the existing rows were
-    -- folded under different segments.
-    let segmentation_changed =
-        exists existing
-        and (existing.segments != segments or existing.segment_key != segment_key)
-
     -- Every event this bounded context has ever committed, named once
     -- because the first-time case below needs both whether it holds
     -- anything relevant and where it currently ends. Expressed as a
@@ -7995,8 +8002,7 @@ rule RegisterProjection {
 
     let rebuild_needed =
         exists existing
-        and (schema_changed or consumed_change_has_history or becoming_sync
-            or segmentation_changed)
+        and (schema_changed or consumed_change_has_history or becoming_sync)
 
     -- At most one pending rebuild exists per projection
     -- (UniqueRebuildPerProjectionAndStatus), so this is the row to
@@ -8015,8 +8021,6 @@ rule RegisterProjection {
                 sync: sync,
                 requires_capability: requires_capability,
                 owner_tag_key: owner_tag_key,
-                segments: segments,
-                segment_key: segment_key,
                 -- The bounded context's latest committed sequence, not
                 -- merely the latest one of a consumed type: the history is
                 -- folded through the same black-box project() an async
@@ -8048,8 +8052,6 @@ rule RegisterProjection {
                     if schema_changed: existing.schema_version + 1 else: existing.schema_version
                 staged.consumed_event_types = consumed_event_types
                 staged.sync = sync
-                staged.segments = segments
-                staged.segment_key = segment_key
                 staged.caught_up_to = null
             else:
                 ProjectionRebuild.created(
@@ -8059,8 +8061,6 @@ rule RegisterProjection {
                         if schema_changed: existing.schema_version + 1 else: existing.schema_version,
                     consumed_event_types: consumed_event_types,
                     sync: sync,
-                    segments: segments,
-                    segment_key: segment_key,
                     caught_up_to: null,
                     status: pending
                 )
@@ -8071,8 +8071,6 @@ rule RegisterProjection {
             -- registration non-trivial.
             existing.consumed_event_types = consumed_event_types
             existing.sync = sync
-            existing.segments = segments
-            existing.segment_key = segment_key
             existing.requires_capability = requires_capability
             existing.owner_tag_key = owner_tag_key
 }
@@ -11781,8 +11779,6 @@ surface TypeRegistration {
     exposes:
         for projection in bounded_context.projections:
             projection.name
-            projection.segments
-            projection.segment_key
             for rebuild in projection.rebuilds:
                 rebuild.status
                 rebuild.schema_version
@@ -11836,7 +11832,7 @@ surface TypeRegistration {
             sensitive_fields, private_fields, blob_fields, rest_trigger_allowed, owner_tag_key?)
             when bounded_context.status = active
         RegisterProjection(access_mapping, bounded_context, name, schema,
-            consumed_event_types, sync, requires_capability?, owner_tag_key?, segments?, segment_key?)
+            consumed_event_types, sync, requires_capability?, owner_tag_key?)
             when bounded_context.status = active
         RebuildProjection(access_mapping, projection)
         DiscardProjectionRebuild(access_mapping, projection)

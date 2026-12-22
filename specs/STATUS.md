@@ -25,6 +25,8 @@ listed here as a gap.
   (`:live-fold-compatible`). In-process, so without access checks.
 - Async projection catch-up. Sync projection folds, including skilj's refusal of a write
   that consumes a sync projection the instance doesn't declare.
+- Partitioned catch-up of async projections (`:partition-count`), sharing partitions with
+  skilj instances.
 - `QueryProjection`, in-process and without access checks.
 - The `derive_tags` number rule, checked against recorded serde_json output
   (`test/skilj/serde_numbers.tsv`).
@@ -60,7 +62,6 @@ listed here as a gap.
   `SubmitCommandBatch`, `TriggerCommandBatch`), upcasting.
 - **Bounded context administration** beyond creating the contexts an application declares:
   `ListBoundedContexts`, `ArchiveBoundedContext`, `DeleteBoundedContext` and templating.
-- **Segmented projections** (`segments`, `segment_key`, `projection_partition_progress`).
 - A projection's owner tag key and required capability are stored, not enforced.
 
 ## Known deviations

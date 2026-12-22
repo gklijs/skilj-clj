@@ -123,6 +123,13 @@ projections is paused. Declare `:live-fold-compatible true` on the projection to
 folding the live projection anyway. That asserts the new fold keeps the live schema and its
 meaning.
 
+**Partitions.** An async projection can be split so several instances catch it up in
+parallel: declare `:partition-count 4`, for example. Each instance key (what `:keys` returns)
+goes to one partition by hash, and each partition is folded by whichever instance wins its
+advisory lock that tick. The hash, the lock keys and the progress rows are skilj's
+(`PARTITION_COUNT`), so Rust and Clojure instances share the partitions. The count isn't
+registered, so changing it needs no rebuild. Sync projections and rebuilds ignore it.
+
 ## API
 
 | | |
@@ -171,7 +178,7 @@ The Rust library is much larger than this port. Not here: GraphQL, REST and MCP 
 roles, grants and access tokens; encryption of sensitive fields and subject erasure; blind
 tags; private fields; blobs; snapshots; retractions and doubts; deadlines and scheduled events;
 command approval; external and direct event creation; cross-context routes; upcasting;
-segmented projections; parked deliveries; broker bridges. The tables for all of these exist,
+parked deliveries; broker bridges. The tables for all of these exist,
 since the schema is skilj's, and Rust instances keep using them.
 
 ## Building and testing

@@ -223,6 +223,9 @@
   (when-not (and (string? name) (fn? project) (seq consumes))
     (throw (ex-info "a projection needs a :name, a :project function and :consumes"
                     {:skilj/error :invalid-registration :projection name})))
+  (when-not (or (nil? (:partition-count p)) (pos-int? (:partition-count p)))
+    (throw (ex-info (str "projection " name "'s :partition-count must be a positive integer")
+                    {:skilj/error :invalid-registration :projection name})))
   (when-not (schema/valid-schema? schema)
     (throw (ex-info (str "projection " name " has no valid JSON Schema")
                     {:skilj/error :invalid-schema :name name})))
