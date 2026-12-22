@@ -1,0 +1,322 @@
+(ns skilj.registry
+  "Registering event types, command types and projections in a bounded
+  context's `event_types`/`command_types`/`projections` tables - the rows
+  skilj (Rust) reads its registrations from, so a type registered here is
+  registered for Rust too, and the other way round.
+
+  Registration is an idempotent upsert: an unchanged definition writes
+  nothing (and so doesn't bump the registrations generation)."
+  (:require [clojure.string :as str]
+            [clojure.tools.logging :as log]
+            [next.jdbc :as jdbc]
+            [skilj.db :as db]
+            [skilj.json :as json]
+            [skilj.projections :as projections]
+            [skilj.query :as q]
+            [skilj.schema :as schema]))
+
+(defn- json-array [s] (or (json/read-str s) []))
+
+(def ^:private type-columns
+  "name, schema, schema_version, owner_tag_key, registered_by_version,
+   tag_mappings::text AS tag_mappings, sensitive_fields::text AS sensitive_fields,
+   private_fields::text AS private_fields, blob_fields::text AS blob_fields")
+
+(defn protections
+  "What a stored type declares that this port can't honour: encrypted
+  (sensitive), private and blob fields, and blind tags. A command or event of
+  such a type is only written by skilj (Rust)."
+  [row]
+  (cond-> []
+    (seq (json-array (:sensitive_fields row))) (conj :sensitive-fields)
+    (seq (json-array (:private_fields row))) (conj :private-fields)
+    (seq (json-array (:blob_fields row))) (conj :blob-fields)
+    (some #(get % "blind") (json-array (:tag_mappings row))) (conj :blind-tags)))
+
+(defn- check-definition! [kind {:keys [name schema tag-mappings]}]
+  (when-not (and (string? name) (seq name))
+    (throw (ex-info (str kind " needs a :name") {:skilj/error :invalid-registration})))
+  (when-not (schema/valid-schema? schema)
+    (throw (ex-info (str kind " " name " has no valid JSON Schema")
+                    {:skilj/error :invalid-schema :name name})))
+  (doseq [m tag-mappings]
+    (when (:blind m)
+      (throw (ex-info (str kind " " name ": blind tag mappings aren't supported by skilj-clj")
+                      {:skilj/error :unsupported :name name})))
+    (when-not (and (string? (:key m)) (string? (:field m)))
+      (throw (ex-info (str kind " " name ": a tag mapping needs a string :key and :field")
+                      {:skilj/error :invalid-registration :name name :mapping m})))))
+
+(defn- skip-for-version?
+  "Whether a newer application version registered the row, which an older
+  one leaves alone (skilj's `registered_by_version`, §104)."
+  [row version table name]
+  (when (and version (:registered_by_version row) (> (:registered_by_version row) version))
+    (log/warnf "skilj: %s %s was registered by application version %d, newer than %d; leaving it"
+               table name (:registered_by_version row) version)
+    true))
+
+(defn- refuse-protected! [kind row]
+  (when-let [p (seq (protections row))]
+    (throw (ex-info (str kind " " (:name row) " is registered with " (vec p)
+                         ", which skilj-clj can't honour; leave its registration to skilj (Rust)")
+                    {:skilj/error :protected-type :name (:name row) :protections (vec p)}))))
+
+(defn- refusal [kind name msg data]
+  (ex-info (str kind " " name " " msg) (assoc data :name name)))
+
+(defn- evolution-problem
+  "Why re-registering `row` with `schema-text` and `mappings` (parsed JSON)
+  isn't allowed: the schema must stay backwards compatible, and tag mapping
+  keys are additive-only (skilj's RegisterEventType/RegisterCommandType).
+  nil when it is allowed."
+  [kind name row schema-text mappings]
+  (let [incompatible (schema/incompatibilities (:schema row) schema-text)
+        new-keys (set (map #(get % "key") mappings))
+        dropped (remove new-keys (distinct (map #(get % "key") (json-array (:tag_mappings row)))))]
+    (cond
+      (seq incompatible)
+      (refusal kind name (str "has a schema that isn't backwards compatible with the stored one: "
+                              (str/join ", " (map (fn [{:keys [field reason]}]
+                                                    (str (when field (str "field " field ": "))
+                                                         (clojure.core/name reason)))
+                                                  incompatible)))
+               {:skilj/error :schema-incompatible :incompatibilities incompatible})
+      (seq dropped)
+      (refusal kind name (str "drops tag mapping keys " (vec dropped)
+                              ", which its stored events carry; keys are additive-only")
+               {:skilj/error :tag-mapping-key-dropped :dropped (vec dropped)}))))
+
+(defn- older-than-stored?
+  "Whether `row` is a compatible evolution of what this instance declares, so
+  the declaration is only older: a newer instance registered the row."
+  [row schema-text mappings]
+  (and (schema/backwards-compatible? schema-text (:schema row))
+       (let [stored-keys (set (map #(get % "key") (json-array (:tag_mappings row))))]
+         (every? stored-keys (map #(get % "key") mappings)))))
+
+(defn- register-type!
+  "Upserts an event or command type. Its schema version is 1 when it is
+  created and goes up by one whenever its schema changes, as skilj keeps it.
+  `extra` holds the table's own columns (`{column value}`). Returns true when
+  it wrote anything."
+  [tx context table kind {:keys [name schema tag-mappings owner-tag-key] :as definition}
+   extra app-version]
+  (check-definition! kind definition)
+  (let [table-name (str (db/schema-ident context) "." table)
+        schema-text (schema/schema-text schema)
+        mappings-text (json/write-str (mapv q/mapping->json tag-mappings))
+        mappings (json/read-str mappings-text)
+        extra (sort-by key extra)
+        row (db/query-one tx [(str "SELECT " type-columns
+                                   (apply str (map #(str ", " (key %)) extra))
+                                   " FROM " table-name " WHERE name = ? FOR UPDATE") name])]
+    (cond
+      (nil? row)
+      (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
+                                      " tag_mappings, owner_tag_key, registered_by_version"
+                                      (apply str (map #(str ", " (key %)) extra))
+                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?"
+                                      (apply str (repeat (count extra) ", ?")) ")")
+                                 name schema-text mappings-text owner-tag-key app-version]
+                                (map val extra)))
+          true)
+
+      (skip-for-version? row app-version table name) false
+
+      (and (= schema-text (:schema row))
+           (= mappings (json/read-str (:tag_mappings row)))
+           (= owner-tag-key (:owner_tag_key row))
+           (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
+           (or (nil? app-version) (= app-version (:registered_by_version row))))
+      false
+
+      :else
+      (if-let [problem (evolution-problem kind name row schema-text mappings)]
+        (if (older-than-stored? row schema-text mappings)
+          (do (log/warnf "skilj: %s %s is registered with a newer definition than this instance declares; keeping it"
+                         kind name)
+              false)
+          (throw problem))
+        (do (refuse-protected! kind row)
+            (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
+                                      " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
+                                      " tag_mappings = ?::jsonb, owner_tag_key = ?,"
+                                      " registered_by_version = COALESCE(?, registered_by_version)"
+                                      (apply str (map #(str ", " (key %) " = ?") extra))
+                                      " WHERE name = ?")
+                                 schema-text schema-text mappings-text owner-tag-key app-version]
+                                (into (map val extra))
+                                (conj name)))
+            true)))))
+
+(defn register-event-type!
+  "Upserts an event type. `{:name :schema :tag-mappings [] :owner-tag-key
+  nil}`. A new type takes no external, direct or system-triggered creation,
+  and no event reads; this port doesn't change those flags on an existing
+  one. Returns true when it wrote anything."
+  [tx context definition app-version]
+  (if (db/query-one tx [(str "SELECT 1 FROM " (db/schema-ident context) ".event_types WHERE name = ?")
+                        (:name definition)])
+    (register-type! tx context "event_types" "event type" definition {} app-version)
+    (register-type! tx context "event_types" "event type" definition
+                    {"external_creation_allowed" false "direct_creation_allowed" false
+                     "system_triggered_allowed" false "event_read_allowed" false}
+                    app-version)))
+
+(defn register-command-type!
+  "Upserts a command type. `{:name :schema :tag-mappings [] :owner-tag-key
+  nil :rest-trigger-allowed false}`. The decide function and consistency
+  query live in code, as in skilj (Rust). Returns true when it wrote
+  anything."
+  [tx context {:keys [rest-trigger-allowed] :as definition} app-version]
+  (register-type! tx context "command_types" "command type" definition
+                  {"rest_trigger_allowed" (boolean rest-trigger-allowed)} app-version))
+
+(defn- update-live-projection!
+  "Writes what a registration changes on the live row: always the owner tag
+  key and the application version, and with a `trivial` change
+  (`{:sync .. :consumes ..}`) the consumed types and sync flag."
+  [tx context name owner-tag-key app-version {:keys [sync consumes] :as trivial}]
+  (let [s (db/schema-ident context)]
+    (if trivial
+      (do (db/execute! tx [(str "UPDATE " s ".projections SET sync = ?, owner_tag_key = ?,"
+                                " registered_by_version = COALESCE(?, registered_by_version)"
+                                " WHERE name = ?")
+                           sync owner-tag-key app-version name])
+          (db/execute! tx [(str "DELETE FROM " s ".projection_consumed_event_types"
+                                " WHERE projection_name = ?") name])
+          (doseq [t (sort consumes)]
+            (db/execute! tx [(str "INSERT INTO " s ".projection_consumed_event_types"
+                                  " (projection_name, event_type_name) VALUES (?, ?)") name t])))
+      (db/execute! tx [(str "UPDATE " s ".projections SET owner_tag_key = ?,"
+                            " registered_by_version = COALESCE(?, registered_by_version)"
+                            " WHERE name = ?")
+                       owner-tag-key app-version name]))))
+
+(defn- has-events-of? [tx context types]
+  (and (seq types)
+       (:e (db/query-one tx [(str "SELECT EXISTS (SELECT 1 FROM " (db/schema-ident context)
+                                  ".events WHERE event_type_name = ANY(?::text[])) AS e")
+                             (into-array String types)]))))
+
+(defn register-projection!
+  "Registers a projection - skilj's RegisterProjection, under the bounded
+  context's sequence lock so the stream doesn't move while it is read.
+
+  - New: created at schema version 1. A sync one is folded over the history
+    now, so no event slips past it; an async one starts at the beginning and
+    is caught up in the background.
+  - A trivial change - sync turning async, or a consumed event type added or
+    dropped that has no events - is applied to the live projection.
+  - Any other change - the schema, a consumed type that has events, async
+    turning sync - is staged as a pending rebuild, and the live projection
+    keeps its definition and content until the rebuild is triggered
+    (`skilj.core/rebuild-projection!`) and promoted. A pending rebuild is
+    restaged, a building one left alone.
+
+  The schema may only change backwards compatibly. One that is an older
+  version of the stored schema is left alone, with a warning: a newer
+  instance registered it. Returns true when it wrote anything."
+  [tx context {:keys [name schema sync consumes owner-tag-key project] :as p}
+   app-version]
+  (when-not (and (string? name) (fn? project) (seq consumes))
+    (throw (ex-info "a projection needs a :name, a :project function and :consumes"
+                    {:skilj/error :invalid-registration :projection name})))
+  (when-not (schema/valid-schema? schema)
+    (throw (ex-info (str "projection " name " has no valid JSON Schema")
+                    {:skilj/error :invalid-schema :name name})))
+  (let [s (db/schema-ident context)
+        schema-text (schema/schema-text schema)
+        sync (boolean sync)
+        consumes (set consumes)
+        _ (db/query-one tx [(str "SELECT next_value FROM " s ".sequence FOR UPDATE")])
+        row (db/query-one tx [(str "SELECT * FROM " s ".projections WHERE name = ? FOR UPDATE") name])
+        stored-consumes (set (map :event_type_name
+                                  (db/query tx [(str "SELECT event_type_name FROM " s
+                                                     ".projection_consumed_event_types"
+                                                     " WHERE projection_name = ?") name])))]
+    (cond
+      (nil? row)
+      (do (db/execute! tx [(str "INSERT INTO " s ".projections (name, schema, schema_version, sync,"
+                                " caught_up_to, owner_tag_key, registered_by_version)"
+                                " VALUES (?, ?, 1, ?, NULL, ?, ?)")
+                           name schema-text sync owner-tag-key app-version])
+          (doseq [t (sort consumes)]
+            (db/execute! tx [(str "INSERT INTO " s ".projection_consumed_event_types"
+                                  " (projection_name, event_type_name) VALUES (?, ?)") name t]))
+          (when sync
+            (let [hi (:next_value (db/query-one tx [(str "SELECT next_value FROM " s ".sequence")]))]
+              (projections/fold-history! tx context p -1 hi)
+              (when (>= hi 0) (projections/set-caught-up! tx context name hi))))
+          true)
+
+      (skip-for-version? row app-version "projection" name) false
+
+      (not (schema/backwards-compatible? (:schema row) schema-text))
+      (if (schema/backwards-compatible? schema-text (:schema row))
+        (do (log/warnf "skilj: projection %s/%s is registered with a newer state schema than this instance declares; keeping it"
+                       context name)
+            false)
+        (throw (ex-info (str "projection " name "'s schema isn't backwards compatible with the stored one: "
+                             (str/join ", " (map (fn [{:keys [field reason]}]
+                                                   (str (when field (str "field " field ": "))
+                                                        (clojure.core/name reason)))
+                                                 (schema/incompatibilities (:schema row) schema-text))))
+                        {:skilj/error :schema-incompatible :projection name
+                         :incompatibilities (schema/incompatibilities (:schema row) schema-text)})))
+
+      :else
+      (let [schema-changed (not= schema-text (:schema row))
+            changed-types (into (remove stored-consumes consumes) (remove consumes stored-consumes))
+            rebuild? (or schema-changed
+                         (has-events-of? tx context changed-types)
+                         (and (not (:sync row)) sync))
+            owner-or-version-changed (or (not= owner-tag-key (:owner_tag_key row))
+                                         (and app-version (not= app-version (:registered_by_version row))))]
+        (if rebuild?
+          (let [staged {:schema schema-text
+                        :schema-version (cond-> (:schema_version row) schema-changed inc)
+                        :sync sync
+                        :consumes (into (sorted-set) consumes)}
+                pending (:pending (projections/rebuilds tx context name))
+                restage? (not= staged (select-keys pending [:schema :schema-version :sync :consumes]))]
+            (when restage?
+              (projections/upsert-rebuild! tx context name "pending" staged)
+              (log/warnf (str "skilj: projection %s/%s changed in a way its content can't follow; a rebuild"
+                              " is staged, and the live projection %s until it is promoted."
+                              " Start it with skilj.core/rebuild-projection!.")
+                         context name
+                         (if (:live-fold-compatible p) "keeps folding" "pauses")))
+            (when owner-or-version-changed
+              (update-live-projection! tx context name owner-tag-key app-version nil))
+            (boolean (or restage? owner-or-version-changed)))
+          (let [trivial? (or (not= sync (:sync row)) (not= consumes stored-consumes))]
+            (when (or trivial? owner-or-version-changed)
+              (update-live-projection! tx context name owner-tag-key app-version
+                                       (when trivial? {:sync sync :consumes consumes})))
+            (boolean (or trivial? owner-or-version-changed))))))))
+
+(defn register-context!
+  "Registers everything a bounded context definition declares, in one
+  transaction. Returns true when anything changed."
+  [ds context {:keys [event-types command-types projections]} app-version]
+  (let [changed (jdbc/with-transaction [tx ds]
+                  (let [results (doall
+                                 (concat
+                                  (for [d event-types] (register-event-type! tx context d app-version))
+                                  (for [d command-types] (register-command-type! tx context d app-version))
+                                  (for [d projections] (register-projection! tx context d app-version))))]
+                    (boolean (some true? results))))]
+    (when changed (db/notify-registration-changed! ds))
+    changed))
+
+(defn command-type [connectable context name]
+  (db/query-one connectable [(str "SELECT " type-columns " FROM "
+                                  (db/schema-ident context) ".command_types WHERE name = ?") name]))
+
+(defn event-types [connectable context names]
+  (into {} (map (juxt :name identity))
+        (db/query connectable [(str "SELECT " type-columns " FROM "
+                                    (db/schema-ident context) ".event_types WHERE name = ANY(?::text[])")
+                               (into-array String names)])))

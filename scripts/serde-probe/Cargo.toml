@@ -1,0 +1,11 @@
+# Prints, per JSON number literal on stdin, the tag value skilj derives and the
+# payload text it stores. Pin serde_json to the version in skilj's Cargo.lock and keep
+# float_roundtrip, which skilj gets through jsonschema. Regenerate the fixture with:
+#   CARGO_TARGET_DIR=target/rust-probe cargo run --manifest-path scripts/serde-probe/Cargo.toml < literals > ...
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
+zmij = "=1.0.23"

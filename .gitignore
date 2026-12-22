@@ -1,0 +1,37 @@
+# Build output: Maven, the Clojure CLI, and the Rust serde probe (any target/)
+target/
+.cpcache/
+*.jar
+*.class
+classes/
+
+# REPL and tooling state
+.nrepl-port
+.rebel_readline_history
+.lsp/
+.clj-kondo/.cache/
+.portal/
+.calva/output-window/
+
+# JetBrains IDEs (Cursive)
+/.idea/
+*.iml
+*.ipr
+*.iws
+out/
+
+# VS Code
+.vscode/
+
+# Claude Code: personal settings stay local
+.claude/settings.local.json
+
+# Local environment
+.env
+.env.*
+
+# OS clutter
+.DS_Store
+Thumbs.db
+*~
+*.swp

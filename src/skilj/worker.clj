@@ -1,0 +1,83 @@
+(ns skilj.worker
+  "One background thread per engine: it LISTENs on `skilj_events` (sent by
+  every skilj instance, Rust or Clojure, after each write), catches up async
+  projections and building rebuilds, promotes caught-up rebuilds, and feeds
+  subscriptions. Notifications are only a wake-up -
+  the thread also polls, so a lost notification delays nothing for long."
+  (:require [clojure.tools.logging :as log]
+            [skilj.events :as events]
+            [skilj.json :as json]
+            [skilj.projections :as projections])
+  (:import (java.sql Connection)
+           (org.postgresql PGConnection PGNotification)))
+
+(defn- drain-notifications
+  "Waits up to `timeout-ms` for notifications; the bounded contexts they name."
+  [^Connection conn timeout-ms]
+  (let [pg (.unwrap conn PGConnection)
+        ns (.getNotifications pg (int timeout-ms))]
+    (into #{}
+          (keep (fn [^PGNotification n]
+                  (when (= "skilj_events" (.getName n))
+                    (get (json/read-str (.getParameter n)) "bounded_context"))))
+          ns)))
+
+(defn- catch-up-projections!
+  "Catches up the declared async projections, and the building rebuilds of
+  every declared projection, promoting each rebuild once it is caught up."
+  [ds contexts]
+  (doseq [[context {:keys [projections]}] contexts
+          p projections]
+    (try
+      (when-not (:sync p)
+        (while (pos? (projections/catch-up! ds context p))))
+      (projections/advance-rebuild! ds context p)
+      (catch Exception e
+        (log/warnf e "skilj: catching up projection %s/%s failed" context (:name p))))))
+
+(defn- feed-subscriptions! [ds subscriptions]
+  (doseq [[_ {:keys [context handler position]}] @subscriptions]
+    (try
+      (loop []
+        (let [batch (events/read-events ds context {:after @position :limit 500})]
+          (doseq [e batch]
+            (handler e)
+            (reset! position (:sequence e)))
+          (when (= 500 (count batch)) (recur))))
+      (catch Exception e
+        (log/warnf e "skilj: a subscription to %s failed at sequence %d; retrying" context
+                   (inc @position))))))
+
+(defn start!
+  "Starts the worker; returns a function that stops it."
+  [{:keys [ds contexts subscriptions poll-interval-ms] :or {poll-interval-ms 1000}}]
+  (let [running (atom true)
+        tick (fn []
+               (catch-up-projections! ds contexts)
+               (feed-subscriptions! ds subscriptions))
+        thread
+        (Thread.
+         (fn []
+           (while @running
+             (try
+               (with-open [^Connection conn (.getConnection ds)]
+                 (.setAutoCommit conn true)
+                 (with-open [st (.createStatement conn)]
+                   (.execute st "LISTEN skilj_events"))
+                 (tick)
+                 (while @running
+                   (drain-notifications conn poll-interval-ms)
+                   (tick)))
+               (catch InterruptedException _ (reset! running false))
+               (catch Exception e
+                 (when @running
+                   (log/warn e "skilj: background worker lost its connection; reconnecting")
+                   (try (Thread/sleep (long poll-interval-ms))
+                        (catch InterruptedException _ (reset! running false))))))))
+         "skilj-worker")]
+    (.setDaemon thread true)
+    (.start thread)
+    (fn []
+      (reset! running false)
+      (.interrupt thread)
+      (.join thread 5000))))
