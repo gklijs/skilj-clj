@@ -118,6 +118,16 @@ listed here as a gap.
     `CreateAllEventsSubscription`, `CreateEventTypeSubscription` (with filters),
     `CreateProjectionSubscription` and `DeliverProjectionUpdates`, `DeliverToSubscriptions`
     (each event in order, once, rendered for the grant of the moment).
+- skilj-graphql's request limits (`GraphqlLimits`, §72), with skilj's defaults and the engine's
+  `:graphql-limits` over them: a `POST /graphql` body over `max_request_body_bytes` answered 413
+  before authentication, and a websocket message over it closing the connection; the
+  expensive-field budget (`EXPENSIVE_FIELDS`, aliases and fragment spreads each counted,
+  `query_too_expensive`) with its bounded walk refusing fragment bombs and cycles
+  (`query_too_complex`); async-graphql's complexity and depth limits, measured as
+  async-graphql measures them; and the websocket's subscriptions per connection,
+  `connection_init` timeout and ping interval. Checked against the Rust demo server's answers
+  (`scripts/graphql-conformance.sh`), which also compares the `content-type` skilj answers
+  with (`application/graphql-response+json`).
 - Command approval (§221): a submission of a type with an approval policy - in process,
   over REST or over GraphQL - is stored as a pending proposal (`ProposeCommand`, its payload
   encrypted like a command's, one per idempotency key), approved (claimed, decided as the
@@ -163,9 +173,6 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- skilj-graphql's request limits (`GraphqlLimits`): body size, query depth, complexity and the
-  expensive-field budget (`EXPENSIVE_FIELDS`, which now counts `dryRunCommand` and
-  `capabilityHistory` too). skilj-clj's GraphQL surface doesn't bound a request.
 - `inspectSnapshot` knows no snapshots.
 - **Private fields and keys:** the background master key lifecycle (recording a key in use,
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
@@ -192,6 +199,10 @@ listed here as a gap.
 - On http-kit, a blob upload more than 1 KiB over `:max-blob-bytes` (or 8 MiB, whichever is
   more) is cut off by http-kit with a plain 413, where skilj answers `blob_too_large`. Below
   that the route refuses it with `blob_too_large` itself.
+- On http-kit, a websocket message over `max_request_body_bytes` closes the connection with
+  1009 (message too big); how skilj's axum socket ends it isn't compared. A `POST /graphql`
+  body more than 1 KiB over the limit (and over 8 MiB and the blob limit) is cut off by
+  http-kit with its own plain 413, where skilj answers `request body exceeds N bytes`.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj

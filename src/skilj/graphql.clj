@@ -19,6 +19,7 @@
             [clojure.tools.logging :as log]
             [skilj.access :as access]
             [skilj.db :as db]
+            [skilj.graphql.limits :as limits]
             [skilj.json :as json]
             [skilj.rest :as rest])
   (:import (graphql ExecutionInput GraphQL GraphQLError GraphqlErrorBuilder)
@@ -476,16 +477,28 @@
                       (.build))]
         [schema (.execute gql input)]))))
 
+(defn- limit-refusal
+  "The answer to a request breaking one of the engine's `GraphqlLimits`, or
+  nil: no data, and the error without a location, as async-graphql answers
+  a request refused before it is validated."
+  [engine query]
+  (when-let [[code message] (limits/violation (limits/of engine) query)]
+    (array-map "data" nil
+               "errors" [(cond-> (array-map "message" message)
+                           code (assoc "extensions" (error-extensions code)))])))
+
 (defn execute
   "Executes a GraphQL request `{:query :variables :operation-name}` for
   `caller` (a Role, or nil). Returns the response as a map, ready for JSON.
   A subscription needs a WebSocket, as in skilj."
   [engine caller {:keys [query operation-name] :as request}]
+  (if-let [refusal (limit-refusal engine query)]
+    refusal
   (if (subscription-operation? query operation-name)
     (array-map "data" nil "errors" [(array-map "message" "Subscriptions are not supported on this transport.")])
     (if-let [[schema result] (run engine caller nil request)]
       (ordered schema (.toSpecification ^graphql.ExecutionResult result))
-      (array-map "data" nil))))
+      (array-map "data" nil)))))
 
 (defn- stream-error
   "The response a subscription stream ends with when it fails: no data, and
@@ -505,6 +518,8 @@
   for a query or mutation, one per item for a subscription), then `on-done`
   is called. Returns a function that cancels a running subscription."
   [engine caller connection request on-next on-done]
+  (if-let [refusal (limit-refusal engine (:query request))]
+    (do (on-next refusal) (on-done) (fn []))
   (let [[schema ^graphql.ExecutionResult result] (run engine caller connection request)
         data (when result (.getData result))
         subscription? (subscription-operation? (:query request) (:operation-name request))]
@@ -519,7 +534,7 @@
                       (onError [_ t] (on-next (stream-error t)) (on-done))
                       (onComplete [_] (on-done))))
         (fn [] (when (realized? subscription) (.cancel ^Subscription @subscription))))
-      :else (do (on-next (ordered schema (.toSpecification result) subscription?)) (on-done) (fn [])))))
+      :else (do (on-next (ordered schema (.toSpecification result) subscription?)) (on-done) (fn []))))))
 
 (defn- auth-error [code message]
   (array-map "data" nil
@@ -546,10 +561,17 @@
   "The `/graphql` endpoint for `engine`, as a function from a request map
   to a response map (see `skilj.rest/handler`)."
   [engine]
-  (fn [{:keys [method headers body]}]
-    (let [header (some (fn [[k v]] (when (.equalsIgnoreCase "authorization" ^String k) v)) headers)]
-      (if-not (= "POST" (str/upper-case (or method "")))
+  (fn [{:keys [method headers body body-bytes]}]
+    (let [header (some (fn [[k v]] (when (.equalsIgnoreCase "authorization" ^String k) v)) headers)
+          max-body (:max-request-body-bytes (limits/of engine))]
+      (cond
+        (not= "POST" (str/upper-case (or method "")))
         {:status 405 :headers {"allow" "POST"} :body ""}
+        ;; skilj-graphql's `limit_request_body`: before authentication or parsing.
+        (> (long (or body-bytes (count (.getBytes (str body) "UTF-8")))) (long max-body))
+        {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+         :body (str "request body exceeds " max-body " bytes")}
+        :else
         (let [caller (caller-for engine header)
               response (if (:error caller)
                          (:error caller)
@@ -559,4 +581,4 @@
                              (execute engine caller {:query (get req "query")
                                                      :variables (get req "variables")
                                                      :operation-name (get req "operationName")}))))]
-          {:status 200 :headers {"content-type" "application/json"} :body (json/write-ordered response)})))))
+          {:status 200 :headers {"content-type" "application/graphql-response+json"} :body (json/write-ordered response)})))))

@@ -104,7 +104,13 @@
                                   bounded context's own blob_bytes table, as skilj's PostgresBlobStore)
     :max-blob-bytes               the most bytes one blob may hold (default 64 MiB)
     :blob-orphan-grace            how long an uploaded blob nothing references survives, a
-                                  java.time.Duration (default 24 hours)"
+                                  java.time.Duration (default 24 hours)
+    :graphql-limits               skilj's GraphqlLimits, each key over its default (see
+                                  skilj.graphql.limits/defaults): :max-request-body-bytes (2 MiB, for
+                                  a POST body and a websocket message), :max-depth (24),
+                                  :max-complexity (2000), :max-expensive-fields (10),
+                                  :max-subscriptions-per-connection (100), :websocket-init-timeout
+                                  (10 s) and :websocket-ping-interval (30 s; nil never pings)"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
            read-cursor-checkout-lease key-provider identity-provider blind-index-key
@@ -155,6 +161,7 @@
                     :blob-store (or (:blob-store options) (blobs/postgres-store ds))
                     :max-blob-bytes (or (:max-blob-bytes options) blobs/default-max-blob-bytes)
                     :blob-orphan-grace (or (:blob-orphan-grace options) blobs/default-orphan-grace)
+                    :graphql-limits (:graphql-limits options)
                     :subscriptions subscriptions}]
         (assoc engine :stop-worker
                (when background?

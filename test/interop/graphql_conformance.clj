@@ -360,7 +360,23 @@
      ["resync an unknown context" :superadmin "mutation { resyncBoundedContextFromTemplate(boundedContext: \"nope\") { name } }"]
      ["submit a command in the tenant" :reader "mutation($p: String!) { submitCommand(boundedContext: \"tn_%l\", commandTypeName: \"DepositMoney\", payload: $p) { accepted rejectionReason triggeredEventSequences } }" {"p" "{\"amount\":9,\"account_id\":\"t-1\"}"}]
      ["read the tenant's projection" :reader "{ projection(boundedContext: \"tn_%l\", name: \"AccountBalance\", key: \"t-1\") { __typename ... on tn_%l_AccountBalance { balance asOfSequence } } }"]
-     ["revoke an unknown token" :admin "mutation { revokeToken(tokenId: \"nope\") { __typename } }"]]))
+     ["revoke an unknown token" :admin "mutation { revokeToken(tokenId: \"nope\") { __typename } }"]
+     ;; GraphqlLimits, at skilj's defaults.
+     ["select eleven expensive fields" :admin (str "{ " (str/join " " (for [i (range 11)] (str "a" i ": countEvents(boundedContext: \"banking\", eventTypes: [])"))) " }")]
+     ["select ten expensive fields" :admin (str "{ " (str/join " " (for [i (range 10)] (str "a" i ": countEvents(boundedContext: \"banking\", eventTypes: [])"))) " }")]
+     ["spread a fragment of expensive fields" :reader "query A { boundedContexts { name } } query B { ...F ...F } fragment F on Query { a: countEvents(boundedContext: \"banking\", eventTypes: []) b: countEvents(boundedContext: \"banking\", eventTypes: []) c: countEvents(boundedContext: \"banking\", eventTypes: []) d: countEvents(boundedContext: \"banking\", eventTypes: []) e: countEvents(boundedContext: \"banking\", eventTypes: []) f: countEvents(boundedContext: \"banking\", eventTypes: []) }"]
+     ["nest a query too deep" :anonymous (str (str/join (repeat 25 "{ a ")) (str/join (repeat 25 " }")))]
+     ["nest a valid query too deep" :superadmin (str "{ boundedContexts " (str/join (repeat 12 "{ accessMappings { role ")) "{ name }" (str/join (repeat 12 " } }")) " }")]
+     ["select too many fields" :reader (str "{ " (str/join " " (for [i (range 2001)] (str "f" i ": boundedContexts { name }"))) " }")]
+     ["select too many fields, and too deep" :reader (str "{ " (str/join " " (repeat 2001 "x")) " " (str/join (repeat 25 "{ a ")) (str/join (repeat 25 " }")) " }")]
+     ["select many __typename" :nobody (str "{ " (str/join " " (repeat 2001 "__typename")) " }")]
+     ["send a fragment bomb" :admin (str "{ ...F0 }\n" (str/join (for [i (range 20)]
+                                                                    (str "fragment F" i " on Query { "
+                                                                         (if (= i 19) "__typename" (str/join (repeat 6 (str "...F" (inc i) " "))))
+                                                                         " }\n"))))]
+     ["send a fragment cycle" :anonymous "{ ...A } fragment A on Query { ...B } fragment B on Query { ...A }"]
+     ["introspect nested too deep, anonymously" :anonymous (str "{ __schema { types " (str/join (repeat 12 "{ fields { type ")) "{ name }" (str/join (repeat 12 " } }")) " } }")]
+     ["subscribe too deep over POST" :admin (str "subscription { allEvents(boundedContext: \"banking\") " (str/join (repeat 24 "{ a ")) (str/join (repeat 24 " }")) " }")]]))
 
 (defn- ws-scenarios
   "[name steps-fn]: `(steps-fn post jwt)` gives the steps of a WebSocket
@@ -399,6 +415,8 @@
          (sub "4" "subscription { allEvents(boundedContext: \"nowhere\") { sequence } }") [:recv 2]
          (sub "5" "{ boundedContexts { name } }") [:recv 2]
          (sub "6" "subscription { nope }") [:recv 2]
+         (sub "7" (str "subscription { allEvents(boundedContext: \"banking\") " (str/join (repeat 24 "{ a ")) (str/join (repeat 24 " }")) " }")) [:recv 2]
+         (sub "8" "subscription { ...A } fragment A on Subscription { ...B } fragment B on Subscription { ...A }") [:recv 2]
          [:close]])]
      ["an anonymous subscription"
       (fn [_ _]
@@ -594,6 +612,20 @@
               rust (transcript rust-url "ZR")
               clj (transcript clj-url "ZC")]
           (report (str "websocket: " n) (= rust clj) rust clj)))
+      ;; A body over max_request_body_bytes, answered before authentication.
+      (let [raw (fn [url size]
+                  (let [body (str "{\"query\":\"{ __typename }\",\"x\":\"" (apply str (repeat (- size 33) "x")) "\"}")
+                        r (.send (java.net.http.HttpClient/newHttpClient)
+                                 (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+                                     (.header "content-type" "application/json")
+                                     (.header "authorization" "Bearer not-a-jwt")
+                                     (.POST (java.net.http.HttpRequest$BodyPublishers/ofString body))
+                                     (.build))
+                                 (java.net.http.HttpResponse$BodyHandlers/ofString))]
+                    [(count body) (.statusCode r) (first (.allValues (.headers r) "content-type")) (.body r)]))]
+        (doseq [size [(* 2 1024 1024) (inc (* 2 1024 1024))]]
+          (let [rust (raw rust-url size) clj (raw clj-url size)]
+            (report (str "a body of " size " bytes") (= rust clj) rust clj))))
       ;; What each server copied into its tenant.
       (doseq [table ["event_types" "command_types" "projections" "projection_consumed_event_types"
                      "command_approval_policies"]]

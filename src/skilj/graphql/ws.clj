@@ -6,16 +6,20 @@
   or anonymous without one; it is checked again for every operation.
 
   The server closes a connection with skilj's codes: 4408 when no
-  `connection_init` arrives within 10 seconds, 4403 when the credential
-  expires, 4401 when the Role is revoked (checked every few seconds), and it
-  pings every 30 seconds, dropping a peer silent for twice that. Each
-  connection runs at most 100 subscriptions (`too_many_subscriptions`)."
+  `connection_init` arrives within the engine's `:websocket-init-timeout`
+  (10 seconds), 4403 when the credential expires, 4401 when the Role is
+  revoked (checked every few seconds), and it pings every
+  `:websocket-ping-interval` (30 seconds), dropping a peer silent for twice
+  that. Each connection runs at most `:max-subscriptions-per-connection`
+  (100) subscriptions (`too_many_subscriptions`); see
+  `skilj.graphql.limits`."
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [org.httpkit.server :as hk]
             [skilj.access :as access]
             [skilj.db :as db]
             [skilj.graphql :as g]
+            [skilj.graphql.limits :as limits]
             [skilj.json :as json]
             [skilj.rest :as rest]
             [skilj.rest.body :as body])
@@ -28,8 +32,6 @@
   subscriptions-transport-ws protocol)."
   #{"graphql-transport-ws" "graphql-ws"})
 
-(def ^:private init-timeout-ms 10000)
-(def ^:private ping-interval-ms 30000)
 (def ^:private role-check-ms 5000)
 
 (defonce ^:private ^ScheduledExecutorService timers
@@ -242,7 +244,8 @@
         ^AsyncChannel ch (:async-channel request)]
     (if-not (and protocol accept ch (:websocket? request))
       {:status 400 :headers {} :body ""}
-      (let [state {:protocol protocol :init (atom :none) :caller (atom nil) :streams (atom {}) :slots (atom 0)
+      (let [{:keys [websocket-init-timeout websocket-ping-interval]} (limits/of engine)
+            state {:protocol protocol :init (atom :none) :caller (atom nil) :streams (atom {}) :slots (atom 0)
                    :timers (atom []) :closing (atom false) :last-received (atom (System/currentTimeMillis))}]
         (hk/on-close ch (fn [_] (cancel-all! state)))
         (hk/on-receive ch (fn [msg] (if (string? msg)
@@ -251,10 +254,13 @@
         (.setPongHandler ch (fn [_] (reset! (:last-received state) (System/currentTimeMillis))))
         (.sendHandshake ch {"Upgrade" "websocket" "Connection" "Upgrade" "Sec-WebSocket-Accept" accept
                             "Sec-WebSocket-Protocol" protocol})
-        (schedule! state init-timeout-ms #(when (= :none @(:init state))
-                                            (close! state ch 4408 "connection initialisation timeout")))
-        (every! state ping-interval-ms
-                #(if (> (- (System/currentTimeMillis) @(:last-received state)) (* 2 ping-interval-ms))
-                   (do (cancel-all! state) (hk/close ch))
-                   (.send ch (Frame$PingFrame. (byte-array 0)) false)))
+        (schedule! state (.toMillis ^java.time.Duration websocket-init-timeout)
+                   #(when (= :none @(:init state))
+                      (close! state ch 4408 "connection initialisation timeout")))
+        (when-let [^java.time.Duration interval websocket-ping-interval]
+          (let [ping-ms (max 1 (.toMillis interval))]
+            (every! state ping-ms
+                    #(if (> (- (System/currentTimeMillis) @(:last-received state)) (* 2 ping-ms))
+                       (do (cancel-all! state) (hk/close ch))
+                       (.send ch (Frame$PingFrame. (byte-array 0)) false)))))
         {:body ch}))))

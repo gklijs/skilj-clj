@@ -17,6 +17,7 @@
             [skilj.events :as events]
             [skilj.filters :as filters]
             [skilj.graphql :as g]
+            [skilj.graphql.limits :as limits]
             [skilj.graphql.resolvers :as r]
             [skilj.json :as json]
             [skilj.projections :as projections]
@@ -143,7 +144,7 @@
   the function that frees it."
   [ctx]
   (if-let [slots (get-in ctx [:connection :slots])]
-    (let [max (get-in ctx [:engine :max-subscriptions-per-connection] 100)
+    (let [max (:max-subscriptions-per-connection (limits/of (:engine ctx)))
           [old _] (swap-vals! slots #(if (< % max) (inc %) %))]
       (when (>= old max)
         (throw (g/coded-error "too_many_subscriptions"

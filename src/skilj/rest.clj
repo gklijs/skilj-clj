@@ -944,13 +944,18 @@
 (defn- ring->request
   "An http-kit (Ring) request as `handler` takes it."
   [{:keys [request-method uri query-string headers body]}]
-  {:method (str/upper-case (name request-method))
-   :path (try (.getPath (java.net.URI. uri)) (catch Exception _ uri))
-   :query query-string
-   :headers headers
-   :body (if (and body (not (str/starts-with? uri "/v1/blobs/"))) (slurp body :encoding "UTF-8") "")
-   ;; A blob upload's bytes, as they came.
-   :body-stream (when (and body (str/starts-with? uri "/v1/blobs/")) body)})
+  (let [blob? (str/starts-with? uri "/v1/blobs/")
+        ^bytes bytes (when (and body (not blob?))
+                       (with-open [in ^java.io.InputStream body] (.readAllBytes in)))]
+    {:method (str/upper-case (name request-method))
+     :path (try (.getPath (java.net.URI. uri)) (catch Exception _ uri))
+     :query query-string
+     :headers headers
+     :body (if bytes (String. bytes java.nio.charset.StandardCharsets/UTF_8) "")
+     ;; How many bytes the body held, for /graphql's cap.
+     :body-bytes (if bytes (alength bytes) 0)
+     ;; A blob upload's bytes, as they came.
+     :body-stream (when (and body blob?) body)}))
 
 (defn start-server!
   "Serves the REST surface - and, with an identity provider, GraphQL on
@@ -959,6 +964,7 @@
   (default 16). Returns `{:port .. :stop (fn [])}`."
   [engine {:keys [port host threads] :or {port 0 host "0.0.0.0" threads 16}}]
   (let [handle (handler engine)
+        graphql-max (:max-request-body-bytes ((requiring-resolve 'skilj.graphql.limits/of) engine))
         ws (delay (requiring-resolve 'skilj.graphql.ws/handler))
         server (hk/run-server
                 (fn [request]
@@ -972,6 +978,9 @@
                       {:status 500 :headers {} :body ""})))
                 {:ip host :port port :thread threads :legacy-return-value? false
                  ;; An upload is refused past the blob limit by the route itself.
-                 :max-body (int (min Integer/MAX_VALUE (max 8388608 (+ 1024 (or (:max-blob-bytes engine) 0)))))})]
+                 ;; /graphql answers a body over its limit itself, as skilj does.
+                 :max-body (int (min Integer/MAX_VALUE (max 8388608 (+ 1024 (or (:max-blob-bytes engine) 0))
+                                                           (+ 1024 graphql-max))))
+                 :max-ws (int (min Integer/MAX_VALUE graphql-max))})]
     {:port (hk/server-port server)
      :stop (fn [] @(hk/server-stop! server {:timeout 1000}))}))

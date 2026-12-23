@@ -283,6 +283,40 @@
                (gql h "admin" "subscription { allEvents(boundedContext: \"wallet\") { sequence } }")))
         (finally ((:stop server)))))))
 
+(deftest request-limits
+  (with-app [app h {:graphql-limits {:max-request-body-bytes 4096 :max-subscriptions-per-connection 1}}]
+    (testing "a body over the limit is refused before authentication"
+      (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"} :body "request body exceeds 4096 bytes"}
+             (h {:method "POST" :path "/graphql" :headers {"authorization" "Bearer nonsense"}
+                 :body (json/write-str {"query" (str "{ boundedContexts { name } } # " (apply str (repeat 4096 "x")))})}))))
+    (is (= {"data" nil "errors" [{"message" "this query selects 11 expensive fields; at most 10 are allowed per request"
+                                  "extensions" {"code" "query_too_expensive"}}]}
+           (gql h "admin" (str "{ " (str/join " " (for [i (range 11)] (str "a" i ": countEvents(boundedContext: \"wallet\")"))) " }"))))
+    (is (= {"data" nil "errors" [{"message" "Query is nested too deep."}]}
+           (gql h nil (str (str/join (repeat 25 "{ a ")) (str/join (repeat 25 " }"))))))
+    (let [server (skilj/start-rest-server! app {:host "127.0.0.1"})
+          url (str "ws://127.0.0.1:" (:port server) "/graphql")
+          sub (fn [id] [:send {"type" "subscribe" "id" id
+                               "payload" {"query" "subscription { allEvents(boundedContext: \"wallet\") { sequence } }"}}])]
+      (try
+        (let [t (ws/run url [[:open "graphql-transport-ws"]
+                             [:send {"type" "connection_init" "payload" {"Authorization" (str "Bearer " (jwt "admin"))}}]
+                             [:recv 1]
+                             [:send {"type" "subscribe" "id" "deep"
+                                     "payload" {"query" (str "subscription { allEvents(boundedContext: \"wallet\") "
+                                                             (str/join (repeat 24 "{ a ")) (str/join (repeat 24 " }")) " }")}}]
+                             [:recv 2]
+                             (sub "one")
+                             (sub "two")
+                             [:recv 2]
+                             [:close]])]
+          (is (= [{"type" "next" "id" "deep" "payload" {"data" nil "errors" [{"message" "Query is nested too deep."}]}}
+                  {"type" "complete" "id" "deep"}]
+                 (take 2 (rest t))))
+          (is (= "too_many_subscriptions"
+                 (some #(when (= "two" (get % "id")) (get-in % ["payload" "errors" 0 "extensions" "code"])) (drop 3 t)))))
+        (finally ((:stop server)))))))
+
 (deftest tenants-of-a-template
   (with-app [app h]
     (let [admin-id (:id (first (q app "SELECT id FROM roles WHERE external_subject = 'admin'")))

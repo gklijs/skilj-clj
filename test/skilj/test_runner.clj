@@ -14,6 +14,7 @@
     skilj.timestamp-test
     skilj.integration-test
     skilj.graphql-test
+    skilj.graphql-limits-test
     skilj.blobs-test])
 
 (defn run [& _]
