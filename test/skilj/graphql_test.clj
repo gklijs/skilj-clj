@@ -313,3 +313,57 @@
                    ["errors" 0 "extensions" "code"])))
     (is (= ["EncryptionMasterKeyRotated" "EncryptionMasterKeyRotated" "EncryptionKeyAssigned"]
            (mapv :event_type_name (q app "SELECT event_type_name FROM bc_admin.events WHERE event_type_name LIKE 'Encryption%' ORDER BY sequence"))))))
+
+(def ^:private crm
+  (let [schema {"type" "object" "properties" {"customer" {"type" "string"} "email" {"type" "string"}}
+                "required" ["customer" "email"]}
+        mappings [{:key "customer" :field "customer"} {:key "email" :field "email" :blind true}]]
+    {:blind-tags [{:tag-key "email" :normalize skilj.blind/email :normalizer-version 1 :erasure :keep}]
+     :event-types [{:name "CustomerRegistered" :schema schema :tag-mappings mappings}]
+     :command-types [{:name "Register" :schema schema :tag-mappings mappings
+                      :consistency-query [{:event-types ["CustomerRegistered"] :tag-mappings [(second mappings)]}]
+                      :decide (fn [p matching _]
+                                (if (seq matching)
+                                  (skilj/reject "email_taken" "taken")
+                                  (skilj/accept (skilj/event "CustomerRegistered" p))))}]}))
+
+(deftest blind-tags-over-graphql
+  (with-app [app h {:contexts {"wallet" wallet/context "crm" crm} :blind-index-key (apply str (repeat 32 "07"))}]
+    (let [role (fn [sub sensitive?]
+                 (let [id (get-in (gql h "super" (str "mutation { createRole(name: \"" sub "\", superadmin: false, externalSubject: \""
+                                                      sub "\") { id } }"))
+                                  ["data" "createRole" "id"])]
+                   (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" id "\", boundedContext: \"crm\","
+                                       " level: ADMIN, canReadSensitive: " sensitive? ") { level } }"))
+                   id))
+          plain-id (role "plain" false)
+          _ (role "trusted" true)
+          lookup (fn [sub tags]
+                   (gql h sub (str "query { queryEvents(boundedContext: \"crm\", eventTypes: [\"CustomerRegistered\"], tags: "
+                                   tags ") { sequence } }")))]
+      (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c1" :email "alice@example.com"}))))
+      (let [hashed (:value (first (filter #(= "email" (:key %)) (:tags (first (skilj/events app "crm" {}))))))]
+        (is (= [{"sequence" 0}] (get-in (lookup "trusted" "[{key: \"email\", value: \" ALICE@example.com\", plaintext: true}]")
+                                        ["data" "queryEvents"]))
+            "a plaintext value is hashed as stored")
+        (is (= "blind_tag_lookup_not_granted"
+               (get-in (lookup "plain" "[{key: \"email\", value: \"alice@example.com\", plaintext: true}]")
+                       ["errors" 0 "extensions" "code"]))
+            "only for a grant that can read sensitive fields")
+        (is (= [{"sequence" 0}] (get-in (lookup "plain" (str "[{key: \"email\", value: \"" hashed "\"}]")) ["data" "queryEvents"]))
+            "a hash read back finds its event, for anyone")
+        (is (= [{"sequence" 0}] (get-in (lookup "plain" "[{key: \"customer\", value: \"c1\", plaintext: true}]") ["data" "queryEvents"]))
+            "a plaintext value of a plain key is used as it is")
+        (testing "a tenant gets the template's blind tags under keys of its own"
+          (is (= "crm_acme" (get-in (gql h "super" (str "mutation { createBoundedContextFromTemplate(template: \"crm\", name: \"crm_acme\", roleId: \""
+                                                       plain-id "\", level: ADMIN, canReadSensitive: false) { name } }"))
+                                    ["data" "createBoundedContextFromTemplate" "name"])))
+          (let [idx (doto (skilj.blind/index [(apply str (repeat 32 "07"))] {["crm" "email"] {:normalize skilj.blind/email}} nil)
+                      (skilj.blind/observe-generation! "crm" "email" 0))]
+            (is (= [{:tag_key "email" :key_generation 0
+                     :key_fingerprint (skilj.blind/tenant-fingerprint idx "crm" "crm_acme" "email" 0)}]
+                   (q app "SELECT tag_key, key_generation, key_fingerprint FROM bc_crm_acme.blind_tags"))))
+          (is (= :accepted (:outcome (skilj/submit! app "crm_acme" "Register" {:customer "c1" :email "alice@example.com"}))))
+          (is (= :rejected (:outcome (skilj/submit! app "crm_acme" "Register" {:customer "c2" :email "Alice@example.com"}))))
+          (is (not= hashed (:value (first (filter #(= "email" (:key %)) (:tags (first (skilj/events app "crm_acme" {})))))))
+              "the same address hashes differently in the tenant"))))))

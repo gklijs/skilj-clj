@@ -2,8 +2,7 @@
   "skilj-graphql's type registration: `registerEventType` and
   `registerCommandType`, with skilj's checks in skilj's order
   (`register_event_type`/`register_command_type`) and its upserts. Blob
-  fields and blind tag mappings, which skilj-clj doesn't maintain, are
-  refused (`unsupported`). `registerProjection` writes a projection's
+  fields, which skilj-clj doesn't maintain, are refused (`unsupported`). `registerProjection` writes a projection's
   registration as skilj does; folding a new sync projection over existing
   events needs its fold, so such a projection must be declared."
   (:require [clojure.java.io :as io]
@@ -64,9 +63,16 @@
     (when-not (every? (fn [m] (and (not system-triggered?) (not= owner (:key m))
                                    (every? #(or (not= (:key %) (:key m)) (:blind %)) mappings)))
                       blind)
-      (fail :invalid-blind-tag-mapping))
-    (when (seq blind)
-      (throw (g/coded-error "unsupported" "skilj-clj doesn't register blind tag mappings; register this type through skilj (Rust)")))))
+      (fail :invalid-blind-tag-mapping))))
+
+(defn- check-stored-blind!
+  "skilj's `check_blind_tag_mappings`, at the upsert: each mapping blind
+  exactly when the bounded context stores a blind tag for its key."
+  [ctx context mappings]
+  (when (seq mappings)
+    (let [stored ((requiring-resolve 'skilj.blind/stored-keys) (ds ctx) context)]
+      (when-not (every? #(= (boolean (:blind %)) (contains? stored (:key %))) mappings)
+        (fail :blind-tag-mismatch)))))
 
 (defn- check-evolution! [existing {:keys [schema-text tag-mappings]}]
   (when existing
@@ -149,6 +155,7 @@
         (fail :missing-schedule-or-policy))
       (check-blind! (:tag-mappings d) (:owner-tag-key d) systemTriggeredAllowed)
       (check-evolution! existing d)
+      (check-stored-blind! ctx boundedContext (:tag-mappings d))
       (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
             newly-scheduled (and systemTriggeredAllowed (not (:system_triggered_allowed existing)))
             version (cond (nil? existing) 1
@@ -207,6 +214,7 @@
       (check-fields! d)
       (check-blind! (:tag-mappings d) (:owner-tag-key d) false)
       (check-evolution! existing d)
+      (check-stored-blind! ctx boundedContext (:tag-mappings d))
       (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
             version (cond (nil? existing) 1
                           (= (:schema existing) (:schema-text d)) (:schema_version existing)

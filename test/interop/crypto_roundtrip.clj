@@ -6,11 +6,15 @@
 
     clojure -M:test -m interop.crypto-roundtrip <crypto-probe binary> <scratch dir> [<database url>]
 
+  Blind tags too: the hashes and key fingerprints, and with a database the
+  blind_tags rows, their rotation and their erasure, each side after the other.
+
   With a database, also checks the keys themselves: a data key Clojure
   provisions is the one Rust finds for the subject, and the other way round."
   (:require [clojure.java.shell :as sh]
             [skilj.core :as skilj]
             [clojure.string :as str]
+            [skilj.blind :as blind]
             [skilj.encryption :as enc]
             [skilj.db]
             [skilj.json :as json]))
@@ -72,6 +76,25 @@
                             keys)
             revealed (enc/reveal fields (json/read-str payload) (fn [k v] (get data-keys (str k "/" v))))]
         (check (str "payload " i ": Clojure reveals what Rust protected") (expected (nth payloads i)) revealed)))
+    (let [roots ["0101010101010101010101010101010101010101010101010101010101010101"
+                 "0202020202020202020202020202020202020202020202020202020202020202"
+                 "0303030303030303030303030303030303030303030303030303030303030303"]
+          values ["Alice@Example.com " "  JOSE\u0301@EX\u00c4MPLE.DE  " "\u00a0nbsp\u0085@x.y\u3000"
+                  "\u001cfs@x.y" "\u00df\u0130\u03a3\u03a3" "  \u00dftrasse\t\u0130stanbul  " "nl91 abna 0417 1643 00" ""]]
+      (doseq [[norm f] [["email" blind/email] ["compact" blind/compact-uppercase]]
+              n [1 2 3]
+              :let [ks (take n roots)
+                    g (dec n)
+                    idx (blind/index ks {["crm" "email"] {:normalize f}} nil)]]
+        (blind/observe-generation! idx "crm" "email" g)
+        (check (str "blind tags (" norm ", generation " g ") and the key fingerprint as skilj-core derives them")
+               (str/split-lines (apply probe binary "blind" (str/join "," ks) "crm" "email" norm (str g) values))
+               (conj (mapv #(blind/blind idx "crm" "email" %) values) (blind/fingerprint idx "crm" "email" g))))
+      (let [idx (blind/index (take 2 roots) {["crm" "email"] {:normalize blind/email}} nil)
+            g0 (do (blind/observe-generation! idx "crm" "email" 0) (blind/blind idx "crm" "email" "a@b.c"))]
+        (blind/observe-generation! idx "crm" "email" 1)
+        (check "a wrapped tag is the next generation's" (blind/blind idx "crm" "email" "a@b.c")
+               (blind/wrap idx "crm" "email" 1 g0))))
     (when url
       (let [app (skilj/start! {:database-url url :background? false :key-provider provider
                                :contexts {"vault" {:event-types [{:name "Noted" :schema {"type" "object"}}]}
@@ -140,5 +163,52 @@
                       {"provider" "file:other" "bounded_context" "safe" "previous_provider" "file" "created" true}]
                      (trail "EncryptionKeyAssigned"))))
           (finally (skilj/stop! app)))))
+    (when url
+      ;; Blind tags in one database: what each side registers, rotates and
+      ;; erases, the other accepts and reads alike.
+      (let [k0 (apply str (repeat 32 "01"))
+            k1 (apply str (repeat 32 "02"))
+            schema {"type" "object" "properties" {"customer" {"type" "string"} "email" {"type" "string"}}}
+            mappings [{:key "customer" :field "customer"} {:key "email" :field "email" :blind true}]
+            crm {:blind-tags [{:tag-key "email" :normalize blind/email :normalizer-version 1
+                               :erasure {:subject-key "customer" :subject-tag "customer"}}]
+                 :event-types [{:name "Registered" :schema schema :tag-mappings mappings}]
+                 :command-types [{:name "Register" :schema schema :tag-mappings mappings
+                                  :consistency-query [{:event-types ["Registered"] :tag-mappings [(second mappings)]}]
+                                  :decide (fn [p matching _]
+                                            (if (seq matching) (skilj/reject "taken" "taken")
+                                                (skilj/accept (skilj/event "Registered" p))))}]}
+            start (fn [contexts & {:as opts}]
+                    (skilj/start! (merge {:database-url url :background? false :contexts contexts} opts)))
+            tags (fn [app ctx] (mapv #(json/read-str (:tags %))
+                                     (skilj.db/query (:ds app) [(str "SELECT tags::text AS tags FROM bc_" ctx ".events ORDER BY sequence")])))
+            idx (fn [ctx ks] (doto (blind/index ks {[ctx "email"] {:normalize blind/email}} nil)
+                               (blind/observe-generation! ctx "email" (dec (count ks)))))]
+        ;; Rust registers the blind tag of a context Clojure provisioned.
+        (let [app (start {"members" {:event-types [{:name "Noted" :schema {"type" "object"}}]}})] (skilj/stop! app))
+        (probe binary "db-blind-register" url k0 "members" "email" "email")
+        (let [app (start {"crm" crm "members" crm} :blind-index-key k0)]
+          (try
+            (check "Clojure starts on the blind tag Rust registered, and records its own alike"
+                   [{:normalizer_version 1 :key_generation 0 :erasure "{\"kind\": \"with_subject\", \"subject_key\": \"customer\", \"subject_tag\": \"customer\"}"}]
+                   (distinct (map #(dissoc % :key_fingerprint)
+                                  (concat (skilj.db/query (:ds app) ["SELECT normalizer_version, key_generation, key_fingerprint, erasure::text AS erasure FROM bc_crm.blind_tags"])
+                                          (skilj.db/query (:ds app) ["SELECT normalizer_version, key_generation, key_fingerprint, erasure::text AS erasure FROM bc_members.blind_tags"])))))
+            (doseq [[c e] [["c1" "alice@example.com"] ["c2" "bob@example.com"]]]
+              (skilj/submit! app "crm" "Register" {:customer c :email e}))
+            (finally (skilj/stop! app))))
+        (check "Rust rotates the tags Clojure wrote" "true" (probe binary "db-blind-rotate" url (str k0 "," k1) "crm" "email" "email" "0"))
+        (let [app (start {"crm" crm} :blind-index-key k1 :previous-blind-index-keys [k0])]
+          (try
+            (check "Clojure reads them at the new generation"
+                   [[{"key" "customer" "value" "c1"} {"key" "email" "value" (blind/blind (idx "crm" [k0 k1]) "crm" "email" "alice@example.com")}]
+                    [{"key" "customer" "value" "c2"} {"key" "email" "value" (blind/blind (idx "crm" [k0 k1]) "crm" "email" "bob@example.com")}]]
+                   (tags app "crm"))
+            (check "and still finds the address taken" :rejected
+                   (:outcome (skilj/submit! app "crm" "Register" {:customer "c3" :email "ALICE@example.com"})))
+            (check "Rust erases a subject's blind tags" "1" (probe binary "db-blind-forget" url "crm" "customer" "c1"))
+            (check "the address is free for Clojure" :accepted
+                   (:outcome (skilj/submit! app "crm" "Register" {:customer "c4" :email "alice@example.com"})))
+            (finally (skilj/stop! app))))))
     (println @failures "differ")
     (System/exit (if (zero? @failures) 0 1))))

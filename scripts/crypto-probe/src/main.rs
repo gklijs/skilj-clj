@@ -15,6 +15,16 @@
 //!   rotates the default key with skilj's rotate_master_key and prints the new version.
 //! crypto-probe <key file> db-assign <database url> <context> <key>
 //!   assigns the bounded context its own key (created) with assign_encryption_key.
+//! crypto-probe blind <root keys, hex, oldest first, comma-separated> <context> <tag key> <email|compact> <generation> <value>...
+//!   prints, per value, one line: the blind tag skilj-core's BlindIndex derives at
+//!   the generation, then a last line with the constraint's key fingerprint at it.
+//! crypto-probe db-blind-register <database url> <root keys> <context> <tag key> <email|compact>
+//!   records the blind tag as skilj's startup does (register_blind_tag, at the
+//!   current generation, erased with subject customer/customer).
+//! crypto-probe db-blind-rotate <database url> <root keys> <context> <tag key> <email|compact> <from>
+//!   rewraps the stored tags from generation <from> to the next with rotate_blind_tag.
+//! crypto-probe db-blind-forget <database url> <context> <subject key> <subject value>
+//!   forget_subject_in_blind_tags; prints how many events lost a tag.
 //! crypto-probe reserved-schemas
 //!   prints the JSON Schema texts skilj registers its reserved event types under
 //!   ({"EventRetracted": "<schema text>", ..}), which resources/skilj/reserved_event_types.json holds.
@@ -31,6 +41,57 @@ fn fields(json: &str) -> Vec<SensitiveField> { serde_json::from_str(json).unwrap
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args[1].starts_with("db-blind-") {
+        use skilj_core::blind::{normalize, BlindIndex, BlindIndexKey, BlindTagDeclaration, Erasure, Normalizer};
+        let pool = skilj_core::db::connect(&args[2]).await.unwrap();
+        if args[1] == "db-blind-forget" {
+            let n = skilj_core::db::forget_subject_in_blind_tags(&pool, &args[3], &args[4], &args[5]).await.unwrap();
+            println!("{n}");
+            return;
+        }
+        let mut roots: Vec<BlindIndexKey> = args[3]
+            .split(',')
+            .map(|h| BlindIndexKey::from_bytes(unhex(h).try_into().unwrap()))
+            .collect();
+        let current = roots.pop().unwrap();
+        let norm: Normalizer = if args[6] == "email" { normalize::email } else { normalize::compact_uppercase };
+        let (bc, key) = (&args[4], &args[5]);
+        let index = BlindIndex::new(current, [(bc.clone(), key.clone(), norm)]).with_previous_keys(roots);
+        if args[1] == "db-blind-register" {
+            let g = index.current_generation();
+            skilj_core::db::register_blind_tag(&pool, bc, &BlindTagDeclaration {
+                tag_key: key.clone(),
+                normalizer_version: 1,
+                erasure: Erasure::WithSubject { subject_key: "customer".into(), subject_tag: "customer".into() },
+                key_fingerprint: index.fingerprint(bc, key, g),
+                key_generation: g,
+            }, jiff::Timestamp::now()).await.unwrap();
+        } else {
+            let from: u32 = args[7].parse().unwrap();
+            let fingerprint = index.fingerprint(bc, key, from + 1).unwrap();
+            let wrap = |tag: &str| -> skilj_core::error::Result<String> { Ok(index.wrap(bc, key, from + 1, tag)?) };
+            let rotated = skilj_core::db::rotate_blind_tag(&pool, bc, key, from, &wrap, &fingerprint).await.unwrap();
+            println!("{rotated}");
+        }
+        return;
+    }
+    if args[1] == "blind" {
+        use skilj_core::blind::{normalize, BlindIndex, BlindIndexKey, Normalizer};
+        let mut roots: Vec<BlindIndexKey> = args[2]
+            .split(',')
+            .map(|h| BlindIndexKey::from_bytes(unhex(h).try_into().unwrap()))
+            .collect();
+        let current = roots.pop().unwrap();
+        let norm: Normalizer = if args[5] == "email" { normalize::email } else { normalize::compact_uppercase };
+        let index = BlindIndex::new(current, [(args[3].clone(), args[4].clone(), norm)]).with_previous_keys(roots);
+        let generation: u32 = args[6].parse().unwrap();
+        index.observe_generation(&args[3], &args[4], generation);
+        for value in &args[7..] {
+            println!("{}", index.blind(&args[3], &args[4], value).unwrap());
+        }
+        println!("{}", index.fingerprint(&args[3], &args[4], generation).unwrap());
+        return;
+    }
     if args[1] == "reserved-schemas" {
         let names = ["EventRetracted", "EventDoubted", "DoubtLifted"];
         // The schema text skilj registers each under (serde_json::to_string

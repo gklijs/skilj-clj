@@ -3,6 +3,7 @@
   resolver does: the same checks, in the same order, the same objects."
   (:require [clojure.string :as str]
             [skilj.access :as access]
+            [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.graphql :as g]
             [skilj.ids :as ids]
@@ -528,12 +529,28 @@
 (defn- distinct-names [names] (vec (distinct names)))
 
 (defn- query-tags
-  "The TagInput list as skilj resolves it: at most 32, and a plaintext blind
-  tag isn't supported by skilj-clj."
-  [tags]
+  "The TagInput list as skilj resolves it (`resolve_query_tags`): at most 32,
+  and a `plaintext` value of a stored blind key hashed as stored, at the
+  generation stored now (§207). That needs a grant that can read sensitive
+  fields, since the answer says whether the value is in use. A plaintext
+  value of a plain key is used as it is, and a value without the flag is
+  never hashed, so a hash read back from an event finds it."
+  [ctx context gr tags]
   (when tags
     (when (> (count tags) 32) (throw (ex-info "tags" {:skilj/error :too-many-tags})))
-    (mapv (fn [{:strs [key value]}] {:key key :value value}) tags)))
+    (let [parsed (mapv (fn [{:strs [key value plaintext]}] {:key key :value value :plaintext (boolean plaintext)}) tags)
+          idx (get-in ctx [:engine :blind-index])
+          blind-keys (when (some :plaintext parsed)
+                       (let [stored (blind/stored (ds ctx) context)]
+                         (doseq [{:keys [tag-key key-generation]} stored]
+                           (when idx (blind/observe-generation! idx context tag-key key-generation)))
+                         (into #{} (map :tag-key) stored)))]
+      (mapv (fn [{:keys [key value plaintext]}]
+              (if (and plaintext (some? value) (contains? blind-keys key))
+                (do (when-not (:can-read-sensitive gr) (throw (blind/lookup-not-granted key)))
+                    {:key key :value (if idx (blind/blind idx context key value) (throw (blind/not-declared context key)))})
+                {:key key :value value}))
+            parsed))))
 
 (defn- events-matching
   "skilj's `query_events_select` over the stored events: of the types (any
@@ -580,7 +597,7 @@
           (fn [ctx {:strs [boundedContext eventTypes tags afterSequence upToSequence correlationId]} _]
             (let [gr (admin-grant! ctx boundedContext)
                   types (types-of! ctx boundedContext eventTypes)
-                  tags (query-tags tags)
+                  tags (query-tags ctx boundedContext gr tags)
                   grants (grantee-grants (ds ctx) boundedContext (:role-id gr))
                   max (get-in ctx [:engine :max-events-per-read] 1000)]
               (mapv (fn [row] {"sequence" (:sequence row) "payload" (render-event ctx gr boundedContext grants row)
@@ -592,7 +609,7 @@
           (fn [ctx {:strs [boundedContext eventTypes tags correlationId]} _]
             (let [gr (admin-grant! ctx boundedContext)
                   types (types-of! ctx boundedContext eventTypes)
-                  tags (query-tags tags)]
+                  tags (query-tags ctx boundedContext gr tags)]
               (count (events-matching ctx boundedContext gr {:types types :tags tags :correlation-id correlationId})))))
 
 (resolve! "searchUsedTags"
@@ -684,7 +701,7 @@
     (throw (ex-info "payload" {:skilj/error :invalid-payload})))
   (when-let [owner (and (:scope gr) (:owner_tag_key ct-row))]
     (let [tags ((requiring-resolve 'skilj.query/derive-tags)
-                (mapv (requiring-resolve 'skilj.query/json->mapping) (json-list (:tag_mappings ct-row)))
+                (remove :blind (mapv (requiring-resolve 'skilj.query/json->mapping) (json-list (:tag_mappings ct-row))))
                 (json/read-str raw-payload))]
       (when-not (some #(and (= owner (:key %)) (= (:scope gr) (:value %))) tags)
         (throw (ex-info "scope" {:skilj/error :grant-scope-mismatch}))))))
@@ -731,7 +748,7 @@
                 (ds ctx) context commandTypeName nil definition
                 {:raw-payload payload :client-id (:id caller) :idempotency-key idempotencyKey
                  :correlation-id correlationId :causation-id causationId
-                 :instance-id (get-in ctx [:engine :instance-id]) :key-service (get-in ctx [:engine :key-service])
+                 :instance-id (get-in ctx [:engine :instance-id]) :key-service (get-in ctx [:engine :key-service]) :blind-index (get-in ctx [:engine :blind-index])
                  :payload-limits (get-in ctx [:engine :payload-limits])
                  :sync-projections (into {} (map (juxt :name identity)) (filter :sync projs))})
         base {"pendingApproval" false "proposalId" nil "matchingEvents" nil "matchingEventsTruncated" nil
@@ -781,7 +798,7 @@
               (let [definition (required-role! ctx caller boundedContext commandTypeName)
                     result ((requiring-resolve 'skilj.commands/dry-run)
                             (ds ctx) boundedContext commandTypeName nil definition
-                            {:raw-payload payload :key-service (get-in ctx [:engine :key-service])
+                            {:raw-payload payload :key-service (get-in ctx [:engine :key-service]) :blind-index (get-in ctx [:engine :blind-index])
                  :payload-limits (get-in ctx [:engine :payload-limits])})
                     [matching truncated] (matching-objects ctx gr boundedContext (:all-matching-events result))
                     prot (event-type-protections (ds ctx) boundedContext)

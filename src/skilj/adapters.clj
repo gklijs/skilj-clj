@@ -27,6 +27,7 @@
   the command's client id, and its scope confines whose commands it may
   trigger."
   (:require [next.jdbc :as jdbc]
+            [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.encryption :as enc]
             [skilj.payload-limits :as pl]
@@ -97,7 +98,7 @@
   "The checks CreateExternalEvent and CreateDirectEvent make before any lock,
   in the spec's order, and the keys of the subjects its sensitive fields
   name. Returns what the write needs."
-  [ds key-service {:keys [kind status event-type-row scope] :as token} payload
+  [ds {:keys [key-service blind-index]} {:keys [kind status event-type-row scope] :as token} payload
    {:keys [correlation-id causation-id source-content source-context] :as item}]
   (let [{:keys [flag refusal what]} (creation kind)
         row event-type-row]
@@ -123,8 +124,11 @@
         (fail :invalid-event-payload (str "payload of " (:name row) " doesn't match its schema: " (first errs))
               {:event-type (:name row) :errors (vec errs)}))
       (ids/check-correlation-ids! correlation-id causation-id)
-      (let [tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings row)))
-                                (json/read-str payload-json))]
+      (let [context (:bounded-context token)
+            blinder (blind/blinder blind-index context)
+            derive #(q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings row)))
+                                   (json/read-str payload-json) blinder context)
+            tags (derive)]
         (when (and scope (:owner_tag_key row)
                    (not-any? #(and (= (:owner_tag_key row) (:key %)) (= scope (:value %))) tags))
           (fail :grant-scope-mismatch (str "access token " (:id token) " may only create events of owner "
@@ -132,6 +136,9 @@
                 {:token (:id token) :scope scope}))
         (let [fields (enc/sensitive-fields (:sensitive_fields row))]
           {:payload-json payload-json :tags tags :item item :fields fields
+           ;; Blind tags are derived again under the lock, at the generation
+           ;; stored then (docs/architecture.md §209).
+           :rederive (when blinder (fn [tx] (blind/refresh-generations! tx blind-index context) (derive)))
            :keys (enc/resolve-keys! key-service ds (:bounded-context token) fields (json/read-str payload-json))
            :generation (when (seq fields) (enc/generation ds (:bounded-context token)))})))))
 
@@ -156,9 +163,10 @@
 (defn- write!
   "Writes one prepared event at `sequence` under the held sequence lock -
   or answers a redelivery, writing nothing. Returns the outcome."
-  [tx {:keys [bounded-context kind event-type-row] :as token} {:keys [payload-json tags item fields keys generation]}
+  [tx {:keys [bounded-context kind event-type-row] :as token} {:keys [payload-json tags item fields keys generation rederive]}
    sequence sync-projections payload-limits]
   (let [schema (db/schema-ident bounded-context)
+        tags (if rederive (rederive tx) tags)
         {:keys [correlation-id causation-id source-content source-context dedupe idempotency-key]} item]
     (or (redelivery tx schema token item)
         (let [now (ids/now)
@@ -231,9 +239,9 @@
 (defn create-as!
   "`create!` through a token already authenticated (`token-adapter`) - how a
   parked delivery is redriven."
-  [ds token {:keys [payload] :as item} {:keys [sync-projections instance-id key-service payload-limits]
+  [ds token {:keys [payload] :as item} {:keys [sync-projections instance-id key-service payload-limits] :as opts
                                         :or {instance-id ""}}]
-  (let [prepared (prepare ds key-service token payload item)
+  (let [prepared (prepare ds opts token payload item)
         outcome (jdbc/with-transaction [tx ds]
                   (write! tx token prepared (inc (lock-sequence! tx (:bounded-context token)))
                           sync-projections payload-limits))]
@@ -258,7 +266,7 @@
   One transaction takes the sequence lock once and commits once; an error
   taking the lock or committing is thrown, and then nothing is written."
   [ds credential items {:keys [stop-at-first-failure max-items-per-batch sync-projections instance-id key-service
-                               payload-limits]
+                               payload-limits] :as opts
                         :or {max-items-per-batch default-max-items-per-batch instance-id ""}}]
   (when (> (count items) max-items-per-batch)
     (fail :too-many-items (str "a batch takes at most " max-items-per-batch " items")
@@ -272,7 +280,7 @@
                        acc
                        (if (and failed? stop-at-first-failure)
                          (recur more true (conj acc {:outcome :not-processed}))
-                         (let [p (try {:prepared (prepare ds key-service token (:payload item) item)}
+                         (let [p (try {:prepared (prepare ds opts token (:payload item) item)}
                                       (catch clojure.lang.ExceptionInfo e (failure e)))]
                            (recur more (or failed? (= :failed (:outcome p))) (conj acc p))))))
           outcomes

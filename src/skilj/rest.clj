@@ -375,7 +375,7 @@
   (when-let [scope (:scope token)]
     (when-let [owner (:owner_tag_key row)]
       (let [tags ((requiring-resolve 'skilj.query/derive-tags)
-                  (mapv (requiring-resolve 'skilj.query/json->mapping) (json/read-str (:tag_mappings row)))
+                  (remove :blind (mapv (requiring-resolve 'skilj.query/json->mapping) (json/read-str (:tag_mappings row))))
                   payload)]
         (when-not (some #(and (= owner (:key %)) (= scope (:value %))) tags)
           (refuse 403 "grant_scope_mismatch"))))))

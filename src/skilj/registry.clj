@@ -17,6 +17,7 @@
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.schema :as schema]
+            [skilj.blind :as blind]
             [skilj.scoping-tags :as scoping]
             [skilj.stances :as stances]))
 
@@ -28,14 +29,13 @@
    private_fields::text AS private_fields, blob_fields::text AS blob_fields")
 
 (defn protections
-  "What a stored type declares that this port can't honour: blob fields and
-  blind tags. A command or event of such a type is only written by skilj
-  (Rust). (Sensitive fields it encrypts and private fields it redacts, as
-  skilj does.)"
+  "What a stored type declares that this port can't honour: blob fields. A
+  command or event of such a type is only written by skilj (Rust).
+  (Sensitive fields it encrypts, private fields it redacts and blind tags it
+  hashes, as skilj does.)"
   [row]
   (cond-> []
-    (seq (json-array (:blob_fields row))) (conj :blob-fields)
-    (some #(get % "blind") (json-array (:tag_mappings row))) (conj :blind-tags)))
+    (seq (json-array (:blob_fields row))) (conj :blob-fields)))
 
 (defn- check-sensitive-fields!
   "skilj's checks on a declaration's sensitive fields: each a string field
@@ -74,7 +74,8 @@
                      "), which isn't a string field of its schema with a subject field the schema declares")))
       (when (= "secret" subject-key)
         (refuse :reserved-subject-key "uses the reserved subject key \"secret\""))
-      (when (some #(= field (:field %)) tag-mappings)
+      ;; A blind mapping may name a sensitive field: its tag is a hash.
+      (when (some #(and (not (:blind %)) (= field (:field %))) tag-mappings)
         (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))))
 
 (defn private-fields-json
@@ -99,7 +100,7 @@
                              " or whose :capability/:addressee-field doesn't match its :kind (:own, :capability or"
                              " :addressed)")
                         {:skilj/error :invalid-private-field :name name})))
-      (when (some (fn [{:keys [field]}] (or (some #(= field (:field %)) tag-mappings)
+      (when (some (fn [{:keys [field]}] (or (some #(and (not (:blind %)) (= field (:field %))) tag-mappings)
                                             (some #(= field (:field %)) sensitive-fields)))
                   private-fields)
         (throw (ex-info (str kind " " name ": a private field may not also be a tag mapping or a sensitive field")
@@ -112,12 +113,34 @@
     (throw (ex-info (str kind " " name " has no valid JSON Schema")
                     {:skilj/error :invalid-schema :name name})))
   (doseq [m tag-mappings]
-    (when (:blind m)
-      (throw (ex-info (str kind " " name ": blind tag mappings aren't supported by skilj-clj")
-                      {:skilj/error :unsupported :name name})))
     (when-not (and (string? (:key m)) (string? (:field m)))
       (throw (ex-info (str kind " " name ": a tag mapping needs a string :key and :field")
                       {:skilj/error :invalid-registration :name name :mapping m})))))
+
+(defn check-blind-mappings!
+  "skilj's blind tag checks on a type's tag mappings (§205): a blind mapping
+  is never the owner tag key nor on a scheduled type, and every mapping of
+  one key is blind or none is (`valid_blind_tag_mappings`); and each mapping
+  is blind exactly when the bounded context stores a blind tag for its key
+  (`check_blind_tag_mappings`), so a type can't store in the clear what
+  another hashes. `existing` is the stored mappings (parsed JSON), whose
+  keys keep their blindness."
+  [connectable context tag-mappings owner-tag-key scheduled? existing]
+  (let [fail (fn [code msg] (throw (ex-info msg {:skilj/error code})))]
+    (when-not (every? (fn [m] (and (not scheduled?) (not= owner-tag-key (:key m))
+                                   (every? #(or (not= (:key %) (:key m)) (:blind %)) tag-mappings)))
+                      (filter :blind tag-mappings))
+      (fail :invalid-blind-tag-mapping "a blind tag mapping may not be the owner_tag_key, nor belong to a scheduled type"))
+    (let [mismatch (str "a tag key is blind in one registration of this bounded context and plain in another, "
+                        "or has no BlindTag declared")]
+      (when-not (every? (fn [m] (every? #(= (boolean (get m "blind")) (boolean (:blind %)))
+                                        (filter #(= (get m "key") (:key %)) tag-mappings)))
+                        existing)
+        (fail :blind-tag-mismatch mismatch))
+      (when (seq tag-mappings)
+        (let [stored (blind/stored-keys connectable context)]
+          (when-not (every? #(= (boolean (:blind %)) (contains? stored (:key %))) tag-mappings)
+            (fail :blind-tag-mismatch mismatch)))))))
 
 (defn- skip-for-version?
   "Whether a newer application version registered the row, which an older
@@ -187,6 +210,13 @@
   (check-definition! kind definition)
   (check-sensitive-fields! kind definition)
   (check-private-fields! kind definition)
+  (let [stored-mappings (some-> (db/query-one tx [(str "SELECT tag_mappings::text AS m FROM " (db/schema-ident context)
+                                                       "." table " WHERE name = ?") name])
+                                :m json-array)]
+    (try (check-blind-mappings! tx context tag-mappings owner-tag-key (some? (get extra "system_triggered_schedule"))
+                                stored-mappings)
+         (catch clojure.lang.ExceptionInfo e
+           (throw (ex-info (str kind " " name ": " (ex-message e)) (assoc (ex-data e) :name name))))))
   (let [table-name (str (db/schema-ident context) "." table)
         schema-text (schema/schema-text schema)
         mappings-text (json/write-str (mapv q/mapping->json tag-mappings))

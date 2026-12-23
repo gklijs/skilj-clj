@@ -5,10 +5,11 @@
   pending deadlines and command proposals naming it are marked forgotten,
   blobs encrypted for it stop being served - and once it is destroyed,
   parked deliveries are swept again. Blind tags erased with their subject
-  are skilj's to rewrite; while the bounded context has any for the
-  subject's key, skilj-clj refuses (`unsupported`)."
+  are removed from the subject's events and commands, so the value is free
+  again."
   (:require [clojure.string :as str]
             [next.jdbc :as jdbc]
+            [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.encryption :as enc]
             [skilj.json :as json]
@@ -192,15 +193,12 @@
                       {:skilj/error :no-encryption-key :subject-key subject-key :subject-value subject-value})))
     (when (= enc/reserved-subject-key subject-key)
       (throw (ex-info "reserved" {:skilj/error :subject-key-reserved})))
-    (when (db/query-one ds [(str "SELECT 1 FROM " s ".blind_tags WHERE erasure->>'kind' = 'with_subject'"
-                                 " AND erasure->>'subject_key' = ?") subject-key])
-      (throw (ex-info (str "bounded context " context " has blind tags erased with " subject-key
-                           " subjects, which skilj-clj can't rewrite; forget this subject through skilj (Rust)")
-                      {:skilj/error :unsupported})))
     (let [now (java.time.OffsetDateTime/now java.time.ZoneOffset/UTC)]
       (delete-parked-deliveries! ds context subject-key subject-value)
       (forget-in-deadlines! ds context subject-key subject-value now)
       (forget-in-proposals! ds context subject-key subject-value now)
+      ;; Blind tags erased with their subject, before the key goes (§205).
+      (blind/forget-subject! ds context subject-key subject-value)
       (db/execute! ds [(str "UPDATE " s ".blobs SET state = 'deleted', deleted_at = ?"
                             " WHERE subject_key = ? AND subject_value = ? AND state <> 'deleted'")
                        now subject-key subject-value])

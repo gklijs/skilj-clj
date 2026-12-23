@@ -45,20 +45,34 @@
   "The tags `tag-mappings` derive from the parsed payload, in mapping order,
   each distinct tag once. A non-empty array field gives one tag per distinct
   scalar element; anything else gives one tag, valued nil unless it is a
-  scalar."
-  [tag-mappings payload]
-  (reduce
-   (fn [tags {:keys [key field]}]
-     (let [v (field-value payload field)]
-       (if (and (sequential? v) (seq v))
-         (reduce (fn [tags el]
-                   (if-let [s (scalar->string el)]
-                     (push-unique tags {:key key :value s})
-                     tags))
-                 tags v)
-         (push-unique tags {:key key :value (scalar->string v)}))))
-   []
-   tag-mappings))
+  scalar.
+
+  `blinder` (see `skilj.blind/blinder`) hashes blind tags: given a tag key
+  it gives nil for a plain key, or a function hashing a value. A mapping is
+  hashed when it is blind or its key is a declared blind tag; a blind mapping
+  nobody can hash is refused with `:blind-tag-not-declared`, never stored in
+  the clear. `context` names the bounded context in that refusal."
+  ([tag-mappings payload] (derive-tags tag-mappings payload nil nil))
+  ([tag-mappings payload blinder context]
+   (reduce
+    (fn [tags {:keys [key field blind]}]
+      (let [v (field-value payload field)
+            hash (some-> blinder (apply [key]))
+            value (cond
+                    hash (fn [s] (some-> s hash))
+                    blind (fn [s] (if (some? s)
+                                    (throw ((requiring-resolve 'skilj.blind/not-declared) context key))
+                                    s))
+                    :else identity)]
+        (if (and (sequential? v) (seq v))
+          (reduce (fn [tags el]
+                    (if-let [s (scalar->string el)]
+                      (push-unique tags {:key key :value (value s)})
+                      tags))
+                  tags v)
+          (push-unique tags {:key key :value (value (scalar->string v))}))))
+    []
+    tag-mappings)))
 
 ;; --- queries ----------------------------------------------------------------
 
@@ -70,23 +84,25 @@
 
 (defn derive-query
   "The query items `mappings` derive from the parsed payload. An item one of
-  whose mappings derives no tag at all matches nothing."
-  [mappings payload]
-  (mapv
-   (fn [{:keys [event-types tag-mappings latest]}]
-     (let [{:keys [underived tags]}
-           (reduce (fn [acc m]
-                     (let [derived (derive-tags [m] payload)]
-                       (cond
-                         (empty? derived) (assoc acc :underived true)
-                         (:underived acc) acc
-                         :else (update acc :tags #(reduce push-unique % derived)))))
-                   {:underived false :tags []}
-                   tag-mappings)]
-       (if underived
-         {:event-types [] :tags [] :latest latest}
-         {:event-types (vec event-types) :tags tags :latest latest})))
-   mappings))
+  whose mappings derives no tag at all matches nothing. `blinder` and
+  `context` as for `derive-tags`."
+  ([mappings payload] (derive-query mappings payload nil nil))
+  ([mappings payload blinder context]
+   (mapv
+    (fn [{:keys [event-types tag-mappings latest]}]
+      (let [{:keys [underived tags]}
+            (reduce (fn [acc m]
+                      (let [derived (derive-tags [m] payload blinder context)]
+                        (cond
+                          (empty? derived) (assoc acc :underived true)
+                          (:underived acc) acc
+                          :else (update acc :tags #(reduce push-unique % derived)))))
+                    {:underived false :tags []}
+                    tag-mappings)]
+        (if underived
+          {:event-types [] :tags [] :latest latest}
+          {:event-types (vec event-types) :tags tags :latest latest})))
+    mappings)))
 
 (defn effective-query
   "The query a command is decided with: its own, or without one, one item per

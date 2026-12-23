@@ -4,10 +4,12 @@
   event types, command types (and approval policies) and projections, and a
   grant for a Role - and `resyncBoundedContextFromTemplate` copies the
   template's registrations into an existing tenant again. A tenant's
-  commands and projections are dispatched to its template's declaration.
-  Templates with blind tags are left to skilj (`unsupported`)."
+  commands and projections are dispatched to its template's declaration,
+  and its blind tags hashed with its template's normalizer under keys of
+  its own."
   (:require [clojure.string :as str]
             [skilj.access :as access]
+            [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.graphql :as g]
             [skilj.graphql.registration :as reg]
@@ -50,9 +52,8 @@
   [ctx template tenant]
   (let [t (db/schema-ident template)
         n (db/schema-ident tenant)]
-    (when (db/query-one (ds ctx) [(str "SELECT 1 FROM " t ".blind_tags LIMIT 1")])
-      (throw (g/coded-error "unsupported" (str "template " template " declares blind tags, which skilj-clj doesn't copy;"
-                                                " create this tenant through skilj (Rust)"))))
+    ;; The tenant's blind tags before its types, which map them blind (§205).
+    (blind/copy-to-tenant! (ds ctx) (get-in ctx [:engine :blind-index]) template tenant)
     (let [event-types (db/query (ds ctx) [(str "SELECT name, schema, tag_mappings::text AS tag_mappings, owner_tag_key,"
                                                " sensitive_fields::text AS sensitive_fields, private_fields::text AS private_fields,"
                                                " blob_fields::text AS blob_fields, external_creation_allowed,"

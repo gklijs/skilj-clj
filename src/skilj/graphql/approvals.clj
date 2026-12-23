@@ -58,7 +58,7 @@
                      ((requiring-resolve 'skilj.commands/submit!)
                       (ds ctx) boundedContext (:command_type_name p) nil definition
                       (merge opts {:raw-payload payload-json :approved true
-                                   :instance-id (:instance-id engine) :key-service (:key-service engine)
+                                   :instance-id (:instance-id engine) :key-service (:key-service engine) :blind-index (:blind-index engine)
                                    :payload-limits (:payload-limits engine)
                                    :sync-projections (into {} (map (juxt :name identity))
                                                            (filter :sync (:projections (r/declared-context ctx boundedContext))))}))))

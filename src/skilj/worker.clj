@@ -9,6 +9,7 @@
             [skilj.events :as events]
             [skilj.json :as json]
             [skilj.projections :as projections]
+            [skilj.retention :as retention]
             [skilj.scheduler :as scheduler])
   (:import (java.sql Connection)
            (java.time Instant)
@@ -69,9 +70,19 @@
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
   [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
-          payload-limits tick-deadlines]
+          payload-limits tick-deadlines retention]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
+        sweeps (mapv (fn [s] (assoc s :next-at (atom (:first-at-ms s))))
+                     (retention/schedule retention (System/currentTimeMillis)))
+        run-retention! (fn []
+                         (doseq [{:keys [target next-at interval-ms] r :retention} sweeps
+                                 :let [t (System/currentTimeMillis)]
+                                 :when (>= t @next-at)]
+                           (reset! next-at (+ t interval-ms))
+                           (try (retention/sweep! ds target r)
+                                (catch Exception e
+                                  (log/warnf e "skilj: the %s retention sweep failed" (name target))))))
         scheduled? (some :schedule (mapcat :event-types (vals contexts)))
         last-scheduled (atom 0)
         run-scheduler! (fn []
@@ -87,7 +98,8 @@
                  (try (tick-deadlines)
                       (catch Exception e (log/warn e "skilj: a deadline tick failed"))))
                (catch-up-projections! ds (with-tenants ds contexts))
-               (feed-subscriptions! ds subscriptions))
+               (feed-subscriptions! ds subscriptions)
+               (run-retention!))
         thread
         (Thread.
          (fn []

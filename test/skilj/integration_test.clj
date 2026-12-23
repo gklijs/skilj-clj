@@ -1694,3 +1694,145 @@
                  (q app "SELECT kind, source, identifier, attempt_count FROM bc_billing.parked_deliveries")))
           (is (= 3 (:last_dispatched_sequence (first (q app "SELECT last_dispatched_sequence FROM bc_shop.cross_context_route_cursors"))))))
         (finally (skilj/stop! app))))))
+
+(deftest retention-deletes-expired-keys-and-resolved-deadlines
+  (when-db
+    (let [app (start {"wallet" wallet/context "sensors" (sensors) "shop" (orders (atom false))}
+                     :background? false)
+          now (java.time.Instant/now)
+          later (fn [^java.time.Duration d] (.plus now d))
+          count-of (fn [table] (count (q app (str "SELECT 1 FROM " table))))]
+      (try
+        (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 5} {:idempotency-key "k1"})
+        (let [{c :credential} (skilj/create-external-event-token! app "sensors" "Reading")]
+          (skilj/submit-external-event! app c (reading "s1" 1 :idempotency-key "m1")))
+        (doseq [o ["o1" "o2"]] (skilj/submit! app "shop" "Place" {:order o}))
+        (skilj/submit! app "shop" "Pay" {:order "o2"})
+        (skilj/run-deadlines! app)
+        (is (= {:idempotency-keys 0 :resolved-deadlines 0} (skilj/run-retention! app now))
+            "nothing is deleted within the retention")
+        (testing "keys go after 48 hours, in every context, external message keys too"
+          (is (= {:idempotency-keys 2 :resolved-deadlines 0}
+                 (skilj/run-retention! app (later (java.time.Duration/ofHours 49)))))
+          (is (zero? (count-of "bc_wallet.idempotency_keys")))
+          (is (zero? (count-of "bc_sensors.external_message_keys"))))
+        (testing "a resolved deadline goes after 30 days, a pending one stays"
+          (is (= {:idempotency-keys 0 :resolved-deadlines 1}
+                 (skilj/run-retention! app (later (java.time.Duration/ofDays 31)))))
+          (is (= [{:id "PaymentDue:0" :status "pending"}] (q app "SELECT id, status FROM bc_shop.deadlines"))))
+        (is (= :accepted (:outcome (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 5}
+                                                  {:idempotency-key "k1"})))
+            "a key once deleted is new again")
+        (finally (skilj/stop! app))))
+    (let [app (start {"wallet" wallet/context} :background? false :idempotency-key-retention nil
+                     :deadline-retention (java.time.Duration/ofMinutes 5))]
+      (try
+        (is (= {:resolved-deadlines 0}
+               (skilj/run-retention! app (.plus (java.time.Instant/now) (java.time.Duration/ofDays 400))))
+            "nil keeps keys forever")
+        (is (= 1 (count (q app "SELECT 1 FROM bc_wallet.idempotency_keys"))))
+        (finally (skilj/stop! app))))))
+
+(def ^:private k0 (apply str (repeat 32 "01")))
+(def ^:private k1 (apply str (repeat 32 "02")))
+
+(defn- crm
+  "Customers whose email address must be unique, kept as a blind tag."
+  [& {:keys [normalizer-version plain-email] :or {normalizer-version 1}}]
+  (let [schema {"type" "object" "properties" {"customer" {"type" "string"} "email" {"type" "string"}}
+                "required" ["customer" "email"]}
+        mappings [{:key "customer" :field "customer"} {:key "email" :field "email" :blind (not plain-email)}]]
+    {:blind-tags [{:tag-key "email" :normalize skilj.blind/email :normalizer-version normalizer-version
+                   :erasure {:subject-key "customer" :subject-tag "customer"}}]
+     :event-types [{:name "CustomerRegistered" :schema schema :tag-mappings mappings}]
+     :command-types [{:name "Register" :schema schema :tag-mappings mappings
+                      :consistency-query [{:event-types ["CustomerRegistered"]
+                                           :tag-mappings [{:key "email" :field "email" :blind true}]}]
+                      :decide (fn [p matching _]
+                                (if (seq matching)
+                                  (skilj/reject "email_taken" "that address is in use")
+                                  (skilj/accept (skilj/event "CustomerRegistered" p))))}]}))
+
+(deftest blind-tags-are-hashed-unique-checked-and-rotated
+  (when-db
+    (let [start-crm (fn [& {:as opts}]
+                      (start {"crm" (crm (select-keys opts [:normalizer-version :plain-email]))}
+                             :background? false :blind-index-key (get opts :key k0)
+                             :previous-blind-index-keys (:previous opts)))
+          error-of (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))
+          tags-of (fn [app] (mapv #(json/read-str (:tags %)) (q app "SELECT tags::text AS tags FROM bc_crm.events ORDER BY sequence")))
+          idx (fn [ks] (doto (skilj.blind/index ks {["crm" "email"] {:normalize skilj.blind/email}} nil)
+                         (skilj.blind/observe-generation! "crm" "email" (dec (count ks)))))]
+      (let [app (start-crm)]
+        (try
+          (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c1" :email "Alice@Example.com "}))))
+          (is (= {:outcome :rejected :kind "email_taken"}
+                 (select-keys (skilj/submit! app "crm" "Register" {:customer "c2" :email "alice@example.com"})
+                              [:outcome :kind]))
+              "the normalized value is taken")
+          (is (= [[{"key" "customer" "value" "c1"}
+                   {"key" "email" "value" (skilj.blind/blind (idx [k0]) "crm" "email" "alice@example.com")}]]
+                 (tags-of app))
+              "the tag is the hash, never the address")
+          (let [[row] (q app "SELECT tag_key, normalizer_version, key_generation, key_fingerprint, erasure::text AS erasure
+                              FROM bc_crm.blind_tags")]
+            (is (= {:tag_key "email" :normalizer_version 1 :key_generation 0
+                    :key_fingerprint (skilj.blind/fingerprint (idx [k0]) "crm" "email" 0)}
+                   (dissoc row :erasure)))
+            (is (= {"kind" "with_subject" "subject_key" "customer" "subject_tag" "customer"} (json/read-str (:erasure row)))))
+          (is (= [{:key "email" :value (skilj.blind/blind (idx [k0]) "crm" "email" "alice@example.com")}]
+                 (mapv #(select-keys % [:key :value])
+                       (filter #(= "email" (:key %))
+                               (:tags (first (skilj/events app "crm" {}))))))
+              "read back as stored")
+          (finally (skilj/stop! app))))
+      (testing "startup refuses what would hash differently"
+        (is (= :blind-index-key-changed (error-of #(start-crm :key k1))))
+        (is (= :blind-normalizer-changed (error-of #(start-crm :normalizer-version 2))))
+        (is (= :blind-tag-mismatch (error-of #(start-crm :plain-email true))))
+        (is (= :blind-index-key-missing
+               (error-of #(start {"crm" (crm)} :background? false)))))
+      (testing "a new key with the old one kept rotates every stored tag"
+        (let [app (start-crm :key k1 :previous [k0])]
+          (try
+            (is (= [[{"key" "customer" "value" "c1"}
+                     {"key" "email" "value" (skilj.blind/blind (idx [k0 k1]) "crm" "email" "alice@example.com")}]]
+                   (tags-of app)))
+            (is (= {:key_generation 1 :key_fingerprint (skilj.blind/fingerprint (idx [k0 k1]) "crm" "email" 1)}
+                   (first (q app "SELECT key_generation, key_fingerprint FROM bc_crm.blind_tags"))))
+            (is (= [(skilj.blind/blind (idx [k0 k1]) "crm" "email" "alice@example.com")]
+                   (map :v (q app "SELECT t->>'value' AS v FROM bc_crm.commands c, jsonb_array_elements(c.consistency_tags) t
+                                   WHERE t->>'key' = 'email'")))
+                "the command's consistency tags too")
+            (is (= :rejected (:outcome (skilj/submit! app "crm" "Register" {:customer "c3" :email " ALICE@example.com"})))
+                "still taken after the rotation")
+            (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c4" :email "bob@example.com"}))))
+            (finally (skilj/stop! app))))
+        (is (= :blind-index-key-not-configured (error-of #(start-crm :key k1)))
+            "the old key is still needed: new values are hashed under it first")))))
+
+(deftest forgetting-a-subject-frees-its-blind-tags
+  (when-db
+    (let [sensitive [{:field "email" :subject-key "customer" :subject-field "customer"}]
+          definition (-> (crm)
+                         (update :event-types (partial mapv #(assoc % :sensitive-fields sensitive)))
+                         (update :command-types (partial mapv #(assoc % :sensitive-fields sensitive))))
+          app (start {"crm" definition} :background? false :blind-index-key k0
+                     :key-provider (skilj.encryption/in-memory-provider))
+          email-tags (fn [table column]
+                       (q app (str "SELECT t->>'value' AS v FROM bc_crm." table " x, jsonb_array_elements(x." column ") t"
+                                   " WHERE t->>'key' = 'email'")))]
+      (try
+        (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c1" :email "alice@example.com"}))))
+        (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c2" :email "bob@example.com"}))))
+        (is (= 2 (count (email-tags "events" "tags"))))
+        (skilj/forget-subject! app "crm" "customer" "c1")
+        (is (= 1 (count (email-tags "events" "tags"))) "c1's event lost its hash, c2's kept it")
+        (is (= 1 (count (email-tags "commands" "consistency_tags"))))
+        (is (= [] (q app "SELECT v.tag_value FROM bc_crm.event_tag_values v WHERE v.tag_key = 'email'
+                          AND NOT EXISTS (SELECT 1 FROM bc_crm.event_tag_refs r WHERE r.tag_id = v.id)"))
+            "no dangling index row")
+        (is (= :accepted (:outcome (skilj/submit! app "crm" "Register" {:customer "c3" :email "Alice@example.com"})))
+            "the address is free again")
+        (is (= :rejected (:outcome (skilj/submit! app "crm" "Register" {:customer "c4" :email "bob@example.com"}))))
+        (finally (skilj/stop! app))))))

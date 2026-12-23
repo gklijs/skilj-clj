@@ -123,6 +123,23 @@ listed here as a gap.
   encrypted like a command's, one per idempotency key), approved (claimed, decided as the
   proposer, recorded) or rejected by an admin, and expired at its deadline
   (`ExpireCommandProposals`, when proposals are read or decided).
+- Blind tags (`BlindTag`, `TagMapping.blind`, §205-§209): declared on a bounded context
+  (`:blind-tags`) and hashed as skilj hashes them (HKDF-SHA256 per constraint, HMAC-SHA256
+  of the normalized value, generations wrapped), on every write path, in tags and
+  consistency queries alike. Startup refuses a changed normalizer version, a different
+  key or a missing generation (`blind_normalizer_changed`, `blind_index_key_changed`,
+  `blind_index_key_not_configured`), records the constraints (`blind_tag_key_in_use`),
+  and rotates them to a new key (`:previous-blind-index-keys`). Under the lock, a command
+  hashed before a rotation is sent back once (`blind_tags_rotated`). Registrations keep a
+  key blind everywhere (`blind_tag_mismatch`, `invalid_blind_tag_mapping`); `ForgetSubject`
+  erases the hashes of a blind tag erased with its subject; tenants get their template's
+  blind tags under their own keys; GraphQL looks a value up by its plaintext
+  (`blind_tag_lookup_not_granted`). The hashes, fingerprints, registration, rotation and
+  erasure are checked against skilj-core's own code (`scripts/encryption-interop.sh`).
+- `config.idempotency_key_retention`: recorded idempotency keys, of commands and of external
+  messages, deleted after the retention (`:idempotency-key-retention`, 48 hours, or kept
+  forever), and resolved deadlines after skilj's deadline retention (30 days), in every
+  bounded context, batched and timed as skilj does it.
 - The `derive_tags` number rule, checked against recorded serde_json output
   (`test/skilj/serde_numbers.tsv`).
 
@@ -134,12 +151,11 @@ listed here as a gap.
 - **Private fields and keys:** the background master key lifecycle (recording a key in use,
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
   skilj instance on the database does it; the Vault transit key provider and the legacy
-  master key; blind tags. skilj-clj refuses to write a command or event of a type that
-  declares blob fields or blind tags, and to register such a type.
+  master key. skilj-clj refuses to write a command or event of a type that declares blob
+  fields, and to register such a type.
 - **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`,
   and so the REST blob routes).
 - **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), upcasting.
-- Templates with blind tags are left to skilj (`unsupported`).
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 
@@ -156,13 +172,7 @@ listed here as a gap.
   writes a bare `-0`, so only a hand-written JSON payload could reach it.
 - Over REST, parking a failed delivery of a type with sensitive or blob fields is refused
   (`unsupported`), where skilj checks the subjects' keys and pins the blobs.
-- `ForgetSubject` is refused (`unsupported`) while the bounded context has blind tags
-  erased with subjects of the key, which skilj would rewrite; it then refuses before
-  erasing anything, where skilj erases the other copies first.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
   answers it with an "invalid item for enum" error (a bug in skilj).
-- Recorded idempotency keys, of commands and of external messages, aren't deleted after
-  `config.idempotency_key_retention`. A skilj instance on the same database deletes them; on
-  its own, skilj-clj recognises a redelivery for as long as the database keeps the record.

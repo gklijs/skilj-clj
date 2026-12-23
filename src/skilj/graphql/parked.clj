@@ -212,7 +212,7 @@
 
 (defn- engine-opts [ctx context]
   (let [engine (:engine ctx)]
-    {:instance-id (:instance-id engine) :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+    {:instance-id (:instance-id engine) :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
      :sync-projections (into {} (map (juxt :name identity)) (filter :sync (:projections (r/declared-context ctx context))))}))
 
 (defn- definition! [ctx context command-type]

@@ -237,6 +237,32 @@ An external event of such a type keeps `[redacted]` as its source message.
                   {:field "reply" :kind :addressed :addressee-field "to"}]}
 ```
 
+**Blind tags.** A tag can hold a keyed hash of a field rather than the field, so a
+consistency query can keep a value unique (an email address, a national id) without the
+value being stored, even when the field is sensitive. The hash is skilj's: HMAC-SHA256
+under a key derived per bounded context and tag key from `:blind-index-key`. Rust and
+Clojure instances on one database need the same key, and match each other's tags.
+
+```clojure
+{:blind-tags [{:tag-key "email" :normalize skilj.blind/email :normalizer-version 1
+               :erasure {:subject-key "customer" :subject-tag "customer"}}]   ; or :keep
+ :command-types [{:name "Register" :schema schema
+                  :tag-mappings [{:key "customer" :field "customer_id"}
+                                 {:key "email" :field "email" :blind true}]
+                  :consistency-query [{:event-types ["CustomerRegistered"]
+                                       :tag-mappings [{:key "email" :field "email" :blind true}]}]
+                  :decide ...}] ...}
+```
+
+Every mapping of the key must be blind. Bump `:normalizer-version` only with a migration:
+startup refuses a version, or a key, that differs from the stored one, because the hashes
+would stop matching. To replace a key, configure the new one with the old ones as
+`:previous-blind-index-keys`; startup then wraps every stored tag under it. An erasure
+`{:subject-key .. :subject-tag ..}` makes `forget-subject!` remove the subject's hashes, so
+the value is free again; `:keep` keeps it taken. Over GraphQL, `queryEvents` and
+`countEvents` look a value up with `{key, value, plaintext: true}`, for a grant that can
+read sensitive fields. `skilj.blind/compact-uppercase` is the other built-in normalizer.
+
 **Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
 types do. The background worker writes one event per occurrence, with origin
 `system_triggered` and client `"system"`:
@@ -267,7 +293,7 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`. |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
@@ -280,6 +306,7 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 | `(skilj/projection app ctx name key?)` | `{:state .. :as-of-sequence ..}` of one instance (`key` is `""` for an unkeyed projection). |
 | `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. |
 | `(skilj/catch-up! app)` | Catches up async projections and building rebuilds now, and promotes caught-up rebuilds. |
+| `(skilj/run-retention! app now?)` | Deletes, in every bounded context, the idempotency keys and external message keys past `:idempotency-key-retention` and the deadlines resolved longer ago than `:deadline-retention`, as the worker does (keys first an hour after start, then every minute; deadlines every hour). |
 | `(skilj/run-scheduler! app now?)` | Fires what's due for the scheduled event types now (or at the instant `now`). Returns the events written. |
 | `(skilj/create-external-event-token! app ctx event-type opts?)` | Mints a token for submitting external events of one type. `create-direct-creation-token!`, `create-command-token!` and `create-event-read-token!` (`:start-from` `:beginning`/`:latest`/`:at-sequence`/`:at-time`) mint the other kinds. `opts`: `:scope`. Returns the token with its `:credential` (`<id>.<secret>`), shown only this once. |
 | `(skilj/submit-external-event! app credential item)` | Creates an event through an external event token; `:created` or `:redelivered`. `submit-external-events!` takes a batch (`{:stop-at-first-failure true}`), `create-direct-event!` uses a direct creation token. |
@@ -359,7 +386,7 @@ when given; a revoked grant ends the subscription with `grant_not_active`.
 
 A tenant's commands and projections run on its template's declaration, in process, over
 REST and over GraphQL alike. A new sync projection registered over GraphQL is folded over
-existing events only when this engine declares it (its fold lives in code). Types with blob fields or blind tag mappings are left to skilj to register.
+existing events only when this engine declares it (its fold lives in code). Types with blob fields are left to skilj to register.
 
 ## Running Rust and Clojure side by side
 
@@ -376,8 +403,10 @@ existing events only when this engine declares it (its fold lives in code). Type
   Rust template agree. A type that only one side writes needs to be declared only there: the
   other side can still read its events.
 - **Leave what this port can't honour to Rust.** It refuses to write commands or events of a
-  type registered with blob fields or blind tags, and won't overwrite such a registration.
-  Sensitive fields it encrypts and private fields it redacts, as skilj does.
+  type registered with blob fields, and won't overwrite such a registration. Sensitive
+  fields it encrypts, private fields it redacts and blind tags it hashes, as skilj does.
+- **Configure the same `blind_index_key` everywhere.** Blind tags hash alike on both sides
+  only under the same root key; a mismatch is refused at startup (`blind_index_key_changed`).
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
@@ -386,8 +415,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; blind tags;
-blobs; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; blobs; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.

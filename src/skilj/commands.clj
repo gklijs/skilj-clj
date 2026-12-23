@@ -12,6 +12,7 @@
   (:require [next.jdbc :as jdbc]
             [skilj.db :as db]
             [skilj.approvals :as approvals]
+            [skilj.blind :as blind]
             [skilj.encryption :as enc]
             [skilj.payload-limits :as pl]
             [skilj.events :as events]
@@ -114,7 +115,7 @@
 (defn- build-events
   "The decided events as rows to insert: type checked, payload validated,
   tags derived from the stored type's mappings."
-  [tx context specs]
+  [tx context specs blinder]
   (let [types (registry/event-types tx context (distinct (map :event-type specs)))]
     (mapv (fn [{:keys [event-type payload] :as spec}]
             (let [et (or (get types event-type)
@@ -135,7 +136,8 @@
                :sensitive-fields (enc/sensitive-fields (:sensitive_fields et))
                ;; A retraction or doubt carries its target's tags (skilj.stances).
                :tags (or (:tags spec)
-                         (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed))}))
+                         (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed
+                                        blinder context))}))
           specs)))
 
 (defn- history-for-decide
@@ -167,7 +169,7 @@
   payload on its schema. Returns the stored type (`:ct`), the `:decide`
   function, the payload (`:payload`, `:payload-json`), its consistency
   `:tags`, its `:consistency-query` and the effective `:query`."
-  [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload]}]
+  [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload blind-index]}]
   (check-writable! ds context)
   (ids/check-correlation-ids! correlation-id causation-id)
   (let [ct (or (registry/command-type ds context command-type)
@@ -186,11 +188,14 @@
         payload-json (or raw-payload (json/write-str payload))
         _ (validate! :invalid-payload (str "payload of " command-type) (:schema ct) payload-json)
         parsed (json/read-str payload-json)
-        tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct))) parsed)
+        blinder (blind/blinder blind-index context)
+        tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct))) parsed blinder context)
         consistency-query (if-let [mappings (:consistency-query definition)]
-                            (q/derive-query mappings parsed)
+                            (q/derive-query mappings parsed blinder context)
                             [])]
     {:ct ct
+     :parsed parsed
+     :blinder blinder
      :decide decide
      :payload-json payload-json
      :payload (json/read-keywordized payload-json)
@@ -222,7 +227,7 @@
        :events (mapv #(-> %
                           (select-keys [:event-type :payload :payload-json :tags])
                           (assoc :bounded-context context))
-                     (build-events ds context (:accepted decision)))
+                     (build-events ds context (:accepted decision) (:blinder prepared)))
        :matching-events shown
        :all-matching-events matching})))
 
@@ -249,6 +254,17 @@
   (let [{:keys [ct payload-json] :as prepared}
         (prepare ds context command-type payload definition opts)
         _ (when authorise (authorise prepared))
+        submit-decided! (fn [prepared]
+                          ;; Sent back to the read once when a blind-index key
+                          ;; rotation committed between the read and the lock
+                          ;; (docs/architecture.md §209).
+                          (try (submit-decided! ds context command-type prepared definition opts)
+                               (catch clojure.lang.ExceptionInfo e
+                                 (if (= :blind-tags-rotated (:skilj/error (ex-data e)))
+                                   (submit-decided! ds context command-type
+                                                    (prepare ds context command-type payload definition opts)
+                                                    definition opts)
+                                   (throw e)))))
         ;; A type with an approval policy is proposed, not decided (§221);
         ;; an approval's own submission skips this.
         routed (when-not (:approved opts)
@@ -260,12 +276,13 @@
                                                :payload-limits payload-limits}))]
     (if (and routed (not= :ordinary (:outcome routed)))
       routed
-      (submit-decided! ds context command-type prepared definition opts))))
+      (submit-decided! prepared))))
 
 (defn- submit-decided!
-  [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query]} definition
+  [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query parsed blinder]}
+   definition
    {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections
-           key-service payload-limits deadline]
+           key-service payload-limits deadline blind-index]
     :or {client-id "skilj-clj" instance-id ""}}]
   (let [causation-id (ids/present causation-id)
         schema (db/schema-ident context)
@@ -289,7 +306,17 @@
             (if-let [sequences (and idempotency-key
                                     (lookup-idempotency-key tx schema command-type client-id idempotency-key))]
               {:outcome :deduplicated :sequences sequences}
-              (let [delta (when (and (> locked covered) (seq query) (not (q/reads-nothing? query)))
+              (let [;; The tags, and the history read with them, were derived
+                    ;; before the lock: after a key rotation they are of the
+                    ;; old generation and match nothing stored (§209).
+                    ;; Compared per command: an earlier one may have
+                    ;; refreshed the generations already.
+                    _ (when blinder
+                        (blind/refresh-generations! tx blind-index context)
+                        (when (not= tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct)))
+                                                        parsed blinder context))
+                          (throw (blind/rotated-error context))))
+                    delta (when (and (> locked covered) (seq query) (not (q/reads-nothing? query)))
                             (events/matching tx context (mapv #(assoc % :latest nil) query)
                                              {:after covered :up-to locked}))
                     history (if (seq delta)
@@ -304,7 +331,7 @@
                   (let [rows (mapv (fn [row]
                                      (merge row (encrypt-row key-service tx context (:sensitive-fields row)
                                                              (:payload-json row))))
-                                   (build-events tx context (:accepted decision)))
+                                   (build-events tx context (:accepted decision) blinder))
                         ;; As stored - after encryption - and before anything
                         ;; is written (docs/architecture.md §238).
                         limits (pl/for-context (or payload-limits (pl/base {})) tx context)

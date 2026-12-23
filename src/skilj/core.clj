@@ -15,6 +15,7 @@
   See README.md for defining a bounded context."
   (:require [skilj.access :as access]
             [skilj.adapters :as adapters]
+            [skilj.blind :as blind]
             [skilj.commands :as commands]
             [skilj.context :as context]
             [skilj.db :as db]
@@ -32,6 +33,7 @@
             [skilj.query :as q]
             [skilj.registry :as registry]
             [skilj.rest :as rest]
+            [skilj.retention :as retention]
             [skilj.scheduler :as scheduler]
             [skilj.tokens :as tokens]
             [skilj.worker :as worker]))
@@ -48,6 +50,14 @@
 (defn- by-name [defs] (into {} (map (juxt :name identity)) defs))
 
 (declare run-deadlines! run-routes!)
+
+(defn- retention-options
+  "The two retentions from start!'s options: absent means skilj's default,
+  nil means keep forever."
+  [options]
+  {:idempotency-key-retention (get options :idempotency-key-retention
+                                   retention/default-idempotency-key-retention)
+   :deadline-retention (get options :deadline-retention retention/default-deadline-retention)})
 
 (defn start!
   "Connects, migrates, creates and registers the declared bounded contexts,
@@ -67,6 +77,11 @@
                                   a java.time.Duration (default 5 minutes)
     :key-provider                 encrypts sensitive fields: (skilj.encryption/key-file-provider path),
                                   the key file skilj (Rust) instances on the database use too
+    :blind-index-key              the root key blind tags are hashed with (32 bytes, or 64 hex digits),
+                                  the one skilj (Rust) instances on the database are configured with;
+                                  needed once a context declares :blind-tags (see skilj.blind)
+    :previous-blind-index-keys    the keys it replaced, oldest first: startup rotates every stored
+                                  blind tag to the current one
     :identity-provider            enables the GraphQL surface: {:jwks-url :issuer :audiences [..]
                                   :algorithm :rs256}, the identity provider whose JWTs name callers
                                   (see skilj.access/identity-provider)
@@ -77,20 +92,40 @@
     :route-retry, :deadline-retry how a failing cross-context route or deadline command is retried
                                   before it is parked: {:initial-ms :multiplier :max-ms
                                   :max-attempts :max-elapsed-ms}, default skilj-retry's (1 s,
-                                  doubling, at most 5 minutes apart, 5 attempts)"
+                                  doubling, at most 5 minutes apart, 5 attempts)
+    :idempotency-key-retention    how long a recorded idempotency key, of a command or of an external
+                                  message, keeps deduplicating at least, a java.time.Duration (default
+                                  48 hours); nil keeps them forever. The worker deletes expired ones
+                                  in every bounded context, as skilj does
+    :deadline-retention           how long a resolved deadline (fired, cancelled, parked or forgotten)
+                                  is kept, a java.time.Duration (default 30 days); nil keeps them"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
-           read-cursor-checkout-lease key-provider identity-provider]
+           read-cursor-checkout-lease key-provider identity-provider blind-index-key
+           previous-blind-index-keys]
     :or {client-id "skilj-clj" background? true poll-interval-ms 1000
          scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}
     :as options}]
+  (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
   (let [ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
-                                              {:skilj/error :invalid-config}))))]
+                                              {:skilj/error :invalid-config}))))
+        blind-index (blind/index (cond-> (vec previous-blind-index-keys) blind-index-key (conj blind-index-key))
+                                 (into {} (for [[c {:keys [blind-tags]}] contexts, d blind-tags]
+                                            [[c (:tag-key d)] d]))
+                                 (fn [c] (when-not (contains? contexts c)
+                                           (:dispatch_template (db/query-one ds ["SELECT dispatch_template FROM bounded_contexts
+                                                                                  WHERE name = ?" c])))))]
     (try
       (migrate/migrate! ds)
+      (doseq [[name _] contexts]
+        (context/ensure-context! ds name))
+      ;; Before the types, which map the blind keys (docs/architecture.md §205).
+      (let [pending (blind/check-stored! ds blind-index)]
+        (doseq [[c {:keys [blind-tags]}] (sort-by key contexts), d (sort-by :tag-key blind-tags)]
+          (blind/register! ds blind-index c d))
+        (blind/rotate! ds blind-index pending))
       (doseq [[name definition] contexts]
-        (context/ensure-context! ds name)
         (registry/register-context! ds name definition application-version))
       (migrate/record-schema-level! ds)
       (when identity-provider (access/ensure-admin! ds))
@@ -102,9 +137,11 @@
                     :contexts contexts
                     :max-items-per-batch max-items-per-batch
                     :key-service (some-> key-provider enc/key-service)
+                    :blind-index blind-index
                     :payload-limits (pl/base options)
                     :route-retry (:route-retry options)
                     :deadline-retry (:deadline-retry options)
+                    :retention (retention-options options)
                     :identity-provider (some-> identity-provider access/identity-provider)
                     :bootstrap (atom (when identity-provider (access/bootstrap-secret ds)))
                     :max-events-per-read (max 1 (or max-events-per-read 1000))
@@ -114,7 +151,8 @@
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
                                  :tick-deadlines (fn [] (run-routes! engine) (run-deadlines! engine))
-                                 :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+                                 :retention (:retention engine)
+                                 :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
                                  :instance-id (:instance-id engine)}))))
@@ -183,7 +221,7 @@
      (commands/submit! (:ds engine) context command-type payload definition
                        (merge {:client-id (:client-id engine)
                                :instance-id (:instance-id engine)
-                               :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+                               :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                :sync-projections (by-name (filter :sync projs))}
                               opts)))))
 
@@ -200,7 +238,7 @@
   from (the last 1000). Throws as `submit!` does for what isn't a decision."
   [engine context command-type payload]
   (dissoc (commands/dry-run (:ds engine) context command-type payload
-                            (command-definition engine context command-type) {:key-service (:key-service engine)})
+                            (command-definition engine context command-type) {:key-service (:key-service engine) :blind-index (:blind-index engine)})
           :all-matching-events))
 
 (defn submit-batch!
@@ -238,7 +276,7 @@
                               {:client-id (:id token)
                                :instance-id (:instance-id engine)
                                :sync-projections (by-name (filter :sync projs))
-                               :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+                               :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                :authorise (adapters/owner-scope-check token)})))))
 
 (defn trigger-batch!
@@ -261,7 +299,7 @@
   (let [[token context definition] (trigger-target engine credential)]
     (select-keys (commands/dry-run (:ds engine) context (:command-type token) payload definition
                                    {:authorise (adapters/owner-scope-check token)
-                                    :key-service (:key-service engine) :payload-limits (:payload-limits engine)})
+                                    :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)})
                  [:accepted :kind :reason])))
 
 (defn events
@@ -305,7 +343,7 @@
   ([engine] (run-scheduler! engine (java.time.Instant/now)))
   ([engine now]
    (scheduler/tick! (:ds engine) (:contexts engine) now
-                    {:instance-id (:instance-id engine) :throw? true :key-service (:key-service engine) :payload-limits (:payload-limits engine)})))
+                    {:instance-id (:instance-id engine) :throw? true :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)})))
 
 (defn run-deadlines!
   "Runs the declared deadline schedules and cancels over the events they
@@ -341,11 +379,29 @@
                                  :deadline deadline
                                  :instance-id (:instance-id engine)
                                  :sync-projections (by-name (filter :sync (:projections (context-def engine target))))
-                                 :key-service (:key-service engine) :payload-limits (:payload-limits engine)}))))
+                                 :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)}))))
         (for [{:keys [cancel schedule schedule-context] c :context} cancels :when (= context schedule-context)]
           {:name (:name cancel) :on (:on cancel) :schedule-name (:name schedule) :context c})
         (cond-> {:retry (or (:deadline-retry engine) deadlines/default-retry)}
           now (assoc :now (java.time.OffsetDateTime/ofInstant ^java.time.Instant now java.time.ZoneOffset/UTC))))))))
+
+(defn run-retention!
+  "Runs the retention sweeps now, rather than waiting for the worker: in
+  every bounded context, deletes the idempotency keys and external message
+  keys older than the engine's `:idempotency-key-retention`, and the
+  deadlines resolved longer ago than its `:deadline-retention` (a retention
+  that is nil is skipped). `now` defaults to the current instant. Returns
+  `{:idempotency-keys n :resolved-deadlines n}`, the rows deleted."
+  ([engine] (run-retention! engine (java.time.Instant/now)))
+  ([engine now]
+   (let [{:keys [idempotency-key-retention deadline-retention]} (:retention engine)]
+     (cond-> {}
+       idempotency-key-retention
+       (assoc :idempotency-keys (retention/sweep! (:ds engine) :idempotency-keys
+                                                  idempotency-key-retention now))
+       deadline-retention
+       (assoc :resolved-deadlines (retention/sweep! (:ds engine) :resolved-deadlines
+                                                    deadline-retention now))))))
 
 (defn run-routes!
   "Runs every declared cross-context route over the events it hasn't routed
@@ -366,7 +422,7 @@
              (commands/submit! ds target (:command-type r) nil definition
                                (merge opts {:raw-payload payload-json :instance-id (:instance-id engine)
                                             :sync-projections (by-name (filter :sync (:projections d)))
-                                            :key-service (:key-service engine)
+                                            :key-service (:key-service engine) :blind-index (:blind-index engine)
                                             :payload-limits (:payload-limits engine)})))))
        (or (:route-retry engine) deadlines/default-retry)))))
 
@@ -433,7 +489,7 @@
 (defn- adapter-opts [engine credential]
   (let [context (:bounded-context (tokens/authenticate (:ds engine) credential))]
     {:instance-id (:instance-id engine)
-     :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+     :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
      :max-items-per-batch (:max-items-per-batch engine)
      :sync-projections (by-name (filter :sync (get-in engine [:contexts context :projections])))}))
 
@@ -527,9 +583,9 @@
   sensitive fields are encrypted under, so no instance can read them again,
   after erasing its unencrypted copies (parked deliveries naming it are
   deleted, pending deadlines and command proposals forgotten, its blobs
-  deleted; see `skilj.erasure`). Throws `:no-encryption-key` when it has
-  none, and `:unsupported` while the context has blind tags erased with
-  subjects of its key. In-process, so without access checks."
+  deleted, and blind tags erased with it removed from its events and
+  commands; see `skilj.erasure`). Throws `:no-encryption-key` when it has
+  none. In-process, so without access checks."
   [engine context subject-key subject-value]
   (erasure/forget! (:ds engine) context subject-key subject-value)
   nil)
