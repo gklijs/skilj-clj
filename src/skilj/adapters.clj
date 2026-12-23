@@ -176,7 +176,13 @@
                             :correlation-id (or (ids/present correlation-id) (ids/token-id))
                             :causation-id (ids/present causation-id)}
                  :origin (cond-> {:kind (:origin (creation kind))}
-                           (= :external-event kind) (assoc :source-content (if (seq fields) "[redacted]" source-content))
+                           ;; skilj's `protect_source_content`: the raw message of a type
+                           ;; that protects fields would bypass the protection.
+                           (= :external-event kind) (assoc :source-content
+                                                           (if (or (seq fields)
+                                                                   (seq (json/read-str (or (:private_fields event-type-row) "[]"))))
+                                                             "[redacted]"
+                                                             source-content))
                            source-context (assoc :source-context source-context))}]
           ;; As stored, after encryption (docs/architecture.md §238).
           (pl/check-event! (pl/for-context (or payload-limits (pl/base {})) tx bounded-context) bounded-context e)

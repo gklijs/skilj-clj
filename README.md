@@ -176,6 +176,67 @@ instances at the same key file and either side reads what the other wrote, which
 `scripts/encryption-interop.sh` checks against skilj-core's own code. `decide` sees the
 history decrypted; projections and REST reads see the stored ciphertext, as in skilj.
 
+**Retractions and doubts.** A decision can say an earlier event is no longer endorsed, or
+under investigation, by appending skilj's built-in `EventRetracted`, `EventDoubted` or
+`DoubtLifted`. Declare `:retractions` and `:doubts` on the bounded context (`true`, or the
+owner tag key, as skilj's `retractions_owned_by`). The store checks each against its target
+under the lock, answering a typed rejection (`already_retracted`, `no_open_doubt`, ...), and
+gives it the target's tags and type, so every query that found the event finds what was said
+about it:
+
+```clojure
+{:retractions true :doubts true :event-types [...] :command-types [...]}
+
+(fn decide [{:keys [position]} _events _ctx]
+  (skilj/accept (skilj/requiring-target-tags (skilj/retract position :wrong-data-submitted "typo") ["account"])
+                (skilj/event "Booked" corrected-payload)))
+```
+
+**Deadlines.** A bounded context can schedule a command for later in reaction to an event,
+and cancel it in reaction to another, as skilj's `ScheduleDeadline` and `CancelDeadline` do
+(on the same tables, so either runtime may fire what the other scheduled):
+
+```clojure
+{:deadlines [{:name "PaymentDue" :on "OrderPlaced" :command-type "RemindPayment"
+              :schedule (fn [{:keys [order_id]}]
+                          {:fire-at (.plus (java.time.Instant/now) (java.time.Duration/ofDays 3))
+                           :payload {:order_id order_id} :tags [{:key "order" :value order_id}]
+                           ;; optional: :expires-at, and :recurrence {:schedule "0 0 9 * * *" :policy :skip}
+                           })}]
+ :deadline-cancels [{:name "PaymentMade" :on "OrderPaid" :deadline "PaymentDue"
+                     :cancel-tags (fn [{:keys [order_id]}] [{:key "order" :value order_id}])}]}
+```
+
+The worker fires a due deadline's command under the client id `"deadline"` and the key
+`skilj-deadline:<id>`, so it runs once; decide gets `:deadline {:scheduled-at :deadline-at
+:expired}` in its context. A failing command is retried with backoff and then parked (see
+parked deliveries); `(skilj/run-deadlines! app now?)` runs a tick by hand.
+
+**Cross-context routes.** One bounded context's events can become another's commands, as
+skilj's `CrossContextRoute`s do (sharing their cursors and keys):
+
+```clojure
+{:routes [{:name "BillOrder" :on "OrderPlaced" :target-context "billing" :command-type "OpenInvoice"
+           :route (fn [{:keys [order_id]}] {:order_id order_id})}]}   ; nil skips the event
+```
+
+Each event's command is submitted once, under the client id `"cross-context-route"`; a
+failing one holds the route back, is retried with backoff and then parked. The worker runs
+them; `(skilj/run-routes! app)` runs them by hand.
+
+**Private fields.** A type can declare fields that only some readers see. They are stored
+as written; REST reads show them as `null`, and GraphQL shows them to their default reader
+(`:own`: the record's creator; `:addressed`: the Role its `:addressee-field` names;
+`:capability`: a grant holding the capability) and to Roles given a private field grant.
+An external event of such a type keeps `[redacted]` as its source message.
+
+```clojure
+{:name "Noted" :schema noted-schema
+ :private-fields [{:field "note" :kind :own}
+                  {:field "diagnosis" :kind :capability :capability "medical"}
+                  {:field "reply" :kind :addressed :addressee-field "to"}]}
+```
+
 **Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
 types do. The background worker writes one event per occurrence, with origin
 `system_triggered` and client `"system"`:
@@ -315,8 +376,8 @@ existing events only when this engine declares it (its fold lives in code). Type
   Rust template agree. A type that only one side writes needs to be declared only there: the
   other side can still read its events.
 - **Leave what this port can't honour to Rust.** It refuses to write commands or events of a
-  type registered with private or blob fields or blind tags, and won't overwrite such a
-  registration. Sensitive fields it encrypts, as skilj does.
+  type registered with blob fields or blind tags, and won't overwrite such a registration.
+  Sensitive fields it encrypts and private fields it redacts, as skilj does.
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
@@ -326,10 +387,9 @@ existing events only when this engine declares it (its fold lives in code). Type
 ## Not ported (yet)
 
 The Rust library is much larger than this port. Not here: the MCP endpoint; blind tags;
-writing private fields; blobs; snapshots; retractions and doubts; deadlines; cross-context
-routes; upcasting; rewrapping data keys and retiring master key versions; broker bridges.
-The tables for all of these exist, since the schema is skilj's, and Rust instances keep
-using them. `specs/STATUS.md` has the
+blobs; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
+bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
+keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.
 
 ## Building and testing

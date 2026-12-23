@@ -11,12 +11,14 @@
             [next.jdbc :as jdbc]
             [skilj.cron :as cron]
             [skilj.db :as db]
+            [skilj.fields :as fields]
             [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.schema :as schema]
-            [skilj.scoping-tags :as scoping]))
+            [skilj.scoping-tags :as scoping]
+            [skilj.stances :as stances]))
 
 (defn- json-array [s] (or (json/read-str s) []))
 
@@ -26,12 +28,12 @@
    private_fields::text AS private_fields, blob_fields::text AS blob_fields")
 
 (defn protections
-  "What a stored type declares that this port can't honour: private and blob
-  fields, and blind tags. A command or event of such a type is only written
-  by skilj (Rust). (Sensitive fields it encrypts, as skilj does.)"
+  "What a stored type declares that this port can't honour: blob fields and
+  blind tags. A command or event of such a type is only written by skilj
+  (Rust). (Sensitive fields it encrypts and private fields it redacts, as
+  skilj does.)"
   [row]
   (cond-> []
-    (seq (json-array (:private_fields row))) (conj :private-fields)
     (seq (json-array (:blob_fields row))) (conj :blob-fields)
     (some #(get % "blind") (json-array (:tag_mappings row))) (conj :blind-tags)))
 
@@ -74,6 +76,34 @@
         (refuse :reserved-subject-key "uses the reserved subject key \"secret\""))
       (when (some #(= field (:field %)) tag-mappings)
         (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))))
+
+(defn private-fields-json
+  "A declaration's private fields as skilj stores them."
+  [private-fields]
+  (mapv (fn [{:keys [field kind capability addressee-field]}]
+          {"field" field "kind" (some-> kind clojure.core/name) "capability" capability "addressee_field" addressee-field})
+        private-fields))
+
+(defn- check-private-fields!
+  "skilj's checks on a declaration's private fields: each a field of the
+  schema, with a capability for `:capability` and an addressee field for
+  `:addressed` (`valid_private_fields`), and none also a tag mapping or a
+  sensitive field."
+  [kind {:keys [name schema tag-mappings sensitive-fields private-fields]}]
+  (when (seq private-fields)
+    (let [parsed (fields/schema-map (schema/schema-text schema))
+          as-strings (mapv #(update % :kind (fn [k] (some-> k clojure.core/name))) private-fields)]
+      (when-not (and (every? #(#{:own :capability :addressed} (:kind %)) private-fields)
+                     (fields/valid-private-fields? parsed as-strings))
+        (throw (ex-info (str kind " " name " declares a private field that names a field the schema doesn't declare,"
+                             " or whose :capability/:addressee-field doesn't match its :kind (:own, :capability or"
+                             " :addressed)")
+                        {:skilj/error :invalid-private-field :name name})))
+      (when (some (fn [{:keys [field]}] (or (some #(= field (:field %)) tag-mappings)
+                                            (some #(= field (:field %)) sensitive-fields)))
+                  private-fields)
+        (throw (ex-info (str kind " " name ": a private field may not also be a tag mapping or a sensitive field")
+                        {:skilj/error :private-field-overlap :name name}))))))
 
 (defn- check-definition! [kind {:keys [name schema tag-mappings]}]
   (when-not (and (string? name) (seq name))
@@ -156,6 +186,7 @@
    extra app-version]
   (check-definition! kind definition)
   (check-sensitive-fields! kind definition)
+  (check-private-fields! kind definition)
   (let [table-name (str (db/schema-ident context) "." table)
         schema-text (schema/schema-text schema)
         mappings-text (json/write-str (mapv q/mapping->json tag-mappings))
@@ -163,6 +194,7 @@
         sensitive-text (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
                                                {"field" field "subject_key" subject-key "subject_field" subject-field})
                                              (:sensitive-fields definition)))
+        private-text (json/write-str (private-fields-json (:private-fields definition)))
         extra (sort-by key extra)
         row (db/query-one tx [(str "SELECT " type-columns
                                    (apply str (map #(str ", " (key %)) extra))
@@ -170,11 +202,11 @@
     (cond
       (nil? row)
       (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
-                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields"
+                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields, private_fields"
                                       (apply str (map #(str ", " (key %)) extra))
-                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb"
+                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb, ?::jsonb"
                                       (apply str (repeat (count extra) ", ?")) ")")
-                                 name schema-text mappings-text owner-tag-key app-version sensitive-text]
+                                 name schema-text mappings-text owner-tag-key app-version sensitive-text private-text]
                                 (map val extra)))
           (rederive-tags! tx context table name nil mappings mappings-text)
           true)
@@ -185,6 +217,7 @@
            (= mappings (json/read-str (:tag_mappings row)))
            (= owner-tag-key (:owner_tag_key row))
            (= (json/read-str sensitive-text) (json-array (:sensitive_fields row)))
+           (= (json/read-str private-text) (json-array (:private_fields row)))
            (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
            (or (nil? app-version) (= app-version (:registered_by_version row))))
       false
@@ -201,10 +234,11 @@
                                       " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
                                       " tag_mappings = ?::jsonb, owner_tag_key = ?,"
                                       " registered_by_version = COALESCE(?, registered_by_version),"
-                                      " sensitive_fields = ?::jsonb"
+                                      " sensitive_fields = ?::jsonb, private_fields = ?::jsonb"
                                       (apply str (map #(str ", " (key %) " = ?") extra))
                                       " WHERE name = ?")
-                                 schema-text schema-text mappings-text owner-tag-key app-version sensitive-text]
+                                 schema-text schema-text mappings-text owner-tag-key app-version sensitive-text
+                                 private-text]
                                 (into (map val extra))
                                 (conj name)))
             (rederive-tags! tx context table name (json-array (:tag_mappings row)) mappings mappings-text)
@@ -402,8 +436,26 @@
 (defn register-context!
   "Registers everything a bounded context definition declares, in one
   transaction. Returns true when anything changed."
-  [ds context {:keys [event-types command-types projections]} app-version]
-  (let [changed (jdbc/with-transaction [tx ds]
+  [ds context {:keys [event-types command-types projections retractions doubts] :as definition} app-version]
+  (doseq [{:keys [name owner-tag-key]} event-types
+          :when owner-tag-key]
+    (when (true? retractions)
+      (throw (ex-info (str "bounded context " context ": event type " name " is scoped by an owner tag, so its"
+                           " retractions must be too; use retractions_owned_by instead of retractions"
+                           " (:retractions \"<owner tag key>\")")
+                      {:skilj/error :retraction-conflict :bounded-context context})))
+    (when (true? doubts)
+      (throw (ex-info (str "bounded context " context ": event type " name " is scoped by an owner tag, so its"
+                           " doubts must be too; use doubts_owned_by instead of doubts (:doubts \"<owner tag key>\")")
+                      {:skilj/error :retraction-conflict :bounded-context context}))))
+  (doseq [{:keys [name schema]} event-types
+          :when (stances/stance-types name)]
+    (when-not (= (json/read-str (get @stances/reserved-schemas name)) (json/read-str (schema/schema-text schema)))
+      (throw (ex-info (str name " is one of skilj's built-in event types; rename your type, or declare"
+                           " :retractions/:doubts on the bounded context so skilj-clj registers the built-in one")
+                      {:skilj/error :reserved-event-type-name :bounded-context context}))))
+  (let [event-types (concat event-types (stances/declarations definition))
+        changed (jdbc/with-transaction [tx ds]
                   (let [results (doall
                                  (concat
                                   (for [d event-types] (register-event-type! tx context d app-version))

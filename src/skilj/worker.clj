@@ -69,7 +69,7 @@
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
   [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
-          payload-limits]
+          payload-limits tick-deadlines]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
         scheduled? (some :schedule (mapcat :event-types (vals contexts)))
@@ -83,6 +83,9 @@
                                                                          :payload-limits payload-limits}))))
         tick (fn []
                (run-scheduler!)
+               (when tick-deadlines
+                 (try (tick-deadlines)
+                      (catch Exception e (log/warn e "skilj: a deadline tick failed"))))
                (catch-up-projections! ds (with-tenants ds contexts))
                (feed-subscriptions! ds subscriptions))
         thread

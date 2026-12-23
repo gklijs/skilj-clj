@@ -798,7 +798,8 @@
                                                   (json/read-str (:payload-json e)) sensitive)]
                                     {"eventTypeName" (:event-type e)
                                      "payload" (render ctx gr r {:payload-json (json/write-str p) :private-fields private
-                                                                 :client-id (:id caller)} [] boundedContext)}))
+                                                                 :client-id (:id caller)}
+                                                       (grantee-grants (ds ctx) boundedContext (:role-id gr)) boundedContext)}))
                                 (:events result))
                  "matchingEvents" matching "matchingEventsTruncated" truncated}))))
 

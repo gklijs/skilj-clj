@@ -19,7 +19,10 @@
             [skilj.context :as context]
             [skilj.db :as db]
             [skilj.encryption :as enc]
+            [skilj.deadlines :as deadlines]
+            [skilj.routes :as routes]
             [skilj.erasure :as erasure]
+            [skilj.stances :as stances]
             [skilj.payload-limits :as pl]
             [skilj.events :as events]
             [skilj.ids :as ids]
@@ -43,6 +46,8 @@
   q/nothing)
 
 (defn- by-name [defs] (into {} (map (juxt :name identity)) defs))
+
+(declare run-deadlines! run-routes!)
 
 (defn start!
   "Connects, migrates, creates and registers the declared bounded contexts,
@@ -68,7 +73,11 @@
     :max-payload-bytes            the largest payload stored, in bytes (default 256 KiB); a bounded
                                   context's own limit, set through skilj's setPayloadLimits, wins
     :warn-payload-bytes           payloads larger than this are logged (default 64 KiB, when below
-                                  the maximum; nil never logs)"
+                                  the maximum; nil never logs)
+    :route-retry, :deadline-retry how a failing cross-context route or deadline command is retried
+                                  before it is parked: {:initial-ms :multiplier :max-ms
+                                  :max-attempts :max-elapsed-ms}, default skilj-retry's (1 s,
+                                  doubling, at most 5 minutes apart, 5 attempts)"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
            read-cursor-checkout-lease key-provider identity-provider]
@@ -94,6 +103,8 @@
                     :max-items-per-batch max-items-per-batch
                     :key-service (some-> key-provider enc/key-service)
                     :payload-limits (pl/base options)
+                    :route-retry (:route-retry options)
+                    :deadline-retry (:deadline-retry options)
                     :identity-provider (some-> identity-provider access/identity-provider)
                     :bootstrap (atom (when identity-provider (access/bootstrap-secret ds)))
                     :max-events-per-read (max 1 (or max-events-per-read 1000))
@@ -102,6 +113,7 @@
         (assoc engine :stop-worker
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
+                                 :tick-deadlines (fn [] (run-routes! engine) (run-deadlines! engine))
                                  :key-service (:key-service engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
@@ -117,6 +129,27 @@
   (when-let [stop-subscriptions (resolve 'skilj.graphql.subscriptions/stop!)]
     (stop-subscriptions engine))
   (when owns-datasource? (db/close-datasource ds)))
+
+(def retract
+  "A decision's `EventRetracted` of the event at `position` - `(retract
+  position ground reason)`, `ground` `:wrong-data-submitted`,
+  `:processed-wrongly` or `:reinterpretation`. The bounded context declares
+  `:retractions`. See `skilj.stances`."
+  stances/retract)
+
+(def doubt
+  "A decision's `EventDoubted` of the event at `position` - `(doubt position
+  reason)`. The bounded context declares `:doubts`."
+  stances/doubt)
+
+(def lift-doubt
+  "A decision's `DoubtLifted` - `(lift-doubt position reason)`."
+  stances/lift-doubt)
+
+(def requiring-target-tags
+  "A retraction or doubt requiring its target to carry one of the command's
+  own values of each tag key - `(requiring-target-tags stance [\"wallet\"])`."
+  stances/requiring-target-tags)
 
 (defn- context-def
   "The declaration of `context`: its own, or for a tenant created from a
@@ -273,6 +306,69 @@
   ([engine now]
    (scheduler/tick! (:ds engine) (:contexts engine) now
                     {:instance-id (:instance-id engine) :throw? true :key-service (:key-service engine) :payload-limits (:payload-limits engine)})))
+
+(defn run-deadlines!
+  "Runs the declared deadline schedules and cancels over the events they
+  haven't seen, and fires every due deadline whose command this engine
+  declares (see `skilj.deadlines`), rather than waiting for the worker.
+  `now` (an Instant) is when deadlines are due. Throws what fails."
+  ([engine] (run-deadlines! engine nil))
+  ([engine now]
+   (let [ds (:ds engine)
+         declared (:contexts engine)
+         schedules (for [[context {:keys [deadlines]}] declared d deadlines] [context d])
+         schedule-of (into {} (map (fn [[context d]] [(:name d) [context d]])) schedules)
+         cancels (for [[context {:keys [deadline-cancels]}] declared c deadline-cancels]
+                   (let [[schedule-context schedule] (or (schedule-of (:deadline c))
+                                                         (throw (ex-info (str "deadline cancel " (:name c) " names no declared"
+                                                                              " deadline schedule " (:deadline c))
+                                                                         {:skilj/error :invalid-config})))]
+                     {:context context :cancel c :schedule schedule :schedule-context schedule-context}))]
+     (doseq [[context d] schedules] (deadlines/catch-up-schedule! ds context d))
+     (doseq [{:keys [context cancel] :as c} cancels] (deadlines/catch-up-cancel! ds context cancel c))
+     (doseq [{context :name} (db/query ds ["SELECT name FROM bounded_contexts WHERE status = 'active' ORDER BY name"])]
+       (deadlines/fire-due!
+        ds context
+        (fn [row deadline]
+          (let [target (:target_bounded_context row)
+                definition (get (by-name (:command-types (try (context-def engine target) (catch Exception _ nil))))
+                                (:target_command_type row))]
+            (when definition
+              (commands/submit! ds target (:target_command_type row) nil definition
+                                {:raw-payload (:payload row) :client-id "deadline"
+                                 :correlation-id (:correlation_id row)
+                                 :idempotency-key (str "skilj-deadline:" (:id row))
+                                 :deadline deadline
+                                 :instance-id (:instance-id engine)
+                                 :sync-projections (by-name (filter :sync (:projections (context-def engine target))))
+                                 :key-service (:key-service engine) :payload-limits (:payload-limits engine)}))))
+        (for [{:keys [cancel schedule schedule-context] c :context} cancels :when (= context schedule-context)]
+          {:name (:name cancel) :on (:on cancel) :schedule-name (:name schedule) :context c})
+        (cond-> {:retry (or (:deadline-retry engine) deadlines/default-retry)}
+          now (assoc :now (java.time.OffsetDateTime/ofInstant ^java.time.Instant now java.time.ZoneOffset/UTC))))))))
+
+(defn run-routes!
+  "Runs every declared cross-context route over the events it hasn't routed
+  yet (see `skilj.routes`), rather than waiting for the worker. Throws what
+  fails."
+  [engine]
+  (let [ds (:ds engine)]
+    (doseq [[context {:keys [routes]}] (:contexts engine)
+            r routes
+            :let [r (update r :target-context #(or % context))]]
+      (routes/catch-up!
+       ds context r
+       (fn [payload-json opts]
+         (let [target (:target-context r)
+               d (try (context-def engine target) (catch Exception _ nil))
+               definition (get (by-name (:command-types d)) (:command-type r))]
+           (when definition
+             (commands/submit! ds target (:command-type r) nil definition
+                               (merge opts {:raw-payload payload-json :instance-id (:instance-id engine)
+                                            :sync-projections (by-name (filter :sync (:projections d)))
+                                            :key-service (:key-service engine)
+                                            :payload-limits (:payload-limits engine)})))))
+       (or (:route-retry engine) deadlines/default-retry)))))
 
 (defn projection-rebuilds
   "The projection's rebuilds: `{:pending .. :building ..}`, each nil or

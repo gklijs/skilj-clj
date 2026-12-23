@@ -420,7 +420,12 @@
         _ (check-idempotency-key! key)
         _ (when (and key external? (some? (get req "dedupe")))
             (refuse 400 "dedupe_and_idempotency_key"))
-        req (cond-> req key (assoc "idempotencyKey" key))
+        req (cond-> req
+              key (assoc "idempotencyKey" key)
+              ;; skilj's `protect_source_content` (sensitive and blob fields
+              ;; are refused above).
+              (and external? (seq (json/read-str (or (:private_fields row) "[]"))))
+              (assoc "sourceContent" "[redacted]"))
         parse-time #(java.time.OffsetDateTime/ofInstant (ts/parse %)
                                                         java.time.ZoneOffset/UTC)
         delivery

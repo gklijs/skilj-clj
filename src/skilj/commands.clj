@@ -20,7 +20,8 @@
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.registry :as registry]
-            [skilj.schema :as schema]))
+            [skilj.schema :as schema]
+            [skilj.stances :as stances]))
 
 ;; --- decisions --------------------------------------------------------------
 
@@ -88,19 +89,34 @@
   "Calls decide with the payload, the matching events and the decision
   context: `:now` - the instant the submission is stamped with, the same one
   the command's `created_at` and idempotency row carry - `:bounded-context`
-  and `:command-type`."
-  [decide payload matching command-type context now]
-  (check-decision (decide payload matching {:now (.toInstant ^java.time.OffsetDateTime now)
-                                            :bounded-context context
-                                            :command-type command-type})
+  and `:command-type` - and for a deadline's command `:deadline`
+  (`{:scheduled-at :deadline-at :expired}`, skilj's `DeadlineContext`)."
+  [decide payload matching command-type context now & [deadline]]
+  (check-decision (decide payload matching (cond-> {:now (.toInstant ^java.time.OffsetDateTime now)
+                                                    :bounded-context context
+                                                    :command-type command-type}
+                                             deadline (assoc :deadline deadline)))
                   command-type))
+
+(defn- with-stances
+  "The decision with its retractions and doubts checked against their
+  targets under the lock (skilj.stances): rejected when one doesn't hold,
+  else each completed with its target's tags."
+  [connectable context ct command-tags decision]
+  (if (or (:rejected decision)
+          (not-any? #(stances/stance-types (:event-type %)) (:accepted decision)))
+    decision
+    (let [{:keys [rejected specs]} (stances/resolve-stances connectable context (:owner_tag_key ct) command-tags
+                                                            (:accepted decision)
+                                                            (stances/stance-owners connectable context))]
+      (if rejected {:rejected rejected} {:accepted specs}))))
 
 (defn- build-events
   "The decided events as rows to insert: type checked, payload validated,
   tags derived from the stored type's mappings."
   [tx context specs]
   (let [types (registry/event-types tx context (distinct (map :event-type specs)))]
-    (mapv (fn [{:keys [event-type payload]}]
+    (mapv (fn [{:keys [event-type payload] :as spec}]
             (let [et (or (get types event-type)
                          (fail :unregistered-event-type
                                (str "event type " event-type " isn't registered in " context)
@@ -117,7 +133,9 @@
                :payload-json payload-json
                :payload (json/read-keywordized payload-json)
                :sensitive-fields (enc/sensitive-fields (:sensitive_fields et))
-               :tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed)}))
+               ;; A retraction or doubt carries its target's tags (skilj.stances).
+               :tags (or (:tags spec)
+                         (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed))}))
           specs)))
 
 (defn- history-for-decide
@@ -189,13 +207,14 @@
   `:matching-events` decide saw. `opts` as `submit!` takes them; only
   `:authorise` and the ids are read."
   [ds context command-type payload definition {:keys [authorise key-service] :as opts}]
-  (let [{:keys [decide payload query] :as prepared} (prepare ds context command-type payload definition opts)
+  (let [{:keys [decide payload query ct tags] :as prepared} (prepare ds context command-type payload definition opts)
         _ (when authorise (authorise prepared))
         now (ids/now)
         {read-events :events} (read-for-decision ds context query)
         matching (q/select-matching query read-events)
-        decision (run-decide decide payload (history-for-decide ds context key-service matching)
-                             command-type context now)
+        decision (with-stances ds context ct tags
+                   (run-decide decide payload (history-for-decide ds context key-service matching)
+                               command-type context now))
         shown (vec (take-last 1000 matching))]
     (if-let [{:keys [kind reason]} (:rejected decision)]
       {:accepted false :kind kind :reason reason :matching-events shown :all-matching-events matching}
@@ -246,7 +265,7 @@
 (defn- submit-decided!
   [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query]} definition
    {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections
-           key-service payload-limits]
+           key-service payload-limits deadline]
     :or {client-id "skilj-clj" instance-id ""}}]
   (let [causation-id (ids/present causation-id)
         schema (db/schema-ident context)
@@ -259,7 +278,7 @@
         ;; connection: waiting on the pool for a second one could exhaust it.
         decide-on (fn [connectable matching]
                     (run-decide decide payload (history-for-decide connectable context key-service matching)
-                                command-type context now))
+                                command-type context now deadline))
         {:keys [covered] read-events :events} (read-for-decision ds context query)
         initial (decide-on ds (q/select-matching query read-events))
         correlation-id (or (ids/present correlation-id) (ids/token-id))
@@ -279,7 +298,7 @@
                                    vals vec)
                               read-events)
                     matching (q/select-matching query history)
-                    decision (if (seq delta) (decide-on tx matching) initial)]
+                    decision (with-stances tx context ct tags (if (seq delta) (decide-on tx matching) initial))]
                 (if-let [{:keys [kind reason]} (:rejected decision)]
                   {:outcome :rejected :kind kind :reason reason :matching-events matching}
                   (let [rows (mapv (fn [row]

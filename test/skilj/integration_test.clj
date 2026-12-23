@@ -252,12 +252,49 @@
           (is (= :invalid-payload
                  (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1"})
                                              (catch clojure.lang.ExceptionInfo e e)))))))
-        (testing "an event type with private fields"
-          (q app "UPDATE bc_wallet.event_types SET private_fields =
-                  '[{\"field\":\"amount\",\"kind\":\"own\"}]'
+        (testing "an event type with blob fields"
+          (q app "UPDATE bc_wallet.event_types SET blob_fields = '[{\"field\":\"amount\"}]'
                   WHERE name = 'Deposited' RETURNING name")
           (is (= :protected-type
                  (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1})
+                                             (catch clojure.lang.ExceptionInfo e e)))))))
+        (finally (skilj/stop! app))))))
+
+(def ^:private noted-context
+  {:event-types [{:name "Noted" :schema {"type" "object" "properties" {"who" {"type" "string"} "note" {"type" "string"}
+                                                                       "to" {"type" "string"}}}
+                  :tag-mappings [{:key "who" :field "who"}]
+                  :private-fields [{:field "note" :kind :own}]
+                  :external-creation-allowed true :event-read-allowed true}]})
+
+(deftest private-fields-are-written-and-redacted-on-read
+  (when-db
+    (let [app (start {"notes" noted-context} :background? false)]
+      (try
+        (is (= [{"field" "note" "kind" "own" "capability" nil "addressee_field" nil}]
+               (json/read-str (:p (first (q app "SELECT private_fields::text AS p FROM bc_notes.event_types"))))))
+        (let [t (skilj/create-external-event-token! app "notes" "Noted")
+              {:keys [outcome event]} (skilj/submit-external-event! app (:credential t)
+                                                                    {:payload {:who "a" :note "secret"}
+                                                                     :source-content "{\"note\":\"secret\"}"})]
+          (is (= :created outcome))
+          (is (= "secret" (get-in event [:payload :note])) "stored as written, as skilj stores it")
+          (is (= "[redacted]" (:origin_source_content (first (q app "SELECT origin_source_content FROM bc_notes.events"))))
+              "the source message would bypass the redaction"))
+        (let [r (skilj/create-event-read-token! app "notes" "Noted" {:start-from :beginning})
+              body (:body ((skilj/rest-handler app) {:method "GET" :path "/v1/events" :query ""
+                                                     :headers {"authorization" (str "Bearer " (:credential r))}}))]
+          (is (= {"who" "a" "note" nil} (get-in (json/read-str body) ["events" 0 "payload"])) "REST reads redact it"))
+        (testing "a declaration is checked as skilj checks it"
+          (is (= :invalid-private-field
+                 (:skilj/error (ex-data (try (start {"bad" (assoc-in noted-context [:event-types 0 :private-fields]
+                                                                      [{:field "nope" :kind :own}])}
+                                                    :background? false)
+                                             (catch clojure.lang.ExceptionInfo e e))))))
+          (is (= :private-field-overlap
+                 (:skilj/error (ex-data (try (start {"bad" (assoc-in noted-context [:event-types 0 :private-fields]
+                                                                      [{:field "who" :kind :own}])}
+                                                    :background? false)
                                              (catch clojure.lang.ExceptionInfo e e)))))))
         (finally (skilj/stop! app))))))
 
@@ -1499,3 +1536,161 @@
       (is (= :sensitive-field-tag-overlap
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "patient_id"}]
                                                        [{:key "name" :field "name"}])})))))))
+
+(def ^:private ledger-schema
+  {"type" "object" "properties" {"account" {"type" "string"} "amount" {"type" "integer"}} "required" ["account"]})
+
+(def ^:private stance-schema
+  {"type" "object" "properties" {"account" {"type" "string"} "position" {"type" "integer"} "kind" {"type" "string"}}
+   "required" ["account" "position" "kind"]})
+
+(def ^:private ledger
+  {:retractions true
+   :doubts true
+   :event-types [{:name "Booked" :schema ledger-schema :tag-mappings [{:key "account" :field "account"}]}]
+   :command-types
+   [{:name "Book" :schema ledger-schema :tag-mappings [{:key "account" :field "account"}]
+     :decide (fn [p _ _] (skilj/accept (skilj/event "Booked" p)))}
+    {:name "Judge" :schema stance-schema :tag-mappings [{:key "account" :field "account"}]
+     :decide (fn [{:keys [position kind]} _ _]
+               (skilj/accept (skilj/requiring-target-tags
+                              (case kind
+                                "retract" (skilj/retract position :wrong-data-submitted "typo")
+                                "doubt" (skilj/doubt position "looks odd")
+                                "lift" (skilj/lift-doubt position "fine after all"))
+                              ["account"])))}]})
+
+(deftest retractions-and-doubts
+  (when-db
+    (let [app (start {"ledger" ledger} :background? false)
+          judge (fn [account position kind]
+                  (let [r (skilj/submit! app "ledger" "Judge" {:account account :position position :kind kind})]
+                    (if (= :rejected (:outcome r)) (:kind r) (:outcome r))))]
+      (try
+        (is (= ["Booked" "DoubtLifted" "EventDoubted" "EventRetracted"]
+               (mapv :name (q app "SELECT name FROM bc_ledger.event_types ORDER BY name"))))
+        (skilj/submit! app "ledger" "Book" {:account "a" :amount 5})   ; 0
+        (skilj/submit! app "ledger" "Book" {:account "a" :amount 7})   ; 1
+        (skilj/submit! app "ledger" "Book" {:account "b" :amount 1})   ; 2
+        (is (= :accepted (judge "a" 0 "retract")))
+        (let [[e] (q app "SELECT payload, tags::text AS tags FROM bc_ledger.events WHERE sequence = 3")]
+          (is (= {"position" 0 "ground" "wrong_data_submitted" "reason" "typo" "retracted_event_type" "Booked"}
+                 (json/read-str (:payload e))))
+          (is (= [{"key" "account" "value" "a"} {"key" "skilj_retracts" "value" "0"}] (json/read-str (:tags e)))
+              "the target's tags, then its own"))
+        (is (= "already_retracted" (judge "a" 0 "retract")))
+        (is (= "retraction_of_retraction" (judge "a" 3 "retract")))
+        (is (= "retraction_target_not_found" (judge "a" 99 "retract")))
+        (is (= "retraction_target_mismatch" (judge "a" 2 "retract")) "the target is another account's")
+        (is (= "doubt_target_retracted" (judge "a" 0 "doubt")))
+        (is (= "doubt_of_stance" (judge "a" 3 "doubt")))
+        (is (= "no_open_doubt" (judge "a" 1 "lift")))
+        (is (= :accepted (judge "a" 1 "doubt")))
+        (is (= "already_doubted" (judge "a" 1 "doubt")))
+        (is (= "retraction_of_doubt" (judge "a" 4 "retract")))
+        (is (= :accepted (judge "a" 1 "lift")))
+        (is (= {"position" 1 "reason" "fine after all" "doubted_event_type" "Booked"}
+               (json/read-str (:payload (first (q app "SELECT payload FROM bc_ledger.events WHERE event_type_name = 'DoubtLifted'"))))))
+        (is (= {:accepted false :kind "already_retracted"}
+               (select-keys (skilj/dry-run app "ledger" "Judge" {:account "a" :position 0 :kind "retract"}) [:accepted :kind]))
+            "a dry run answers the same")
+        (is (= :retraction-conflict
+               (:skilj/error (ex-data (try (start {"owned" (assoc-in ledger [:event-types 0 :owner-tag-key] "account")}
+                                                  :background? false)
+                                           (catch clojure.lang.ExceptionInfo e e))))))
+        (finally (skilj/stop! app))))))
+
+(def ^:private order-schema
+  {"type" "object" "properties" {"order" {"type" "string"} "late" {"type" "boolean"}} "required" ["order"]})
+
+(def ^:private due-at (java.time.Instant/parse "2030-01-01T10:00:00Z"))
+
+(defn- orders [fail?]
+  {:event-types (for [n ["OrderPlaced" "OrderPaid" "Reminded"]]
+                  {:name n :schema order-schema :tag-mappings [{:key "order" :field "order"}]})
+   :command-types
+   (concat
+    (for [[c e] [["Place" "OrderPlaced"] ["Pay" "OrderPaid"]]]
+      {:name c :schema order-schema :tag-mappings [{:key "order" :field "order"}]
+       :decide (fn [p _ _] (skilj/accept (skilj/event e p)))})
+    [{:name "Remind" :schema order-schema :tag-mappings [{:key "order" :field "order"}]
+      :decide (fn [p _ {:keys [deadline]}]
+                (when @fail? (throw (ex-info "the mail server is down" {})))
+                (skilj/accept (skilj/event "Reminded" (assoc p :late (:expired deadline)))))}])
+   :deadlines [{:name "PaymentDue" :on "OrderPlaced" :command-type "Remind"
+                :schedule (fn [{:keys [order]}]
+                            (cond-> {:fire-at due-at :expires-at (.plusSeconds ^java.time.Instant due-at 60)
+                                     :payload {:order order} :tags [{:key "order" :value order}]}
+                              (= "o3" order) (assoc :recurrence {:schedule "0 0 * * * *" :policy :skip})))}]
+   :deadline-cancels [{:name "PaymentMade" :on "OrderPaid" :deadline "PaymentDue"
+                       :cancel-tags (fn [{:keys [order]}] [{:key "order" :value order}])}]})
+
+(deftest deadlines-are-scheduled-cancelled-and-fired
+  (when-db
+    (let [fail? (atom false)
+          app (start {"shop" (orders fail?)} :background? false)
+          rows #(into {} (map (juxt :id :status)) (q app "SELECT id, status FROM bc_shop.deadlines"))]
+      (try
+        (doseq [o ["o1" "o2" "o3"]] (skilj/submit! app "shop" "Place" {:order o}))
+        (skilj/run-deadlines! app)
+        (is (= {"PaymentDue:0" "pending" "PaymentDue:1" "pending" "PaymentDue:2" "pending"} (rows)))
+        (skilj/submit! app "shop" "Pay" {:order "o2"})
+        (skilj/run-deadlines! app)
+        (is (= "cancelled" (get (rows) "PaymentDue:1")) "a cancel matches by tag")
+        (testing "nothing fires before it is due"
+          (skilj/run-deadlines! app (.minusSeconds ^java.time.Instant due-at 1))
+          (is (= "pending" (get (rows) "PaymentDue:0"))))
+        (skilj/run-deadlines! app (.plusSeconds ^java.time.Instant due-at 120))
+        (is (= {"PaymentDue:0" "fired" "PaymentDue:1" "cancelled" "PaymentDue:2" "fired" "PaymentDue:2#r1" "pending"} (rows))
+            "a recurring deadline begets its next occurrence")
+        (let [reminded (q app "SELECT payload, metadata_client_id FROM bc_shop.events WHERE event_type_name = 'Reminded' ORDER BY sequence")]
+          (is (= [{"order" "o1" "late" true} {"order" "o3" "late" true}] (mapv #(json/read-str (:payload %)) reminded))
+              "decide sees the deadline context")
+          (is (= #{"deadline"} (set (map :metadata_client_id (q app "SELECT metadata_client_id FROM bc_shop.commands WHERE command_type_name = 'Remind'"))))))
+        (is (= #{"skilj-deadline:PaymentDue:0" "skilj-deadline:PaymentDue:2"}
+               (set (map :idempotency_key (q app "SELECT idempotency_key FROM bc_shop.idempotency_keys WHERE client_id = 'deadline'")))))
+        (testing "a failing command is retried, then parked"
+          (reset! fail? true)
+          (doseq [i (range 5)]
+            (skilj/run-deadlines! app (.plusSeconds ^java.time.Instant due-at (+ 4000 (* i 400)))))
+          (let [[r] (q app "SELECT status, attempt_count, last_error FROM bc_shop.deadlines WHERE id = 'PaymentDue:2#r1'")]
+            (is (= "parked" (:status r)))
+            (is (= 5 (:attempt_count r))))
+          (is (= [{:kind "deadline" :source "deadline:PaymentDue" :identifier "PaymentDue:2#r1" :target_command_type "Remind"}]
+                 (q app "SELECT kind, source, identifier, target_command_type FROM bc_shop.parked_deliveries"))))
+        (finally (skilj/stop! app))))))
+
+(deftest cross-context-routes
+  (when-db
+    (let [fail? (atom false)
+          billing {:event-types [{:name "InvoiceOpened" :schema order-schema :tag-mappings [{:key "order" :field "order"}]}]
+                   :command-types [{:name "OpenInvoice" :schema order-schema :tag-mappings [{:key "order" :field "order"}]
+                                    :decide (fn [p _ _]
+                                              (when @fail? (throw (ex-info "billing is down" {})))
+                                              (skilj/accept (skilj/event "InvoiceOpened" p)))}]}
+          shop (assoc (orders (atom false))
+                      :deadlines [] :deadline-cancels []
+                      :routes [{:name "BillOrder" :on "OrderPlaced" :target-context "billing" :command-type "OpenInvoice"
+                                :route (fn [{:keys [order]}] (when-not (= "free" order) {:order order}))}])
+          app (start {"shop" shop "billing" billing} :background? false
+                     :route-retry {:initial-ms 1 :multiplier 1.0 :max-ms 1 :max-attempts 3})
+          invoices #(mapv (fn [r] (get (json/read-str (:payload r)) "order"))
+                          (q app "SELECT payload FROM bc_billing.events ORDER BY sequence"))]
+      (try
+        (doseq [o ["o1" "free" "o2"]] (skilj/submit! app "shop" "Place" {:order o}))
+        (skilj/run-routes! app)
+        (is (= ["o1" "o2"] (invoices)) "each routed once; a nil route is passed over")
+        (is (= [{:client_id "cross-context-route" :idempotency_key "skilj-cross-context-route:BillOrder:0"}
+                {:client_id "cross-context-route" :idempotency_key "skilj-cross-context-route:BillOrder:2"}]
+               (q app "SELECT client_id, idempotency_key FROM bc_billing.idempotency_keys ORDER BY idempotency_key")))
+        (is (= ["shop:0" "shop:2"] (mapv :metadata_causation_id (q app "SELECT metadata_causation_id FROM bc_billing.commands ORDER BY id"))))
+        (skilj/run-routes! app)
+        (is (= ["o1" "o2"] (invoices)) "the cursor moved past them")
+        (testing "a failing route is retried, then parked and passed over"
+          (reset! fail? true)
+          (skilj/submit! app "shop" "Place" {:order "o3"})
+          (dotimes [_ 3] (Thread/sleep 5) (skilj/run-routes! app))
+          (is (= [{:kind "cross_context_route" :source "cross-context-route:BillOrder" :identifier "3" :attempt_count 3}]
+                 (q app "SELECT kind, source, identifier, attempt_count FROM bc_billing.parked_deliveries")))
+          (is (= 3 (:last_dispatched_sequence (first (q app "SELECT last_dispatched_sequence FROM bc_shop.cross_context_route_cursors"))))))
+        (finally (skilj/stop! app))))))

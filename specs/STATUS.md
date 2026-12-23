@@ -59,6 +59,24 @@ listed here as a gap.
 - `ForgetSubject`, with skilj-graphql's erasure around it: parked deliveries naming the
   subject deleted (before and after), pending deadlines and command proposals forgotten,
   blobs encrypted for it deleted, then the key destroyed.
+- Private fields: declared (`valid_private_fields`, no overlap with tags or sensitive
+  fields), stored as written, redacted on every read the caller isn't entitled to (REST
+  reads always), the source message of an external event `[redacted]` (and a parked one's).
+- Retraction and doubt (§235, §236): the reserved `EventRetracted`, `EventDoubted` and
+  `DoubtLifted` registered as skilj registers them (owned or not), each checked under the
+  lock in `ProcessCommand` and `DryRunCommand` with skilj's typed rejections, and stored
+  with the target's tags, its position tag and the target's type and owner. Snapshots,
+  which pass over retracted events, aren't ported.
+- Deadlines: `ScheduleDeadline`, `CancelDeadline`, `FireDueDeadline` and `RetryDeadline`,
+  declared on a bounded context (`:deadlines`, `:deadline-cancels`), with skilj's cursors,
+  deterministic ids, recurrence and missed run policies, firing claims, the cancel's
+  backlog holding back what it may still cancel, retry with skilj-retry's default policy
+  and parking. A row whose command type this engine doesn't declare waits for an instance
+  that does. The deadline's payload is stored as the schedule wrote it, as skilj stores it.
+- Cross-context routes, declared on the source bounded context (`:routes`): skilj's
+  cursor, advisory lock, client id, idempotency key and causation id, start-from seeding,
+  backoff that holds the route back, and parking past the retry policy. A route whose
+  target command type this engine doesn't declare waits for an instance that does.
 - Payload limits (`SetPayloadLimits`, §238): every write path refuses a payload over the
   bounded context's limit (`payload_too_large`) and logs one over its warning threshold,
   at most once a minute per type.
@@ -117,12 +135,10 @@ listed here as a gap.
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
   skilj instance on the database does it; the Vault transit key provider and the legacy
   master key; blind tags. skilj-clj refuses to write a command or event of a type that
-  declares private or blob fields or blind tags, and to register such a type.
+  declares blob fields or blind tags, and to register such a type.
 - **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`,
   and so the REST blob routes).
-- **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), retraction and doubt,
-  **deadlines** (`ScheduleDeadline` through `RetryDeadline`), cross-context routes (their
-  parked deliveries can be retried), upcasting.
+- **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), upcasting.
 - Templates with blind tags are left to skilj (`unsupported`).
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.

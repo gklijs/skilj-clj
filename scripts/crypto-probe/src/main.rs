@@ -16,8 +16,8 @@
 //! crypto-probe <key file> db-assign <database url> <context> <key>
 //!   assigns the bounded context its own key (created) with assign_encryption_key.
 //! crypto-probe reserved-schemas
-//!   prints the JSON Schemas skilj reserves event type names for
-//!   ({"EventRetracted": .., ..}), which resources/skilj/reserved_event_types.json holds.
+//!   prints the JSON Schema texts skilj registers its reserved event types under
+//!   ({"EventRetracted": "<schema text>", ..}), which resources/skilj/reserved_event_types.json holds.
 use skilj_core::encryption::{KeyFileProvider, KeyService, StoredWrap};
 use skilj_core::event_store::{BoundedContext, BoundedContextStatus, EncryptionKey, EncryptionKeyStatus};
 use skilj_core::shared::SensitiveField;
@@ -33,9 +33,14 @@ async fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args[1] == "reserved-schemas" {
         let names = ["EventRetracted", "EventDoubted", "DoubtLifted"];
+        // The schema text skilj registers each under (serde_json::to_string
+        // of the schemars schema).
         let schemas: serde_json::Map<String, serde_json::Value> = names
             .iter()
-            .map(|n| (n.to_string(), skilj_core::retraction::reserved_event_type_schema(n).unwrap()))
+            .map(|n| {
+                let schema = skilj_core::retraction::reserved_event_type_schema(n).unwrap();
+                (n.to_string(), serde_json::Value::String(serde_json::to_string(&schema).unwrap()))
+            })
             .collect();
         println!("{}", serde_json::Value::Object(schemas));
         return;
