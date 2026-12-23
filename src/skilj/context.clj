@@ -33,6 +33,12 @@
   ["event_tag_refs" "event_tag_values" "registrations_generation" "blind_tags"
    "idempotency_keys" "projection_state" "blobs" "blob_bytes" "blob_references" "blob_pins"])
 
+(def ^:private required-columns
+  "Columns skilj added to tables an older skilj already created, as
+  `[table column]`."
+  [["projection_partition_progress" "partition_count"]
+   ["snapshot_partition_progress" "partition_count"]])
+
 (defn check-shape!
   "Refuses a bounded context whose schema predates the shape this port writes."
   [connectable name]
@@ -40,7 +46,15 @@
         missing (remove #(:e (db/query-one connectable
                                             ["SELECT to_regclass(?) IS NOT NULL AS e"
                                              (str (db/schema-ident name) "." %)]))
-                        required-relations)]
+                        required-relations)
+        missing (into (vec missing)
+                      (keep (fn [[table column]]
+                              (when-not (:e (db/query-one connectable
+                                                          ["SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                                                            WHERE table_schema = ? AND table_name = ? AND column_name = ?) AS e"
+                                                           schema table column]))
+                                (str table "." column))))
+                      required-columns)]
     (when (seq missing)
       (throw (ex-info (str "bounded context " name " was provisioned by an older skilj ("
                            schema " lacks " (str/join ", " missing)

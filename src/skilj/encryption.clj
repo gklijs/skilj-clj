@@ -389,34 +389,62 @@
                            (when-let [s (q/scalar->string v)] [subject-key s])))
                        fields))))
 
+(defn- outer-not-object?
+  "skilj's `payload_outer_is_non_object`: `field` is `outer.inner` and the
+  payload's `outer` holds a value that isn't an object."
+  [payload field]
+  (let [[outer inner] (str/split field #"\." 2)]
+    (boolean (and inner (contains? payload outer) (some? (get payload outer))
+                  (not (map? (get payload outer)))))))
+
 (defn protect
   "The payload (parsed JSON, string keys) with each sensitive field's value
   encrypted under its subject's data key - skilj's
   `try_protect_sensitive_fields`. `keys` maps `[subject-key subject-value]`
   to `{:id :data-key}`. Returns `{:payload .. :key-ids [..]}`, the ids of the
   keys used, distinct and in order. A sensitive field present without its
-  subject is `:sensitive-field-without-subject`."
+  subject is `:sensitive-field-without-subject`; a payload that isn't an
+  object, or whose field's outer segment isn't one, is
+  `:sensitive-field-unresolvable`. Subjects are read before any field is
+  encrypted."
   [fields payload keys]
-  (reduce (fn [{:keys [payload key-ids] :as acc} {:keys [field subject-key subject-field]}]
-            (if-let [[v] (field-value payload field)]
-              (let [subject (some-> (field-value payload subject-field) first q/scalar->string)
-                    _ (when-not subject
-                        (fail :sensitive-field-without-subject
-                              "a sensitive field is present but its subject field is missing or not a scalar"))
-                    {:keys [id data-key]} (or (get keys [subject-key subject])
-                                              (fail :encryption-key-not-active "this EncryptionKey is not active"))
-                    plaintext (if (string? v) v (json/write-str v))]
-                {:payload (set-field payload field (encrypt-leaf data-key plaintext))
-                 :key-ids (if (some #{id} key-ids) key-ids (conj key-ids id))})
-              acc))
-          {:payload payload :key-ids []}
-          fields))
+  (if (empty? fields)
+    {:payload payload :key-ids []}
+    (do
+      (when-not (map? payload)
+        (fail :sensitive-field-unresolvable
+              "a declared sensitive field cannot be located on a payload that isn't a JSON object"))
+      (let [subjects (mapv #(some-> (field-value payload (:subject-field %)) first q/scalar->string) fields)]
+        (reduce (fn [{:keys [payload key-ids] :as acc} [{:keys [field subject-key]} subject]]
+                  (if-let [[v] (field-value payload field)]
+                    (let [_ (when-not subject
+                              (fail :sensitive-field-without-subject
+                                    "a sensitive field is present but its subject field is missing or not a scalar"))
+                          {:keys [id data-key]} (or (get keys [subject-key subject])
+                                                    (fail :encryption-key-not-active "this EncryptionKey is not active"))
+                          plaintext (if (string? v) v (json/write-str v))]
+                      {:payload (set-field payload field (encrypt-leaf data-key plaintext))
+                       :key-ids (if (some #{id} key-ids) key-ids (conj key-ids id))})
+                    (if (outer-not-object? payload field)
+                      (fail :sensitive-field-unresolvable
+                            "a declared sensitive field's nested path's outer segment isn't an object")
+                      acc)))
+                {:payload payload :key-ids []}
+                (map vector fields subjects))))))
 
 (defn redact-all
-  "The payload with every sensitive field null - skilj's fallback when it
-  can't encrypt a scheduled event's payload."
+  "The payload with every sensitive field null - skilj's
+  `redact_every_sensitive_field`, its fallback when it can't encrypt a
+  scheduled event's payload. A payload that isn't an object, or whose
+  field's outer segment isn't one, becomes null."
   [fields payload]
-  (reduce (fn [p {:keys [field]}] (if (field-value p field) (set-field p field nil) p)) payload fields))
+  (cond (empty? fields) payload
+        (not (map? payload)) nil
+        :else (reduce (fn [p {:keys [field]}]
+                        (cond (field-value p field) (set-field p field nil)
+                              (outer-not-object? p field) (reduced nil)
+                              :else p))
+                      payload fields)))
 
 (defn reveal
   "The payload (parsed JSON) with each sensitive field decrypted, as

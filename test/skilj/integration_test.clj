@@ -569,6 +569,10 @@
         (q app "SELECT partition_index, caught_up_to FROM bc_wallet.projection_partition_progress
                 WHERE projection_name = 'Activity'")))
 
+(defn- partition-counts [app]
+  (set (map :partition_count (q app "SELECT partition_count FROM bc_wallet.projection_partition_progress
+                                      WHERE projection_name = 'Activity'"))))
+
 (defn- activity-caught-up-to [app]
   (:caught_up_to (first (q app "SELECT caught_up_to FROM bc_wallet.projections WHERE name = 'Activity'"))))
 
@@ -619,17 +623,51 @@
           (skilj/catch-up! b)
           (testing "new partitions start where the projection was, so nothing is folded twice"
             (is (= (zipmap wallets (repeat 2)) (activity-counts b)))
-            (is (= (zipmap (range 3) (repeat 23)) (partition-progress b))))
+            (is (= (zipmap (range 3) (repeat 23)) (partition-progress b)))
+            (is (= #{3} (partition-counts b)) "each row records the count it was written under"))
           (finally (skilj/stop! b))))
       (let [c (start {"wallet" (declare 2)} :background? false)]
         (try
           (deposit-to-every-wallet! c 1)
           (skilj/catch-up! c)
-          (testing "fewer partitions: a leftover partition row doesn't hold caught_up_to back"
+          (testing "fewer partitions: the old count's watermarks are reset, so none is left behind"
             (is (= (zipmap wallets (repeat 3)) (activity-counts c)))
             (is (= 35 (activity-caught-up-to c)))
-            (is (= {0 35 1 35 2 23} (partition-progress c))))
-          (finally (skilj/stop! c)))))))
+            (is (= {0 35 1 35} (partition-progress c)))
+            (is (= #{2} (partition-counts c))))
+          (finally (skilj/stop! c))))
+      (let [d (start {"wallet" (declare 3)} :background? false)]
+        (try
+          (q d "UPDATE bc_wallet.projection_partition_progress SET partition_count = NULL")
+          (deposit-to-every-wallet! d 1)
+          (skilj/catch-up! d)
+          (testing "rows without a recorded count, written before skilj recorded it, are trusted"
+            (is (= (zipmap wallets (repeat 4)) (activity-counts d)))
+            (is (= 47 (activity-caught-up-to d)))
+            (is (= {0 47 1 47 2 47} (partition-progress d)))
+            (is (= #{nil 3} (partition-counts d)) "a seeded row records its count, an advanced one keeps its own"))
+          (finally (skilj/stop! d)))))))
+
+(deftest a-partition-count-mismatch-resets-the-watermarks
+  (when-db
+    (let [declare #(with-projections [(activity (state-schema "count") #{"Deposited"} :partition-count %)])
+          a (start {"wallet" (declare 2)} :background? false)]
+      (try
+        (deposit-to-every-wallet! a 1)
+        (skilj/catch-up! a)
+        (is (= 11 (activity-caught-up-to a)))
+        ;; As an instance running another count would have left them: a
+        ;; partition ahead of the projection under a different mapping.
+        (q a "UPDATE bc_wallet.projection_partition_progress SET caught_up_to = 99, partition_count = 4
+              WHERE partition_index = 0")
+        (deposit-to-every-wallet! a 1)
+        (skilj/catch-up! a)
+        (testing "the watermarks start over at caught_up_to, and nothing is skipped"
+          (is (= (zipmap wallets (repeat 2)) (activity-counts a)))
+          (is (= 23 (activity-caught-up-to a)))
+          (is (= {0 23 1 23} (partition-progress a)))
+          (is (= #{2} (partition-counts a))))
+        (finally (skilj/stop! a))))))
 
 (deftest a-partitioned-projection-pauses-while-a-rebuild-is-staged
   (when-db
@@ -1529,7 +1567,41 @@
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "secret" :subject-field "patient_id"}])}))))
       (is (= :sensitive-field-tag-overlap
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "patient_id"}]
-                                                       [{:key "name" :field "name"}])})))))))
+                                                       [{:key "name" :field "name"}])}))))
+      (testing "a subject field that is a sensitive field, or a field declared twice"
+        (doseq [fields [[{:field "ward" :subject-key "patient" :subject-field "patient_id"}
+                         {:field "name" :subject-key "patient" :subject-field "ward"}]
+                        [{:field "name" :subject-key "patient" :subject-field "name"}]
+                        [{:field "name" :subject-key "patient" :subject-field "patient_id"}
+                         {:field "name" :subject-key "ward" :subject-field "ward"}]]]
+          (is (= :sensitive-field-subject-alias (error-of #(start {"clinic" (with-fields fields)})))
+              (pr-str fields)))))))
+
+(deftest sensitive-fields-fail-closed
+  (let [k (skilj.encryption/random-bytes 32)
+        keys {["p" "1"] {:id 1 :data-key k} ["p" "b-value"] {:id 2 :data-key k}}
+        nested [{:field "address.street" :subject-key "p" :subject-field "id"}]
+        error-of (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))]
+    (testing "a payload that isn't an object, or a nested field whose outer value isn't one"
+      (doseq [payload [["x"] "x" 1 nil]]
+        (is (= :sensitive-field-unresolvable (error-of #(skilj.encryption/protect nested payload keys))) (pr-str payload))
+        (is (nil? (skilj.encryption/redact-all nested payload))))
+      (is (= :sensitive-field-unresolvable
+             (error-of #(skilj.encryption/protect nested {"id" "1" "address" "Main 1"} keys))))
+      (is (nil? (skilj.encryption/redact-all nested {"id" "1" "address" "Main 1"}))))
+    (testing "an absent field, or an absent or null outer value, is skipped"
+      (doseq [payload [{"id" "1"} {"id" "1" "address" nil} {"id" "1" "address" {}}]]
+        (is (= {:payload payload :key-ids []} (skilj.encryption/protect nested payload keys)))
+        (is (= payload (skilj.encryption/redact-all nested payload)))))
+    (testing "without sensitive fields any payload is kept"
+      (is (= {:payload ["x"] :key-ids []} (skilj.encryption/protect [] ["x"] keys))))
+    (testing "subjects are read before any field is encrypted, whatever the order"
+      (let [{:keys [payload key-ids]}
+            (skilj.encryption/protect [{:field "b" :subject-key "p" :subject-field "id"}
+                                       {:field "a" :subject-key "p" :subject-field "b"}]
+                                      {"id" "1" "a" "secret" "b" "b-value"} keys)]
+        (is (= [1 2] key-ids))
+        (is (= "secret" (skilj.encryption/decrypt-leaf k (get payload "a"))))))))
 
 (def ^:private ledger-schema
   {"type" "object" "properties" {"account" {"type" "string"} "amount" {"type" "integer"}} "required" ["account"]})

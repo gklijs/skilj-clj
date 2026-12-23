@@ -135,7 +135,8 @@
                       {:payload (enc/redact-all fields parsed) :key-ids []}
                       (try (enc/protect fields parsed keys)
                            (catch clojure.lang.ExceptionInfo x
-                             (if (= :sensitive-field-without-subject (:skilj/error (ex-data x)))
+                             (if (#{:sensitive-field-without-subject :sensitive-field-unresolvable}
+                                  (:skilj/error (ex-data x)))
                                {:payload (enc/redact-all fields parsed) :key-ids []}
                                (throw x)))))
                     _ (when (seq key-ids) (enc/lock-generation! tx context generation))

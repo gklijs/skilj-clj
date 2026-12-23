@@ -8,7 +8,6 @@
   are removed from the subject's events and commands, so the value is free
   again."
   (:require [clojure.string :as str]
-            [next.jdbc :as jdbc]
             [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.encryption :as enc]
@@ -184,11 +183,18 @@
 (defn forget!
   "Forgets the subject in the bounded context. Throws `:no-encryption-key`
   when it has no active key, `:subject-key-reserved` for the secrets'
-  namespace. Returns the destroyed key's row."
+  namespace. Returns the destroyed key's row.
+
+  Only the key read here is destroyed, as skilj's
+  `destroy_encryption_key_by_id` destroys it: when a concurrent erasure got
+  there first, this one throws `:encryption-key-not-active` rather than
+  destroying a key provisioned for the subject since."
   [ds context subject-key subject-value]
-  (let [s (db/schema-ident context)]
-    (when-not (db/query-one ds [(str "SELECT 1 FROM " s ".encryption_keys WHERE subject_key = ? AND subject_value = ?"
-                                     " AND status = 'active'") subject-key subject-value])
+  (let [s (db/schema-ident context)
+        key-id (:id (db/query-one ds [(str "SELECT id FROM " s ".encryption_keys WHERE subject_key = ?"
+                                           " AND subject_value = ? AND status = 'active'")
+                                      subject-key subject-value]))]
+    (when-not key-id
       (throw (ex-info (str "no active encryption key for " subject-key "/" subject-value)
                       {:skilj/error :no-encryption-key :subject-key subject-key :subject-value subject-value})))
     (when (= enc/reserved-subject-key subject-key)
@@ -202,14 +208,13 @@
       (db/execute! ds [(str "UPDATE " s ".blobs SET state = 'deleted', deleted_at = ?"
                             " WHERE subject_key = ? AND subject_value = ? AND state <> 'deleted'")
                        now subject-key subject-value])
-      (jdbc/with-transaction [tx ds]
-        (db/execute! tx [(str "UPDATE " s ".encryption_keys SET status = 'destroyed', destroyed_at = ?,"
-                              " wrapped_key = NULL, wrap_nonce = NULL"
-                              " WHERE subject_key = ? AND subject_value = ? AND status = 'active'")
-                         now subject-key subject-value]))
-      ;; Deliveries parked meanwhile, under the key's last moments.
-      (try (delete-parked-deliveries! ds context subject-key subject-value) (catch Exception _ nil))
-      (db/query-one ds [(str "SELECT subject_key, subject_value, status, created_at, destroyed_at FROM " s
-                             ".encryption_keys WHERE subject_key = ? AND subject_value = ? AND status = 'destroyed'"
-                             " ORDER BY destroyed_at DESC LIMIT 1")
-                        subject-key subject-value]))))
+      (let [destroyed (db/query-one ds [(str "UPDATE " s ".encryption_keys SET status = 'destroyed', destroyed_at = ?,"
+                                             " wrapped_key = NULL, wrap_nonce = NULL"
+                                             " WHERE id = ? AND status = 'active'"
+                                             " RETURNING subject_key, subject_value, status, created_at, destroyed_at")
+                                        now key-id])]
+        (when-not destroyed
+          (throw (ex-info "this EncryptionKey is not active" {:skilj/error :encryption-key-not-active})))
+        ;; Deliveries parked meanwhile, under the key's last moments.
+        (try (delete-parked-deliveries! ds context subject-key subject-value) (catch Exception _ nil))
+        destroyed))))

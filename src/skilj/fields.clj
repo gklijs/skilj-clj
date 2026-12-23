@@ -60,6 +60,17 @@
                           (field-kind parsed subject-field)))
                    fields))))
 
+(defn sensitive-field-conflict?
+  "skilj's `sensitive_sensitive_field_conflict`: a sensitive field whose
+  subject field is any sensitive field's field (its own too), or two entries
+  for one field. Encrypting either would read a subject from ciphertext or
+  encrypt a value twice."
+  [fields]
+  (boolean (some (fn [{:keys [field subject-field]}]
+                   (or (some #(= subject-field (:field %)) fields)
+                       (< 1 (count (filter #(= field (:field %)) fields)))))
+                 fields)))
+
 (defn valid-capability-name? [s]
   (boolean (and s (<= 1 (alength (.getBytes ^String s "UTF-8")) 64) (re-matches #"[a-z0-9_-]+" s))))
 

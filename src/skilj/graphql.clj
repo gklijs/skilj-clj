@@ -131,7 +131,12 @@
                 nested-name (str type-name "_" field-name)
                 nested (when ref-def (object-from-schema nested-name ref-def root (inc depth)))
                 enum-values (when (and ref-def (nil? nested) (= "string" (type-str (get ref-def "type"))))
-                              (let [vs (get ref-def "enum")] (when (and (seq vs) (every? string? vs)) vs)))
+                              ;; Only values that are GraphQL names, so none can
+                              ;; write anything else into the SDL; with none, the
+                              ;; field isn't an enum (skilj-graphql's build_field).
+                              (let [vs (get ref-def "enum")]
+                                (when (and (seq vs) (every? string? vs))
+                                  (seq (filter valid-name? vs)))))
                 t (type-str (get fs "type"))
                 item-scalar (when (= "array" t) (scalar-names (type-str (get-in fs ["items" "type"]))))
                 [ty kind] (cond

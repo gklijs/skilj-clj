@@ -101,6 +101,16 @@
          status (when rebuild? " AND status = 'building'")
          ks (sort (cond->> (instance-keys projection event) keep-key? (filter keep-key?)))]
      (when (seq ks)
+       ;; SELECT .. FOR NO KEY UPDATE can't lock a row that doesn't exist yet,
+       ;; so absent instances are inserted first: a concurrent first writer
+       ;; then waits on this one's row and folds on top of it, as skilj's
+       ;; lock_projection_states makes it.
+       (db/execute! tx [(str "INSERT INTO " table " (projection_name, " (when rebuild? "status, ")
+                             "key, state, as_of_sequence, updated_at)"
+                             " SELECT ?, " (when rebuild? "'building', ") "u.key, ?, -1, now()"
+                             " FROM unnest(?::text[]) AS u(key)"
+                             " ON CONFLICT (projection_name, " (when rebuild? "status, ") "key) DO NOTHING")
+                        (:name projection) (json/write-str (:initial projection)) (into-array String ks)])
        (let [stored (into {} (map (juxt :key identity))
                           (db/query tx [(str "SELECT key, as_of_sequence, state FROM " table
                                              " WHERE projection_name = ?" status " AND key = ANY(?::text[])"
@@ -113,7 +123,10 @@
                       {:key k
                        :state (json/write-str
                                ((:project projection)
-                                (if state (json/read-keywordized state) (:initial projection))
+                                ;; At -1 the row is the placeholder inserted above.
+                                (if (and state (<= 0 as_of_sequence))
+                                  (json/read-keywordized state)
+                                  (:initial projection))
                                 event))})]
          (when (seq folded)
            (db/execute! tx [(str "INSERT INTO " table " (projection_name, "
@@ -202,10 +215,21 @@
   `MAX_EVENTS_PER_PARTITION_TICK` does."
   1000)
 
-(defn- partition-progress [ds context name]
-  (into {} (map (juxt :partition_index :caught_up_to))
-        (db/query ds [(str "SELECT partition_index, caught_up_to FROM " (db/schema-ident context)
+(defn- partition-progress
+  "`{partition-index [caught-up-to partition-count]}`: the count is the one
+  the writing instance used, nil on a row written before skilj recorded it."
+  [ds context name]
+  (into {} (map (juxt :partition_index (juxt :caught_up_to :partition_count)))
+        (db/query ds [(str "SELECT partition_index, caught_up_to, partition_count FROM "
+                           (db/schema-ident context)
                            ".projection_partition_progress WHERE projection_name = ?") name])))
+
+(defn- seed-partitions! [ds s name n parent]
+  (db/execute! ds [(str "INSERT INTO " s ".projection_partition_progress"
+                        " (projection_name, partition_index, caught_up_to, partition_count, updated_at)"
+                        " SELECT ?, gs, ?, ?, now() FROM generate_series(0, ?::int - 1) AS gs"
+                        " ON CONFLICT (projection_name, partition_index) DO NOTHING")
+                   name parent n n]))
 
 (defn- catch-up-partitioned!
   "One tick of skilj's `catch_up_partitioned_projection`. Missing progress
@@ -229,13 +253,21 @@
       (let [progress (partition-progress ds context name)
             progress (if (every? #(contains? progress %) (range n))
                        progress
-                       (do (db/execute! ds [(str "INSERT INTO " s ".projection_partition_progress"
-                                                 " (projection_name, partition_index, caught_up_to, updated_at)"
-                                                 " SELECT ?, gs, ?, now() FROM generate_series(0, ?::int - 1) AS gs"
-                                                 " ON CONFLICT (projection_name, partition_index) DO NOTHING")
-                                            name parent n])
+                       (do (seed-partitions! ds s name n parent)
                            (partition-progress ds context name)))
-            effective (fn [p] (max parent (get progress p parent)))
+            ;; Watermarks another instance advanced under a different count
+            ;; belong to another key-to-partition mapping: trusting them would
+            ;; skip events for good. They are reset to the projection's
+            ;; caught_up_to, as skilj resets them.
+            progress (if (some (fn [[_ c]] (and c (not= c n))) (vals progress))
+                       (do (log/warnf "skilj: projection %s/%s's partition count is %d here, %s in its stored progress - resetting its partition watermarks"
+                                      context name n (vec (distinct (keep second (vals progress)))))
+                           (db/execute! ds [(str "DELETE FROM " s ".projection_partition_progress"
+                                                 " WHERE projection_name = ?") name])
+                           (seed-partitions! ds s name n parent)
+                           (partition-progress ds context name))
+                       progress)
+            effective (fn [p] (max parent (or (first (get progress p)) parent)))
             from (apply min (map effective (range n)))
             batch (filter #(<= (:sequence %) hi)
                           (events/read-events ds context {:after from :limit max-events-per-partition-tick
@@ -263,12 +295,13 @@
                              keep? #(= p (partition-for-key % n))]
                          (doseq [e mine] (fold-event! tx context projection e false keep?))
                          (db/execute! tx [(str "INSERT INTO " s ".projection_partition_progress"
-                                               " (projection_name, partition_index, caught_up_to, updated_at)"
-                                               " VALUES (?, ?, ?, now())"
+                                               " (projection_name, partition_index, caught_up_to,"
+                                               " partition_count, updated_at)"
+                                               " VALUES (?, ?, ?, ?, now())"
                                                " ON CONFLICT (projection_name, partition_index) DO UPDATE SET"
                                                " caught_up_to = GREATEST(" s ".projection_partition_progress.caught_up_to,"
                                                " EXCLUDED.caught_up_to), updated_at = now()")
-                                          name p (max after batch-end)])
+                                          name p (max after batch-end) n])
                          (+ folded (count mine))))))))
              0
              (range n))
@@ -382,9 +415,14 @@
     (db/execute! tx [(str "DELETE FROM " s ".projection_rebuilds"
                           " WHERE projection_name = ? AND status = ?") name status])))
 
-(defn- staged-for-change! [tx context name verb]
+(defn- staged-for-change!
+  "The pending rebuild, under the projection's row lock, which a restage
+  takes too (skilj's `transition_projection_rebuild_to_building` and
+  `delete_projection_rebuild`), so a rebuild, a discard and a restage never
+  interleave."
+  [tx context name verb]
   (when-not (db/query-one tx [(str "SELECT 1 FROM " (db/schema-ident context)
-                                   ".projections WHERE name = ?") name])
+                                   ".projections WHERE name = ? FOR NO KEY UPDATE") name])
     (fail :unknown-projection (str "no projection " name " in " context)
           {:bounded-context context :projection name}))
   (when-not (db/query-one tx [(str "SELECT 1 FROM " (db/schema-ident context) ".projection_rebuilds"

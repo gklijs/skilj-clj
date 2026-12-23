@@ -30,11 +30,15 @@
    :command-types
    [{:name "DepositMoney" :schema (payload-schema "DepositMoneyPayload") :tag-mappings account-tag
      :rest-trigger-allowed true
-     :consistency-query [(skilj/nothing)]
-     :decide (fn [{:keys [account_id amount]} _ _]
-               (if (<= amount 0)
-                 (skilj/reject "invalid_amount" "deposit amount must be positive")
-                 (skilj/accept (skilj/event "MoneyDeposited" {:account_id account_id :amount amount}))))}
+     ;; Reads the account's history, to refuse a deposit its balance can't hold.
+     :decide (fn [{:keys [account_id amount]} events _]
+               (let [balance (balance-of events)]
+                 (cond
+                   (<= amount 0) (skilj/reject "invalid_amount" "deposit amount must be positive")
+                   (< (- Long/MAX_VALUE balance) amount)
+                   (skilj/reject "invalid_amount" (str "deposit of " amount " would overflow account "
+                                                       account_id " balance " balance))
+                   :else (skilj/accept (skilj/event "MoneyDeposited" {:account_id account_id :amount amount})))))}
     {:name "WithdrawMoney" :schema (payload-schema "WithdrawMoneyPayload") :tag-mappings account-tag
      :rest-trigger-allowed true
      :decide (fn [{:keys [account_id amount]} events _]

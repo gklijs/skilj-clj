@@ -9,6 +9,7 @@
             [clojure.string :as str]
             [next.jdbc :as jdbc]
             [skilj.access :as access]
+            [skilj.approvals :as approvals]
             [skilj.blobs :as blobs]
             [skilj.db :as db]
             [skilj.fields :as fields]
@@ -58,7 +59,8 @@
     (fail :sensitive-field-tag-overlap))
   (when (or (some #(and (not (:blind %)) (some (fn [p] (= (:field p) (:field %))) private-fields)) tag-mappings)
             (some #(some (fn [p] (= (:field p) (:field %))) private-fields) sensitive-fields))
-    (fail :private-field-overlap)))
+    (fail :private-field-overlap))
+  (when (fields/sensitive-field-conflict? sensitive-fields) (fail :sensitive-field-subject-alias)))
 
 (defn- check-blind! [mappings owner system-triggered?]
   (let [blind (filter :blind mappings)]
@@ -243,7 +245,7 @@
                                      (json/read-str tag-mappings) tag-mappings)))
         (notify-registration-changed! ctx)
         (case requiresApproval
-          true (do (when (and approvalDeadlineSeconds (<= approvalDeadlineSeconds 0))
+          true (do (when-not (approvals/deadline-in-range? approvalDeadlineSeconds)
                      (fail :invalid-approval-policy))
                    (db/execute! (ds ctx) [(str "INSERT INTO " s ".command_approval_policies (command_type_name,"
                                                " approver_role, deadline_seconds, allow_self_approval) VALUES (?,?,?,?)"

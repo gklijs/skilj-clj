@@ -627,7 +627,7 @@ CREATE TABLE bc_@CONTEXT@.command_approval_policies (
     approver_role text,
     deadline_seconds bigint,
     allow_self_approval boolean DEFAULT false NOT NULL,
-    CONSTRAINT command_approval_policies_deadline_seconds_check CHECK (((deadline_seconds IS NULL) OR (deadline_seconds > 0)))
+    CONSTRAINT command_approval_policies_deadline_seconds_check CHECK (((deadline_seconds IS NULL) OR ((deadline_seconds > 0) AND (deadline_seconds <= '100000000000'::bigint))))
 );
 
 --
@@ -1032,6 +1032,7 @@ CREATE TABLE bc_@CONTEXT@.projection_partition_progress (
     projection_name text NOT NULL,
     partition_index integer NOT NULL,
     caught_up_to bigint DEFAULT '-1'::integer NOT NULL,
+    partition_count integer,
     updated_at timestamp with time zone NOT NULL
 );
 
@@ -1197,6 +1198,7 @@ CREATE TABLE bc_@CONTEXT@.snapshot_partition_progress (
     snapshot_name text NOT NULL,
     partition_index integer NOT NULL,
     caught_up_to bigint DEFAULT '-1'::integer NOT NULL,
+    partition_count integer,
     updated_at timestamp with time zone NOT NULL
 );
 

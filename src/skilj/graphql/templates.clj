@@ -9,6 +9,7 @@
   its own."
   (:require [clojure.string :as str]
             [skilj.access :as access]
+            [skilj.approvals :as approvals]
             [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.graphql :as g]
@@ -75,7 +76,7 @@
                                           (:name row)])
           (when-let [p (db/query-one (ds ctx) [(str "SELECT approver_role, deadline_seconds, allow_self_approval FROM " t
                                                     ".command_approval_policies WHERE command_type_name = ?") (:name row)])]
-            (when (and (:deadline_seconds p) (<= (:deadline_seconds p) 0))
+            (when-not (approvals/deadline-in-range? (:deadline_seconds p))
               (throw (ex-info "policy" {:skilj/error :invalid-approval-policy})))
             (db/execute! (ds ctx) [(str "INSERT INTO " n ".command_approval_policies (command_type_name, approver_role,"
                                         " deadline_seconds, allow_self_approval) VALUES (?,?,?,?)")

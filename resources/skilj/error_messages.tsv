@@ -12,6 +12,7 @@ snapshot_retracted_meanwhile	a retraction in bounded context `{bounded_context}`
 reserved_event_type_name	this name is reserved for a built-in event type
 sensitive_field_tag_overlap	a TagMapping and a SensitiveField may not name the same field
 invalid_sensitive_field	this sensitive field names a field the schema doesn't declare
+sensitive_field_subject_alias	a sensitive field's subject_field may not alias another sensitive field's field, and sensitive field entries must have distinct fields
 invalid_private_field	this private field names a field the schema doesn't declare, or its capability/addressee_field presence doesn't match its kind
 private_field_overlap	a private field may not also be a tag mapping or a sensitive field
 tag_mapping_key_dropped	a re-registration may not drop a tag mapping key already in use
@@ -36,6 +37,7 @@ direct_creation_not_allowed	this EventType is not opted into direct event creati
 rest_trigger_not_allowed	this CommandType is not opted into REST triggering
 payload_does_not_match_schema	this payload does not validate against its type's registered schema
 sensitive_field_without_subject	a sensitive field is present but its subject_field is absent: every sensitive value needs a subject to be encrypted under
+sensitive_field_unresolvable	a declared sensitive field cannot be located on a payload that isn't a JSON object, or whose nested path's outer segment isn't an object
 reserved_idempotency_key_prefix	this idempotency key uses a reserved prefix - {RESERVED_IDEMPOTENCY_KEY_PREFIX:?} is reserved for skilj's own internal use
 idempotency_key_too_long	an idempotency key may be at most 255 characters
 dedupe_and_idempotency_key	an external event takes either a dedupe cursor or an idempotency key, not both
@@ -113,7 +115,7 @@ command_proposal_not_found	no command proposal with id {id:?} exists in this bou
 command_proposal_not_pending	this command proposal is {status}, not pending approval
 command_proposal_expired	this command proposal's approval deadline has passed
 insufficient_approval_role	this command type must be approved by a Role named {required:?}
-invalid_approval_policy	an approval policy's deadline must be a positive number of seconds
+invalid_approval_policy	an approval policy's deadline must be a positive, in-range number of seconds
 self_approval_not_allowed	the account that proposed this command may not approve it
 command_proposal_subject_forgotten	a subject this command proposal names was forgotten, so it can no longer be approved
 no_decider_registered	this CommandType has no decide() registered in the running process

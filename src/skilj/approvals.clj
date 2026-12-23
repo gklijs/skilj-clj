@@ -26,6 +26,22 @@
    metadata_correlation_id, metadata_causation_id, status, idempotency_key, created_at, expires_at,
    decided_at, decided_by_role_id, rejection_reason, rejection_kind, command_external_id")
 
+(def max-deadline-seconds
+  "skilj's `MAX_APPROVAL_DEADLINE_SECONDS`, which the policies table's CHECK
+  enforces too."
+  100000000000)
+
+(defn deadline-in-range?
+  "skilj's `CommandApprovalPolicy::deadline_in_range`: none, or a positive
+  number of seconds up to `max-deadline-seconds`."
+  [seconds]
+  (or (nil? seconds) (and (pos? seconds) (<= seconds max-deadline-seconds))))
+
+(def ^:private latest-expiry-epoch-second
+  "skilj stamps `expires_at` with jiff, whose latest instant is at this unix
+  second; a later one is `invalid_approval_policy` there."
+  253402207200)
+
 (defn policy
   "The command type's approval policy row, or nil."
   [connectable context command-type]
@@ -91,7 +107,12 @@
         (if (or (nil? p) (nil? mappings))
           (do (.rollback ^java.sql.Connection tx) {:outcome :refresh})
           (let [id (ids/token-id)
-                expires (when-let [d (:deadline_seconds p)] (.plusSeconds now (long d)))
+                expires (when-let [d (:deadline_seconds p)]
+                          ;; A deadline stored before skilj bounded it.
+                          (when (< latest-expiry-epoch-second (+ (.toEpochSecond now) (long d)))
+                            (fail :invalid-approval-policy
+                                  "an approval policy's deadline must be a positive, in-range number of seconds"))
+                          (.plusSeconds now (long d)))
                 inserted (db/query-one tx [(str "INSERT INTO " s ".command_proposals (id, command_type_name, payload,"
                                                 " metadata_version, metadata_client_id, metadata_created_at,"
                                                 " metadata_correlation_id, metadata_causation_id, status, idempotency_key,"

@@ -68,7 +68,11 @@
         (refuse :reserved-subject-key "uses the reserved subject key \"secret\""))
       ;; A blind mapping may name a sensitive field: its tag is a hash.
       (when (some #(and (not (:blind %)) (= field (:field %))) tag-mappings)
-        (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))))
+        (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))
+    (when (fields/sensitive-field-conflict? sensitive-fields)
+      (refuse :sensitive-field-subject-alias
+              (str "declares a sensitive field whose :subject-field is a sensitive field, or one field twice;"
+                   " use a field that isn't sensitive as the subject")))))
 
 (defn private-fields-json
   "A declaration's private fields as skilj stores them."

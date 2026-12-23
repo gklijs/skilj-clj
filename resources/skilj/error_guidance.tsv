@@ -39,6 +39,7 @@ payload_does_not_match_schema	send a payload that validates against the register
 payload_too_large	move the large field to a blob, or raise the payload limit	skilj-large-payloads#when-something-is-refused
 reserved_event_type_name	EventRetracted, EventDoubted and DoubtLifted are skilj's built-in event types: rename your type, or remove its declaration and enable retractions/doubts so skilj registers the built-in	skilj#when-an-event-was-wrong
 schema_incompatible	add new fields as Option<T>; never remove, narrow or retype an existing field, and use a new type for a reshape	skilj#if-a-registration-or-a-submission-gets-rejected
+sensitive_field_subject_alias	a sensitive field's subject_field may not name another sensitive field's field, and field entries must be distinct: use a non-sensitive field as the subject_field	skilj#if-a-registration-or-a-submission-gets-rejected
 sensitive_field_tag_overlap	make the tag on the sensitive field blind (TagMapping::blind), or tag the subject field instead	skilj-uniqueness#errors
 sensitive_history_unavailable	decide() can't get this event's decrypted copy: its subject was forgotten or its key is unavailable	skilj-uniqueness#the-pattern
 skipped_no_access	check that the bounded context exists, that the reconciliation role has an active, unscoped Admin grant on it (for a blind-index key rotation, one on the tenant's template works too), and, for a projection, that every event type it consumes is registered	skilj-bootstrap#the-one-thing-every-mistake-here-comes-back-to

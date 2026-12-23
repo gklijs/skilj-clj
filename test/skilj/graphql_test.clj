@@ -243,7 +243,15 @@
                                            :body "{\"payload\":{\"wallet_id\":\"w3\",\"amount\":2}}"})]
           (is (= 200 (:status r)))
           (is (= {"accepted" false "deduplicated" false "pendingApproval" true}
-                 (dissoc (json/read-str (:body r)) "proposalId"))))))))
+                 (dissoc (json/read-str (:body r)) "proposalId")))))
+      (testing "a deadline stored before skilj bounded it is refused, not stamped"
+        (db/execute! (:ds app) ["ALTER TABLE bc_wallet.command_approval_policies
+                                 DROP CONSTRAINT command_approval_policies_deadline_seconds_check"])
+        (db/execute! (:ds app) ["UPDATE bc_wallet.command_approval_policies SET deadline_seconds = 9000000000000000"])
+        (is (= :invalid-approval-policy
+               (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w4" :amount 1}) nil
+                    (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e))))))
+        (is (empty? (q app "SELECT 1 FROM bc_wallet.command_proposals WHERE payload LIKE '%w4%'")))))))
 
 (deftest subscriptions-over-a-websocket
   (with-app [app h]

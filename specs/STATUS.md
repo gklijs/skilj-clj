@@ -163,6 +163,9 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
+- skilj-graphql's request limits (`GraphqlLimits`): body size, query depth, complexity and the
+  expensive-field budget (`EXPENSIVE_FIELDS`, which now counts `dryRunCommand` and
+  `capabilityHistory` too). skilj-clj's GraphQL surface doesn't bound a request.
 - `inspectSnapshot` knows no snapshots.
 - **Private fields and keys:** the background master key lifecycle (recording a key in use,
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a

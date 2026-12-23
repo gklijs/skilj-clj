@@ -86,7 +86,20 @@
    "dedupe_and_idempotency_key" 400 "epoch_changed" 409 "sync_projection_not_declared" 503
    "schema_incompatible" 409 "tag_mapping_key_dropped" 409 "not_processed" 409
    "blob_too_large" 413 "blob_reference_invalid" 400 "invalid_blob_field" 400 "subject_key_reserved" 400
-   "blob_upload_not_allowed" 403 "blob_not_found" 404})
+   "blob_upload_not_allowed" 403 "blob_not_found" 404
+   "not_superadmin" 403 "role_not_active" 403 "unrecognised_subject" 401
+   "external_subject_already_claimed" 409 "duplicate_active_mapping" 409
+   "encryption_key_not_active" 403 "event_type_not_in_bounded_context" 403
+   "command_type_not_in_bounded_context" 403 "triggered_event_not_in_bounded_context" 403
+   "after_command_not_in_bounded_context" 403 "invalid_tag_mapping" 400 "invalid_sensitive_field" 400
+   "sensitive_field_without_subject" 400 "sensitive_field_unresolvable" 400
+   "snapshot_retracted_meanwhile" 409 "invalid_parked_delivery_request" 400
+   "missing_schedule_or_policy" 400 "sensitive_field_tag_overlap" 400
+   "sensitive_field_subject_alias" 400 "invalid_blind_tag_mapping" 400 "blind_tag_mismatch" 409
+   "encryption_key_provider_unavailable" 503 "blind_tag_lookup_not_granted" 403
+   "command_proposal_not_found" 404 "insufficient_approval_role" 403
+   "command_proposal_not_pending" 409 "command_proposal_expired" 409 "invalid_approval_policy" 409
+   "self_approval_not_allowed" 409 "command_proposal_subject_forgotten" 409})
 
 (def ^:private codes
   "skilj's code for each `:skilj/error` the port raises, where the two
