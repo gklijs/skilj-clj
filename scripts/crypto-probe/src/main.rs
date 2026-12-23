@@ -15,6 +15,13 @@
 //!   rotates the default key with skilj's rotate_master_key and prints the new version.
 //! crypto-probe <key file> db-assign <database url> <context> <key>
 //!   assigns the bounded context its own key (created) with assign_encryption_key.
+//! crypto-probe <key file> db-rewrap <database url> <context>
+//!   rewraps the context's data keys towards the key it uses with rewrap_data_keys_once,
+//!   at that key's recorded version; prints "<rewrapped> <unreadable>", or "held" when
+//!   another instance holds the rewrap's lock.
+//! crypto-probe <key file> db-retire <database url> <key|->
+//!   retire_master_key_versions below the recorded version of the key (- for the
+//!   default key); prints whether it retired.
 //! crypto-probe blind <root keys, hex, oldest first, comma-separated> <context> <tag key> <email|compact> <generation> <value>...
 //!   prints, per value, one line: the blind tag skilj-core's BlindIndex derives at
 //!   the generation, then a last line with the constraint's key fingerprint at it.
@@ -122,6 +129,29 @@ async fn main() {
             false, None, None,
         ).await.unwrap();
         println!("{}", version.unwrap());
+        return;
+    }
+    if args[2] == "db-rewrap" {
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let key = skilj_core::db::bounded_context_key(&pool, &args[4]).await.unwrap();
+        let target = ks.provider_for(key.as_deref()).unwrap();
+        let state = skilj_core::db::master_key_state(&pool, target.name()).await.unwrap().unwrap();
+        match skilj_core::db::rewrap_data_keys_once(
+            &pool, &args[4], &ks, target.as_ref(), state.version, state.rotated_at, None,
+        ).await.unwrap() {
+            None => println!("held"),
+            Some(outcome) => println!("{} {}", outcome.rewrapped, outcome.unreadable),
+        }
+        return;
+    }
+    if args[2] == "db-retire" {
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let key = (args[4] != "-").then(|| args[4].as_str());
+        let provider = ks.provider_for(key).unwrap();
+        let state = skilj_core::db::master_key_state(&pool, provider.name()).await.unwrap().unwrap();
+        let retired = skilj_core::db::retire_master_key_versions(&pool, &ks, provider.as_ref(), state.version)
+            .await.unwrap();
+        println!("{retired}");
         return;
     }
     if args[2] == "db-assign" {

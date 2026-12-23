@@ -347,11 +347,31 @@ happens to occurrences missed while nothing ran:
 A type declared without `:schedule` has scheduling switched off, as in skilj.
 `(skilj/run-scheduler! app)` raises what's due without waiting for the worker.
 
+**Old payloads.** Registered schemas only grow, so a reshaped payload (a renamed or retyped
+field) is read in its current shape by application code, as skilj's `upcast_payload` does it.
+An event's `[:metadata :version]` is the schema version its payload was written under, and a
+chain of steps rewrites older payloads, each into the shape of its `:to-version`:
+
+```clojure
+(def deposited-upcasts
+  [{:to-version 2
+    :transform (fn [{:keys [amount] :as p}]
+                 (if (number? amount)
+                   (-> p (dissoc :amount) (assoc :amount_cents (Math/round (* 100.0 (double amount)))))
+                   p))}])
+
+;; in decide, a fold, wherever events are read
+(map #(skilj/upcast % deposited-upcasts) events)
+```
+
+`(skilj/upcast-payload payload version chain)` does the same for a bare payload. Nothing is
+stored or registered, and the steps run in the order given.
+
 ## API
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
@@ -368,6 +388,7 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 | `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. |
 | `(skilj/catch-up! app)` | Catches up async projections, building rebuilds and snapshots now, and promotes caught-up rebuilds. `catch-up-snapshots!` does only the snapshots. |
 | `(skilj/snapshot app ctx name tag-value)` | A declared snapshot's stored row, `{:state .. :as-of-sequence .. :version .. :owner ..}`, or nil. |
+| `(skilj/run-master-keys! app)` | One check of the master keys' lifecycle now, as the worker runs it every `:check-interval` of `:master-key-rotation`: new provider versions recorded, a scheduled rotation, data keys rewrapped under the version in use, old versions retired after `:retire-after` (30 days), unused bounded-context keys deleted. |
 | `(skilj/run-retention! app now?)` | Deletes, in every bounded context, the idempotency keys and external message keys past `:idempotency-key-retention` and the deadlines resolved longer ago than `:deadline-retention`, as the worker does (keys first an hour after start, then every minute; deadlines every hour). |
 | `(skilj/run-scheduler! app now?)` | Fires what's due for the scheduled event types now (or at the instant `now`). Returns the events written. |
 | `(skilj/create-external-event-token! app ctx event-type opts?)` | Mints a token for submitting external events of one type. `create-direct-creation-token!`, `create-command-token!` and `create-event-read-token!` (`:start-from` `:beginning`/`:latest`/`:at-sequence`/`:at-time`) mint the other kinds. `opts`: `:scope`. Returns the token with its `:credential` (`<id>.<secret>`), shown only this once. |
@@ -378,7 +399,7 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 | `(skilj/discard-projection-rebuild! app ctx name)` | Drops the pending rebuild. |
 
 Events handed to application code look like:
-`{:sequence 3 :event-type "Deposited" :payload {:wallet_id "w1" :amount 5} :tags [{:key "wallet" :value "w1"}] :metadata {:client-id .. :created-at #inst .. :correlation-id .. :causation-id ..} :origin {:kind "command_triggered" :command-id 4} :bounded-context "wallet"}`.
+`{:sequence 3 :event-type "Deposited" :payload {:wallet_id "w1" :amount 5} :tags [{:key "wallet" :value "w1"}] :metadata {:version 1 :client-id .. :created-at #inst .. :correlation-id .. :causation-id ..} :origin {:kind "command_triggered" :command-id 4} :bounded-context "wallet"}`.
 
 ## The REST surface
 
@@ -477,7 +498,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; upcasting; rewrapping data keys and retiring master key versions; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; the Vault key provider; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.

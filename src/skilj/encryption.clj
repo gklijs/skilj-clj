@@ -118,6 +118,15 @@
   [keyring]
   (update keyring "versions" (fnil conj []) {"version" (inc (keyring-latest keyring)) "key" (hex (random-bytes 32))}))
 
+(defn- keyring-retire-below
+  "skilj's `Keyring::retire_below`: every version below `version` (at most
+  the latest) loses its key and can no longer unwrap."
+  [keyring version]
+  (let [version (min version (keyring-latest keyring))]
+    (-> keyring
+        (update "versions" (fn [vs] (mapv #(if (< (get % "version") version) (dissoc % "key") %) vs)))
+        (update "min_decryption_version" (fnil max 1) version))))
+
 (defonce ^:private key-file-lock (Object.))
 
 (defn- keyring-key [provider keyring version]
@@ -166,7 +175,11 @@
                                   false
                                   (do (swap! rings assoc key (new-keyring (random-bytes 32))) true)))
                  :versions (fn [] (keyring-versions (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist")))))
-                 :rotate (fn [] (keyring-latest (get (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-rotate r))) key)))})]
+                 :rotate (fn [] (keyring-latest (get (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-rotate r))) key)))
+                 :retire-below (fn [version]
+                                 (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-retire-below r version)))
+                                 nil)
+                 :delete (fn [] (swap! rings dissoc key) nil)})]
      (make "" "in-memory"))))
 
 (defn- read-keyring [name ^java.io.File file]
@@ -218,7 +231,13 @@
                 :rotate (fn [] (locking key-file-lock
                                  (let [ring (keyring-rotate (read-keyring name file))]
                                    (write-keyring! file ring)
-                                   (keyring-latest ring))))})
+                                   (keyring-latest ring))))
+                :retire-below (fn [version]
+                                (locking key-file-lock
+                                  (write-keyring! file (keyring-retire-below (read-keyring name file) version)))
+                                nil)
+                ;; Every version, for good: what it wrapped can't be unwrapped again.
+                :delete (fn [] (Files/deleteIfExists (.toPath file)) nil)})
         root (make (io/file path) "file")]
     ((:create root))
     root))
@@ -234,13 +253,23 @@
    :providers (atom {(:name provider) provider})
    :cache (atom {})})
 
+(defn clear-cache!
+  "Forgets every unwrapped data key, as skilj does after a retirement or a
+  deletion: a data key under a version retired since must not still read."
+  [ks]
+  (some-> (:cache ks) (reset! {}))
+  nil)
+
 (defn provider-for [{:keys [provider providers]} key-name]
   (if key-name
     (let [p ((:key provider) key-name)]
       (get (swap! providers #(if (contains? % (:name p)) % (assoc % (:name p) p))) (:name p)))
     provider))
 
-(defn- register-known-keys! [ks connectable]
+(defn register-known-keys!
+  "Makes every key skilj keeps state for known to the key service, so a data
+  key wrapped by any of them finds its key."
+  [ks connectable]
   (doseq [{:keys [key]} (db/query connectable ["SELECT key FROM encryption_master_keys WHERE key IS NOT NULL"])]
     (provider-for ks key)))
 
@@ -249,15 +278,17 @@
 (defn- cache-key [provider-name ^bytes ciphertext]
   (str provider-name ":" (hex (.digest (MessageDigest/getInstance "SHA-256") ciphertext))))
 
-(defn- unwrap-row
-  "The data key of an `encryption_keys` row."
-  [{:keys [providers cache] :as ks} connectable {:keys [key_provider master_key_version wrapped_key wrap_nonce]}]
+(defn unwrap-stored
+  "The data key of an `encryption_keys` row (`key_provider`,
+  `master_key_version`, `wrapped_key`, `wrap_nonce`), through the provider
+  that wrapped it; from the cache when `cache?`."
+  [{:keys [providers cache] :as ks} connectable {:keys [key_provider master_key_version wrapped_key wrap_nonce]} cache?]
   (when (or wrap_nonce (nil? key_provider))
     (fail :encryption-legacy-master-key-required
           (str "data keys wrapped before key providers are stored: configure the master key they were "
                "wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped")))
   (let [ck (cache-key key_provider wrapped_key)
-        hit (get @cache ck)]
+        hit (when cache? (get @cache ck))]
     (if (and hit (< (- (System/currentTimeMillis) (:at hit)) cache-ttl-ms))
       (:data-key hit)
       (let [p (or (get @providers key_provider)
@@ -266,14 +297,39 @@
                         (str "data keys are wrapped by key provider " key_provider ", but "
                              (get-in ks [:provider :name]) " is configured: configure the provider, and the key, that wrapped them")))
             data-key ((:unwrap p) {:version master_key_version :ciphertext wrapped_key})]
-        (swap! cache assoc ck {:data-key data-key :at (System/currentTimeMillis)})
+        (when cache? (swap! cache assoc ck {:data-key data-key :at (System/currentTimeMillis)}))
         data-key))))
+
+(defn- readable-after-all!
+  "skilj's `unwrap_row` for a row a rewrap marked unreadable that unwraps
+  after all (docs/architecture.md §247): the key the bounded context uses
+  has its rewrap made pending again (`mark_data_keys_behind_for`) when the
+  row is behind it, then the mark is cleared - in that order, as a rewrap
+  batch locks them, and in one transaction (the caller's, if any)."
+  [ks connectable context {:keys [id key_provider master_key_version wrapped_key]}]
+  (jdbc/with-transaction [tx connectable]
+    (let [its-key (:key (db/query-one tx ["SELECT key FROM encryption_key_assignments WHERE bounded_context = ?" context]))
+          current (provider-for ks its-key)]
+      (db/execute! tx ["UPDATE encryption_master_keys
+                        SET rewrapped_at = NULL, assignment_epoch = assignment_epoch + 1
+                        WHERE provider = ? AND (?::TEXT IS DISTINCT FROM provider OR ?::INTEGER IS NULL OR ? < version)"
+                       (:name current) key_provider master_key_version master_key_version])
+      (db/execute! tx [(str "UPDATE " (db/schema-ident context) ".encryption_keys SET unreadable_since = NULL"
+                            " WHERE id = ? AND wrapped_key = ?") id wrapped_key]))))
+
+(defn unwrap-row
+  "The data key of the bounded context's active `encryption_keys` row,
+  clearing its unreadable mark when it unwraps after all."
+  [ks connectable context row]
+  (let [data-key (unwrap-stored ks connectable row true)]
+    (when (:unreadable_since row) (readable-after-all! ks connectable context row))
+    data-key))
 
 (def reserved-subject-key "secret")
 
 (defn- active-key-row [connectable context subject-key subject-value & [lock]]
   (db/query-one connectable [(str "SELECT id, subject_key, subject_value, wrapped_key, wrap_nonce, key_provider,"
-                                  " master_key_version FROM " (db/schema-ident context) ".encryption_keys"
+                                  " master_key_version, unreadable_since FROM " (db/schema-ident context) ".encryption_keys"
                                   " WHERE subject_key = ? AND subject_value = ? AND status = 'active'" lock)
                              subject-key subject-value]))
 
@@ -307,7 +363,7 @@
     (when (>= attempt 5)
       (fail :encryption-key-provisioning-failed "the subject's key couldn't be provisioned; try again"))
     (if-let [row (active-key-row ds context subject-key subject-value)]
-      {:id (:id row) :data-key (unwrap-row ks ds row)}
+      {:id (:id row) :data-key (unwrap-row ks ds context row)}
       (let [{:keys [generation key]} (context-key-and-generation ds context)
             provider (provider-for ks key)
             incarnation (:incarnation (db/query-one ds ["SELECT incarnation::TEXT AS incarnation FROM encryption_master_keys
@@ -350,7 +406,7 @@
   "The data key of the subject, or nil when it has none (never provisioned,
   or forgotten)."
   [ks connectable context subject-key subject-value]
-  (some->> (active-key-row connectable context subject-key subject-value) (unwrap-row ks connectable)))
+  (some->> (active-key-row connectable context subject-key subject-value) (unwrap-row ks connectable context)))
 
 ;; --- sensitive fields --------------------------------------------------------
 

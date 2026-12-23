@@ -353,8 +353,11 @@
     (is (= "encryption_key_provider_refused"
            (get-in (gql h "super" "mutation { assignMasterKey(boundedContext: \"wallet\", key: \"bad name!\") { provider } }")
                    ["errors" 0 "extensions" "code"])))
-    (is (= ["EncryptionMasterKeyRotated" "EncryptionMasterKeyRotated" "EncryptionKeyAssigned"]
-           (mapv :event_type_name (q app "SELECT event_type_name FROM bc_admin.events WHERE event_type_name LIKE 'Encryption%' ORDER BY sequence"))))))
+    ;; adopted at startup, rotated, the tenant key adopted, assigned
+    (is (= [["EncryptionMasterKeyRotated" "adopted"] ["EncryptionMasterKeyRotated" "requested"]
+            ["EncryptionMasterKeyRotated" "adopted"] ["EncryptionKeyAssigned" nil]]
+           (mapv (juxt :event_type_name #(get (skilj.json/read-str (:payload %)) "reason"))
+                 (q app "SELECT event_type_name, payload FROM bc_admin.events WHERE event_type_name LIKE 'Encryption%' ORDER BY sequence"))))))
 
 (def ^:private crm
   (let [schema {"type" "object" "properties" {"customer" {"type" "string"} "email" {"type" "string"}}

@@ -13,7 +13,8 @@
     (skilj/submit! app \"wallet\" \"Withdraw\" {:wallet_id \"w1\" :amount 10})
 
   See README.md for defining a bounded context."
-  (:require [skilj.access :as access]
+  (:require [clojure.tools.logging :as log]
+            [skilj.access :as access]
             [skilj.adapters :as adapters]
             [skilj.blind :as blind]
             [skilj.blobs :as blobs]
@@ -29,6 +30,7 @@
             [skilj.events :as events]
             [skilj.ids :as ids]
             [skilj.json :as json]
+            [skilj.master-keys :as master-keys]
             [skilj.migrate :as migrate]
             [skilj.projections :as projections]
             [skilj.query :as q]
@@ -38,6 +40,7 @@
             [skilj.scheduler :as scheduler]
             [skilj.snapshots :as snapshots]
             [skilj.tokens :as tokens]
+            [skilj.upcast :as upcast]
             [skilj.worker :as worker]))
 
 ;; Decisions and query items, for decide functions and command types.
@@ -65,6 +68,11 @@
   nil - skilj's `Decision::snapshot`."
   [decision-context snapshot-name tag-value]
   (get-in decision-context [:snapshots snapshot-name tag-value]))
+
+;; Reading payloads written under an older schema version (skilj's
+;; upcast_payload); see skilj.upcast.
+(def upcast-payload upcast/upcast-payload)
+(def upcast upcast/upcast)
 
 (defn- by-name [defs] (into {} (map (juxt :name identity)) defs))
 
@@ -97,6 +105,11 @@
                                   a java.time.Duration (default 5 minutes)
     :key-provider                 encrypts sensitive fields: (skilj.encryption/key-file-provider path),
                                   the key file skilj (Rust) instances on the database use too
+    :master-key-rotation          skilj's MasterKeyRotation, each key over its default: :every (a
+                                  java.time.Duration; nil, the default, rotates only on request),
+                                  :retire-after (30 days: how long after the rewrap the versions below
+                                  are retired at the provider) and :check-interval (1 minute: how
+                                  often the worker checks the keys' lifecycle; see skilj.master-keys)
     :blind-index-key              the root key blind tags are hashed with (32 bytes, or 64 hex digits),
                                   the one skilj (Rust) instances on the database are configured with;
                                   needed once a context declares :blind-tags (see skilj.blind)
@@ -139,7 +152,8 @@
     :as options}]
   (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
   (snapshots/check-config! contexts)
-  (let [contexts (snapshots/attach contexts)
+  (let [rotation (master-keys/rotation-config (:master-key-rotation options))
+        contexts (snapshots/attach contexts)
         ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
                                               {:skilj/error :invalid-config}))))
@@ -161,7 +175,18 @@
       (doseq [[name definition] contexts]
         (registry/register-context! ds name definition application-version))
       (migrate/record-schema-level! ds)
-      (when identity-provider (access/ensure-admin! ds))
+      ;; The master-key trail lives in the admin context, which skilj's
+      ;; startup always ensures.
+      (when (or identity-provider key-provider) (access/ensure-admin! ds))
+      (let [key-service (some-> key-provider enc/key-service)]
+        (when key-service
+          ;; skilj's check_encryption_keys records the default key's version
+          ;; in use; a provider that doesn't answer is logged, and the worker
+          ;; records it once it does.
+          (try (enc/register-known-keys! key-service ds)
+               (master-keys/record-key-in-use! ds key-provider nil)
+               (catch Exception e
+                 (log/error e "skilj: the key provider did not answer at startup; sensitive writes fail until it does"))))
       (let [subscriptions (atom {})
             engine {:ds ds
                     :owns-datasource? (nil? datasource)
@@ -169,7 +194,8 @@
                     :instance-id (ids/token-id)
                     :contexts contexts
                     :max-items-per-batch max-items-per-batch
-                    :key-service (some-> key-provider enc/key-service)
+                    :key-service key-service
+                    :master-key-rotation rotation
                     :blind-index blind-index
                     :payload-limits (pl/base options)
                     :route-retry (:route-retry options)
@@ -189,13 +215,15 @@
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
                                  :tick-deadlines (fn [] (run-routes! engine) (run-deadlines! engine))
                                  :retention (:retention engine)
+                                 :master-keys (when key-service #(master-keys/tick! ds key-service rotation))
+                                 :master-key-interval-ms (.toMillis ^java.time.Duration (:check-interval rotation))
                                  :collect-blobs (fn [] (blobs/collect-all! ds (:blob-store engine) (:blob-orphan-grace engine)))
                                  :blob-collection-interval-ms (min 60000 (max 1 (.toMillis ^java.time.Duration
                                                                                          (:blob-orphan-grace engine))))
                                  :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
-                                 :instance-id (:instance-id engine)}))))
+                                 :instance-id (:instance-id engine)})))))
       (catch Throwable t
         (when (nil? datasource) (db/close-datasource ds))
         (throw t)))))
@@ -447,6 +475,16 @@
           {:name (:name cancel) :on (:on cancel) :schedule-name (:name schedule) :context c})
         (cond-> {:retry (or (:deadline-retry engine) deadlines/default-retry)}
           now (assoc :now (java.time.OffsetDateTime/ofInstant ^java.time.Instant now java.time.ZoneOffset/UTC))))))))
+
+(defn run-master-keys!
+  "One check of every master key's lifecycle now, as the worker runs it every
+  `:check-interval`: versions recorded, a scheduled rotation, the rewrap,
+  the retirement and unused keys' deletion (see skilj.master-keys)."
+  [engine]
+  (master-keys/tick! (:ds engine)
+                     (or (:key-service engine)
+                         (throw (ex-info "no :key-provider configured" {:skilj/error :encryption-master-key-not-configured})))
+                     (:master-key-rotation engine)))
 
 (defn run-retention!
   "Runs the retention sweeps now, rather than waiting for the worker: in

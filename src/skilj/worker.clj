@@ -82,7 +82,8 @@
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
   [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
-          payload-limits tick-deadlines retention collect-blobs blob-collection-interval-ms]
+          payload-limits tick-deadlines retention collect-blobs blob-collection-interval-ms
+          master-keys master-key-interval-ms]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
         ;; Once a minute (more often only when the grace is shorter), never
@@ -94,6 +95,15 @@
                               (reset! next-collection (+ t blob-collection-interval-ms))
                               (try (collect-blobs)
                                    (catch Exception e (log/warn e "skilj: blob collection failed"))))))
+        ;; skilj checks the master keys as soon as it starts, then every
+        ;; check interval.
+        next-key-check (atom 0)
+        run-master-keys! (fn []
+                           (let [t (System/currentTimeMillis)]
+                             (when (and master-keys (>= t @next-key-check))
+                               (reset! next-key-check (+ t master-key-interval-ms))
+                               (try (master-keys)
+                                    (catch Exception e (log/warn e "skilj: master key lifecycle check failed; retrying"))))))
         sweeps (mapv (fn [s] (assoc s :next-at (atom (:first-at-ms s))))
                      (retention/schedule retention (System/currentTimeMillis)))
         run-retention! (fn []
@@ -123,7 +133,8 @@
                  (catch-up-snapshots! ds contexts))
                (feed-subscriptions! ds subscriptions)
                (run-retention!)
-               (run-collection!))
+               (run-collection!)
+               (run-master-keys!))
         thread
         (Thread.
          (fn []

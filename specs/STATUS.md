@@ -181,6 +181,23 @@ listed here as a gap.
   and `inspectSnapshot` answers alike (`scripts/graphql-conformance.sh`). The older form, a
   summary named beside decide(), isn't offered: no skilj-clj command type predates snapshot
   items.
+- Upcasting as skilj has it (`upcast_payload`, docs/architecture.md §33, outside the spec):
+  `skilj/upcast-payload` and `skilj/upcast` run an application's chain of steps over a
+  payload written under an older schema version (`[:metadata :version]`). Nothing is stored
+  or registered.
+- The master keys' background lifecycle (`RotateMasterKey`'s rewrite, `RetireMasterKeyVersion`,
+  `DeleteMasterKey`, docs/architecture.md §230), as skilj's `master_key_tick` runs it each
+  check interval (`:master-key-rotation`): a provider version past the recorded one recorded
+  (`adopted` at startup and first use, `external` for a rotation made elsewhere), a scheduled
+  rotation (`:every`) once the rewrap is done, every data key behind the version in use
+  rewrapped in batches under skilj's per-context lock, with the assignment epoch guarding the
+  rewrap's end, data keys no key unwraps marked `unreadable_since` and cleared when they read
+  after all, the versions below retired after `:retire-after` (at once for
+  `retireImmediately`, never for a key skilj didn't create), data keys a context left under a
+  retiring key tried once more, and a bounded-context key nothing uses deleted after its
+  grace (at the provider when skilj created it), each with skilj's trail event. Checked
+  against skilj-core's own rewrap and retirement, each after the other
+  (`scripts/encryption-interop.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -191,12 +208,12 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- **Private fields and keys:** the background master key lifecycle (recording a key in use,
-  scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
-  skilj instance on the database does it; the Vault transit key provider and the legacy
-  master key.
+- **Private fields and keys:** the Vault transit key provider and the legacy master key.
+  Startup's check of the stored data keys against the configured provider (skilj's
+  `check_data_key_wraps`: `encryption_key_provider_changed`,
+  `encryption_key_material_changed`) isn't made; a data key wrapped by an unknown key fails
+  when it is read.
 - An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
-- Upcasting.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 

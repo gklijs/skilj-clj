@@ -13,7 +13,9 @@
 # each side starts on the blind_tags rows the other registered, and reads what
 # the other rotated or erased. And blobs: each side reads the blobs the other
 # uploaded, plain and sealed in frames for a subject, and an erasure ends both
-# sides' reads.
+# sides' reads. And the master keys' lifecycle: each side reads the data keys
+# the other rewrapped, Rust's rewrap waits for Clojure's lock, and a
+# retirement by either holds for both.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"

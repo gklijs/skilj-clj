@@ -136,8 +136,9 @@
                    (row "vault" "after-clojure-rotation"))
             (check "Clojure reads it" "secret 3"
                    (enc/decrypt-leaf (enc/active-data-key ks ds "vault" "customer" "after-clojure-rotation") rust-key))
-            (check "both rotations recorded alike"
-                   [{"provider" "file" "version" 2 "previous_version" nil "reason" "requested" "retire_immediately" false}
+            (check "both rotations recorded alike, after Clojure's startup adopted the key"
+                   [{"provider" "file" "version" 1 "previous_version" nil "reason" "adopted" "retire_immediately" false}
+                    {"provider" "file" "version" 2 "previous_version" 1 "reason" "requested" "retire_immediately" false}
                     {"provider" "file" "version" 3 "previous_version" 2 "reason" "requested" "retire_immediately" false}]
                    (trail "EncryptionMasterKeyRotated"))
             (check "the key's state" {:provider "file" :version 3 :rewrapped_at nil :retired_below 1}
@@ -161,7 +162,52 @@
               (check "both assignments recorded alike"
                      [{"provider" "file:tenant" "bounded_context" "vault" "previous_provider" "file" "created" true}
                       {"provider" "file:other" "bounded_context" "safe" "previous_provider" "file" "created" true}]
-                     (trail "EncryptionKeyAssigned"))))
+                     (trail "EncryptionKeyAssigned"))
+              ;; The background lifecycle, each side after the other: rewraps,
+              ;; their shared lock and retirement.
+              (let [tick! (requiring-resolve 'skilj.master-keys/tick!)
+                    rotate! (requiring-resolve 'skilj.master-keys/rotate!)
+                    days (fn [n] (java.time.Duration/ofDays n))
+                    clj-key (enc/active-data-key ks ds "vault" "customer" "from-clojure")
+                    vault-rows #(skilj.db/query ds ["SELECT key_provider, master_key_version, count(*) AS n
+                                                     FROM bc_vault.encryption_keys WHERE status = 'active'
+                                                     GROUP BY 1, 2 ORDER BY 1, 2"])
+                    same-key? #(java.util.Arrays/equals ^bytes clj-key
+                                                        ^bytes (enc/active-data-key ks ds "vault" "customer" "from-clojure"))]
+                (check "Rust's rewrap waits while Clojure holds the rewrap lock" "held"
+                       (with-open [conn (.getConnection ^javax.sql.DataSource ds)]
+                         (skilj.db/query-one conn ["SELECT pg_advisory_lock(hashtext('skilj_rewrap:file:tenant:vault'))"])
+                         (try (probe binary key-file "db-rewrap" url "vault")
+                              ;; A session lock outlives the pooled connection's checkout.
+                              (finally (skilj.db/query-one conn ["SELECT pg_advisory_unlock(hashtext('skilj_rewrap:file:tenant:vault'))"])))))
+                (check "Rust moves the context's data keys to its key" "4 0" (probe binary key-file "db-rewrap" url "vault"))
+                (check "all under it" [{:key_provider "file:tenant" :master_key_version 1 :n 5}] (vault-rows))
+                (check "Clojure reads the data keys Rust rewrapped" true (same-key?))
+                (rotate! ds (enc/provider-for ks "tenant") "tenant" {:bounded-context "vault"})
+                (tick! ds ks {:retire-after (days 1)})
+                (check "Clojure rewraps them to the key's new version" [{:key_provider "file:tenant" :master_key_version 2 :n 5}]
+                       (vault-rows))
+                (check "Rust reads the data keys Clojure rewrapped" "secret 7"
+                       (probe binary key-file "db-decrypt" url "vault" "customer" "from-clojure"
+                              (enc/encrypt-leaf clj-key "secret 7")))
+                (check "Rust retires the version Clojure rewrapped from" "true" (probe binary key-file "db-retire" url "tenant"))
+                (check "Clojure still reads the context's data keys" true (do (enc/clear-cache! ks) (same-key?)))
+                (tick! ds ks {:retire-after java.time.Duration/ZERO})
+                (check "Clojure retires the default key's old versions, nothing being left under them" 3
+                       (:retired_below (first (skilj.db/query ds ["SELECT retired_below FROM encryption_master_keys
+                                                                    WHERE provider = 'file'"]))))
+                (check "Rust still provisions, and Clojure reads, after the retirements" "secret 8"
+                       (let [ct (probe binary key-file "db-encrypt" url "vault" "customer" "after-retirement" "secret 8")]
+                         (enc/decrypt-leaf (enc/active-data-key ks ds "vault" "customer" "after-retirement") ct)))
+                (check "both rewraps recorded alike"
+                       [{"provider" "file:tenant" "version" 1 "bounded_context" "vault" "rewrapped" 4 "unreadable" 0
+                         "retiring_provider" nil}
+                        {"provider" "file:tenant" "version" 2 "bounded_context" "vault" "rewrapped" 5 "unreadable" 0
+                         "retiring_provider" nil}]
+                       (trail "EncryptionDataKeysRewrapped"))
+                (check "both retirements recorded alike"
+                       [{"provider" "file:tenant" "below_version" 2} {"provider" "file" "below_version" 3}]
+                       (trail "EncryptionMasterKeyRetired")))))
           (finally (skilj/stop! app)))))
     (when url
       ;; Blobs in one database: each side reads what the other uploaded,

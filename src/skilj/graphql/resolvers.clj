@@ -1304,8 +1304,8 @@
             (superadmin! ctx)
             (master-key-objects ctx (key-service! ctx))))
 
-;; Rotation and assignment, as skilj's; rewrapping and retiring are skilj's
-;; background lifecycle (see skilj.master-keys).
+;; Rotation and assignment, as skilj's; the rewrap and retirement that follow
+;; are the background lifecycle (skilj.master-keys/tick!).
 (defn- master-key-object [ctx ks provider-name]
   (or (some #(when (= provider-name (get % "provider")) %) (master-key-objects ctx ks))
       (throw (g/uncoded-error "the key's state was not recorded"))))
