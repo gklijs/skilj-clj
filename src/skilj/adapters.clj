@@ -28,6 +28,8 @@
   trigger."
   (:require [next.jdbc :as jdbc]
             [skilj.db :as db]
+            [skilj.encryption :as enc]
+            [skilj.payload-limits :as pl]
             [skilj.events :as events]
             [skilj.ids :as ids]
             [skilj.json :as json]
@@ -51,14 +53,22 @@
    :direct-creation {:origin "directly_created" :flag :direct_creation_allowed
                      :refusal :direct-creation-not-allowed :what "direct creation"}})
 
+(declare token-adapter)
+
 (defn adapter
   "The token `credential` (`<id>.<secret>`) authenticates as, with its event
   type's row and its bounded context's status; it must be a token of `kind`.
   Throws `:invalid-credential` or `:wrong-token-kind`."
   [connectable credential kind]
-  (let [token (or (tokens/authenticate connectable credential)
-                  (fail :invalid-credential "the credential doesn't name an access token"))
-        _ (when-not (= kind (:kind token))
+  (token-adapter connectable
+                 (or (tokens/authenticate connectable credential)
+                     (fail :invalid-credential "the credential doesn't name an access token"))
+                 kind))
+
+(defn token-adapter
+  "`adapter` for a token already found (`skilj.tokens/token`)."
+  [connectable token kind]
+  (let [_ (when-not (= kind (:kind token))
             (fail :wrong-token-kind (str "access token " (:id token) " is a " (name (:kind token))
                                          " token, not a " (name kind) " token")
                   {:token (:id token)}))
@@ -85,8 +95,9 @@
 
 (defn- prepare
   "The checks CreateExternalEvent and CreateDirectEvent make before any lock,
-  in the spec's order. Returns what the write needs."
-  [{:keys [kind status event-type-row scope] :as token} payload
+  in the spec's order, and the keys of the subjects its sensitive fields
+  name. Returns what the write needs."
+  [ds key-service {:keys [kind status event-type-row scope] :as token} payload
    {:keys [correlation-id causation-id source-content source-context] :as item}]
   (let [{:keys [flag refusal what]} (creation kind)
         row event-type-row]
@@ -119,7 +130,10 @@
           (fail :grant-scope-mismatch (str "access token " (:id token) " may only create events of owner "
                                            scope)
                 {:token (:id token) :scope scope}))
-        {:payload-json payload-json :tags tags :item item}))))
+        (let [fields (enc/sensitive-fields (:sensitive_fields row))]
+          {:payload-json payload-json :tags tags :item item :fields fields
+           :keys (enc/resolve-keys! key-service ds (:bounded-context token) fields (json/read-str payload-json))
+           :generation (when (seq fields) (enc/generation ds (:bounded-context token)))})))))
 
 (defn- redelivery
   "The answer to a redelivery, or nil when the item isn't one. Read in the
@@ -142,12 +156,15 @@
 (defn- write!
   "Writes one prepared event at `sequence` under the held sequence lock -
   or answers a redelivery, writing nothing. Returns the outcome."
-  [tx {:keys [bounded-context kind event-type-row] :as token} {:keys [payload-json tags item]}
-   sequence sync-projections]
+  [tx {:keys [bounded-context kind event-type-row] :as token} {:keys [payload-json tags item fields keys generation]}
+   sequence sync-projections payload-limits]
   (let [schema (db/schema-ident bounded-context)
         {:keys [correlation-id causation-id source-content source-context dedupe idempotency-key]} item]
     (or (redelivery tx schema token item)
         (let [now (ids/now)
+              {protected :payload key-ids :key-ids} (enc/protect fields (json/read-str payload-json) keys)
+              _ (when (seq key-ids) (enc/lock-generation! tx bounded-context generation))
+              payload-json (if (seq fields) (json/write-str protected) payload-json)
               e {:bounded-context bounded-context
                  :sequence sequence
                  :event-type (:name event-type-row)
@@ -159,10 +176,13 @@
                             :correlation-id (or (ids/present correlation-id) (ids/token-id))
                             :causation-id (ids/present causation-id)}
                  :origin (cond-> {:kind (:origin (creation kind))}
-                           (= :external-event kind) (assoc :source-content source-content)
+                           (= :external-event kind) (assoc :source-content (if (seq fields) "[redacted]" source-content))
                            source-context (assoc :source-context source-context))}]
+          ;; As stored, after encryption (docs/architecture.md §238).
+          (pl/check-event! (pl/for-context (or payload-limits (pl/base {})) tx bounded-context) bounded-context e)
           (db/execute! tx [(str "UPDATE " schema ".sequence SET next_value = ?") sequence])
           (events/insert-event! tx bounded-context e)
+          (enc/link-keys! tx bounded-context "event_encryption_keys" "event_sequence" sequence key-ids)
           (projections/fold-into-sync-projections!
            tx bounded-context sync-projections (projections/sync-projection-names tx bounded-context) e)
           (cond
@@ -187,6 +207,8 @@
     (try (events/notify-appended! ds (:bounded-context token) sequences instance-id)
          (catch Exception _ nil))))
 
+(declare create-as!)
+
 (defn create!
   "Creates one event through the token `credential` of `kind`
   (`:external-event` or `:direct-creation`). `item`: `:payload`, and
@@ -197,19 +219,26 @@
   Returns `{:outcome :created :event ..}` or `{:outcome :redelivered
   :sequence ..}` (the sequence when an idempotency key recognised it, nil for
   a watermark). Throws ex-info with `:skilj/error` when it is refused."
-  [ds credential kind {:keys [payload] :as item} {:keys [sync-projections instance-id] :or {instance-id ""}}]
-  (let [token (adapter ds credential kind)
-        prepared (prepare token payload item)
+  [ds credential kind item opts]
+  (create-as! ds (adapter ds credential kind) item opts))
+
+(defn create-as!
+  "`create!` through a token already authenticated (`token-adapter`) - how a
+  parked delivery is redriven."
+  [ds token {:keys [payload] :as item} {:keys [sync-projections instance-id key-service payload-limits]
+                                        :or {instance-id ""}}]
+  (let [prepared (prepare ds key-service token payload item)
         outcome (jdbc/with-transaction [tx ds]
                   (write! tx token prepared (inc (lock-sequence! tx (:bounded-context token)))
-                          sync-projections))]
+                          sync-projections payload-limits))]
     (notify! ds token [outcome] instance-id)
     outcome))
 
 (defn- failure [^Exception e]
   {:outcome :failed
    :error (or (:skilj/error (ex-data e)) :failed)
-   :message (.getMessage e)})
+   :message (.getMessage e)
+   :data (ex-data e)})
 
 (defn create-batch!
   "Creates external events through one token - skilj's
@@ -222,7 +251,8 @@
 
   One transaction takes the sequence lock once and commits once; an error
   taking the lock or committing is thrown, and then nothing is written."
-  [ds credential items {:keys [stop-at-first-failure max-items-per-batch sync-projections instance-id]
+  [ds credential items {:keys [stop-at-first-failure max-items-per-batch sync-projections instance-id key-service
+                               payload-limits]
                         :or {max-items-per-batch default-max-items-per-batch instance-id ""}}]
   (when (> (count items) max-items-per-batch)
     (fail :too-many-items (str "a batch takes at most " max-items-per-batch " items")
@@ -236,7 +266,7 @@
                        acc
                        (if (and failed? stop-at-first-failure)
                          (recur more true (conj acc {:outcome :not-processed}))
-                         (let [p (try {:prepared (prepare token (:payload item) item)}
+                         (let [p (try {:prepared (prepare ds key-service token (:payload item) item)}
                                       (catch clojure.lang.ExceptionInfo e (failure e)))]
                            (recur more (or failed? (= :failed (:outcome p))) (conj acc p))))))
           outcomes
@@ -250,7 +280,7 @@
                   (and failed? stop-at-first-failure) (recur more sequence true (conj acc {:outcome :not-processed}))
                   :else
                   (let [^Savepoint sp (.setSavepoint conn)
-                        outcome (try (write! tx token (:prepared p) (inc sequence) sync-projections)
+                        outcome (try (write! tx token (:prepared p) (inc sequence) sync-projections payload-limits)
                                      (catch Exception e
                                        (.rollback conn sp)
                                        (failure e)))]
@@ -262,14 +292,20 @@
 
 ;; --- commands triggered through a command token --------------------------------
 
+(declare check-command-token)
+
 (defn command-token
   "The command token `credential` authenticates as, checked as skilj's
   AuthoriseCommandTrigger checks it before the payload: active, and for a
   command type that allows triggering. Returns the token."
   [connectable credential]
-  (let [token (or (tokens/authenticate connectable credential)
-                  (fail :invalid-credential "the credential doesn't name an access token"))
-        _ (when-not (= :command (:kind token))
+  (check-command-token connectable (or (tokens/authenticate connectable credential)
+                                       (fail :invalid-credential "the credential doesn't name an access token"))))
+
+(defn check-command-token
+  "`command-token`'s checks of a token already found."
+  [connectable token]
+  (let [_ (when-not (= :command (:kind token))
             (fail :wrong-token-kind (str "access token " (:id token) " is a " (name (:kind token))
                                          " token, not a command token")
                   {:token (:id token)}))

@@ -44,40 +44,107 @@ listed here as a gap.
   `system_triggered_schedule` and `missed_occurrence_policy` and anchoring
   `schedule_position` when scheduling is switched on. A scheduler only raises the types its
   own application declares.
+- The REST surface (skilj-rest's routes under `/v1`): `ExternalEventIngestion`,
+  `DirectCreation`, `CommandTrigger` with dry runs and batches, `EventFetch` (`FetchEvents`,
+  `ConsumeEvents`, `AcknowledgeEvents`, `SearchUsedTags`) and parking a failed delivery.
+  The same requests, bodies, status codes, error codes, messages, hints and plain-text
+  rejections as skilj-rest, checked side by side against the Rust server
+  (`scripts/rest-conformance.sh`). `valid_filters` and `matches_filters` as skilj has them,
+  database epochs, and read cursors shared with skilj instances.
+- `SensitivePayloads`: sensitive fields encrypted on every write, under a data key per
+  subject provisioned as skilj provisions it (`ProvisionEncryptionKey`), wrapped by skilj's
+  key-file or in-memory key provider, including a bounded context's own assigned key;
+  decrypted history for `decide` (`sensitive_history_unavailable`). Checked against
+  skilj-core's own code (`scripts/encryption-interop.sh`).
+- `ForgetSubject`, with skilj-graphql's erasure around it: parked deliveries naming the
+  subject deleted (before and after), pending deadlines and command proposals forgotten,
+  blobs encrypted for it deleted, then the key destroyed.
+- Payload limits (`SetPayloadLimits`, §238): every write path refuses a payload over the
+  bounded context's limit (`payload_too_large`) and logs one over its warning threshold,
+  at most once a minute per type.
+- Scoping tags: re-registering a type with changed plain tag mappings derives the tags of
+  its pending proposals and parked deliveries again, as skilj's upserts do.
+- The GraphQL surface (skilj-graphql), on graphql-java: `BuildSchemaForCaller` (the root
+  fields each caller's grants reach, one object type per readable projection, the
+  anonymous caller's view and its refusal to introspect), bearer JWTs verified against an
+  identity provider's JWKS, and async-graphql's answer and error shapes. Checked caller by
+  caller against the Rust demo server (`scripts/graphql-conformance.sh`): the schemas, the
+  answers, the events each side writes and the registrations it stores. Served:
+  - roles and access: `CreateSuperadmin` (with the bootstrap secret), `CreateRole`,
+    `RevokeRole`, `SetRoleIdentitySubjectKey`, `GrantRoleAccessMapping`,
+    `RevokeRoleAccessMapping`, capabilities and their delegation, the access trail
+    (`RecordAccessEvent`, `CapabilityHistory`) and `CapabilityOverview`;
+  - `ListBoundedContexts`, `AddBoundedContext`, `ArchiveBoundedContext`,
+    `DeleteBoundedContext` (with the trail and the blob deletion queue), `SetPayloadLimits`;
+  - the four token kinds and `RevokeToken`;
+  - `RegisterEventType` and `RegisterCommandType` with skilj's checks in skilj's order,
+    including approval policies and reserved type names;
+  - `QueryEvents`, `CountEvents`, `SearchFetchedTags`, `InspectEvent`, `FetchCommands`, with
+    sensitive fields decrypted and private fields redacted per grant;
+  - `AuthoriseCommandSubmission`, `SubmitCommandBatch`, `DryRunCommand`;
+  - projections: the list, schemas, `QueryProjection` (with `waitForSequence`),
+    `RebuildProjection`, `DiscardProjectionRebuild`;
+  - private field grants (grant for an event or a command, revoke, list);
+  - `ForgetSubject`; parked deliveries listed (scoped like skilj), discarded and retried
+    (`RetryParkedDelivery`: an external event, a command trigger, a cross-context route's or a
+    deadline's command sent again under its redrive identity, a failure recorded on the row);
+    `ListMasterKeys`;
+  - command approval: `ListCommandProposals`, `ApproveCommand`, `RejectCommand`;
+  - subscriptions over a WebSocket on `GET /graphql` (served on http-kit), with
+    async-graphql's `graphql-transport-ws` and `graphql-ws` protocols, skilj's
+    `connection_init` authentication and close codes, and at most 100 per connection:
+    `CreateAllEventsSubscription`, `CreateEventTypeSubscription` (with filters),
+    `CreateProjectionSubscription` and `DeliverProjectionUpdates`, `DeliverToSubscriptions`
+    (each event in order, once, rendered for the grant of the moment).
+- Command approval (§221): a submission of a type with an approval policy - in process,
+  over REST or over GraphQL - is stored as a pending proposal (`ProposeCommand`, its payload
+  encrypted like a command's, one per idempotency key), approved (claimed, decided as the
+  proposer, recorded) or rejected by an admin, and expired at its deadline
+  (`ExpireCommandProposals`, when proposals are read or decided).
 - The `derive_tags` number rule, checked against recorded serde_json output
   (`test/skilj/serde_numbers.tsv`).
 
 ## Not yet
 
-- **Every wire surface:** GraphQL (and `FederatedSubgraph`), REST, MCP (`AgentToolCall`).
-  With them goes `AuthoriseCommandSubmission`; `FetchEvents`,
-  `ConsumeEvents`, `AcknowledgeEvents`, `QueryEvents`, `CountEvents`, `InspectEvent`,
-  `FetchCommands`, `SearchUsedTags` and `SearchFetchedTags`; and the GraphQL subscriptions
-  (`CreateAllEventsSubscription`, `CreateEventTypeSubscription`,
-  `CreateProjectionSubscription`, `DeliverProjectionUpdates`, `DeliverToSubscriptions`).
-  In-process, events are read and subscribed to without access checks.
-- **Roles and access:** `CreateSuperadmin`, `CreateRole`, `RevokeRole`,
-  `GrantRoleAccessMapping`, `RevokeRoleAccessMapping`, capabilities and their delegation,
-  the access trail (`RecordAccessEvent` and the rules around it), `BuildSchemaForCaller`;
-  a command type's required role.
-- **Sensitive and private fields:** `SensitivePayloads`, `ForgetSubject`, master keys
-  (`ListMasterKeys` through `DeleteMasterKey`), `ProvisionEncryptionKey`, private field
-  grants; blind tags. skilj-clj refuses to write a command or event of a type that
-  declares any of these, and to change such a registration.
-- **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`)
-  and **payload limits** (`SetPayloadLimits`).
+- The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
+  subscribed to without access checks.
+- **GraphQL root fields answering `unsupported`:** `registerProjection` (skilj-clj registers a
+  projection from its declaration, where its fold lives), `rotateMasterKey`,
+  `assignMasterKey` and the template mutations. `inspectSnapshot` knows no snapshots.
+- **Private fields and keys:** master key lifecycle (`RotateMasterKey` through
+  `DeleteMasterKey`, rewrap, retirement), the Vault transit key provider and the legacy
+  master key; blind tags. skilj-clj refuses to write a command or event of a type that
+  declares private or blob fields or blind tags, and to register such a type.
+- **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`,
+  and so the REST blob routes).
 - **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), retraction and doubt,
-  **command approval** (`SetCommandApprovalPolicy` through `ExpireCommandProposals`),
-  **deadlines** (`ScheduleDeadline` through `RetryDeadline`), cross-context routes and
-  parked deliveries, upcasting.
-- **Bounded context administration** beyond creating the contexts an application declares:
-  `ListBoundedContexts`, `ArchiveBoundedContext`, `DeleteBoundedContext` and templating.
-- A projection's owner tag key and required capability are stored, not enforced.
+  **deadlines** (`ScheduleDeadline` through `RetryDeadline`), cross-context routes (their
+  parked deliveries can be retried), upcasting.
+- **Bounded context templating** (`CreateBoundedContextFromTemplate`,
+  `ResyncBoundedContextFromTemplate`).
+- A projection's owner tag key and required capability are enforced over GraphQL only;
+  in-process reads have no access checks.
 
 ## Known deviations
 
+- A GraphQL subscription reads the event store itself, from the last sequence it delivered,
+  whenever a `skilj_events` notification arrives (or each second). So it never falls
+  behind and is never closed with `subscription_lagged`, where skilj's in-memory broadcast
+  closes a subscriber that lags. A revoked grant ends a subscription at its next read
+  (within a second), and a revoked Role closes the connection within five seconds, where
+  skilj reacts to the revocation notification at once.
+
 - A bare `-0` in a payload is read as `0`, where the spec says `-0.0`. skilj-clj never
   writes a bare `-0`, so only a hand-written JSON payload could reach it.
+- Over REST, parking a failed delivery of a type with sensitive or blob fields is refused
+  (`unsupported`), where skilj checks the subjects' keys and pins the blobs.
+- `ForgetSubject` is refused (`unsupported`) while the bounded context has blind tags
+  erased with subjects of the key, which skilj would rewrite; it then refuses before
+  erasing anything, where skilj erases the other copies first.
+- A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
+  skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
+- The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
+  answers it with an "invalid item for enum" error (a bug in skilj).
 - Recorded idempotency keys, of commands and of external messages, aren't deleted after
   `config.idempotency_key_retention`. A skilj instance on the same database deletes them; on
   its own, skilj-clj recognises a redelivery for as long as the database keeps the record.

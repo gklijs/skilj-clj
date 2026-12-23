@@ -1,0 +1,274 @@
+(ns skilj.graphql-test
+  "The GraphQL surface end to end, against a real Postgres (see
+  skilj.integration-test): an identity provider whose JWKS this namespace
+  serves, callers signed with its key, and the mutations and queries whose
+  effects can be checked in the database. Conformance with skilj (Rust),
+  answer by answer, is scripts/graphql-conformance.sh."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [next.jdbc :as jdbc]
+            [skilj.core :as skilj]
+            [skilj.db :as db]
+            [skilj.ids :as ids]
+            [skilj.json :as json]
+            [interop.graphql-ws :as ws]
+            [wallet.core :as wallet])
+  (:import (com.sun.net.httpserver HttpHandler HttpServer)
+           (java.net InetSocketAddress)
+           (java.security KeyPairGenerator Signature)
+           (java.security.interfaces RSAPublicKey)
+           (java.util Base64)))
+
+(def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
+(def ^:dynamic *url* nil)
+
+(defn- fresh-database [f]
+  (if-not admin-url
+    (println "SKILJ_TEST_DATABASE_URL not set; skipping GraphQL tests")
+    (let [name (str "skilj_clj_gql_" (subs (ids/token-id) 0 12))
+          {:keys [jdbc-url username password] :as spec} (db/parse-url admin-url)
+          admin (jdbc/get-datasource {:jdbcUrl jdbc-url :user username :password password})
+          [base query] (str/split jdbc-url #"\?" 2)]
+      (jdbc/execute! admin [(str "CREATE DATABASE " name)])
+      (try
+        (binding [*url* (assoc spec :jdbc-url (str (subs base 0 (inc (str/last-index-of base "/"))) name
+                                                   (when query (str "?" query))))]
+          (f))
+        (finally
+          (jdbc/execute! admin [(str "DROP DATABASE " name " WITH (FORCE)")]))))))
+
+(use-fixtures :each fresh-database)
+
+;; --- an identity provider -------------------------------------------------------------
+
+(def ^:private key-pair (delay (.generateKeyPair (doto (KeyPairGenerator/getInstance "RSA") (.initialize 2048)))))
+
+(defn- b64 [^bytes b] (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) b))
+
+(defn- unsigned-bytes [^BigInteger i]
+  (let [b (.toByteArray i)] (if (zero? (aget b 0)) (java.util.Arrays/copyOfRange b 1 (alength b)) b)))
+
+(defn- serve-jwks []
+  (let [^RSAPublicKey pub (.getPublic @key-pair)
+        body (json/write-str {"keys" [{"kty" "RSA" "alg" "RS256" "use" "sig" "kid" "k1"
+                                       "n" (b64 (unsigned-bytes (.getModulus pub)))
+                                       "e" (b64 (unsigned-bytes (.getPublicExponent pub)))}]})
+        server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)]
+    (.createContext server "/jwks.json"
+                    (reify HttpHandler
+                      (handle [_ ex]
+                        (let [b (.getBytes body "UTF-8")]
+                          (.sendResponseHeaders ex 200 (alength b))
+                          (with-open [o (.getResponseBody ex)] (.write o b))))))
+    (.start server)
+    {:url (str "http://127.0.0.1:" (.getPort (.getAddress server)) "/jwks.json") :stop #(.stop server 0)}))
+
+(defn- jwt [sub]
+  (let [input (str (b64 (.getBytes (json/write-str {"typ" "JWT" "alg" "RS256" "kid" "k1"}) "UTF-8")) "."
+                   (b64 (.getBytes (json/write-str {"aud" "skilj" "iss" "test-issuer" "sub" sub
+                                                    "exp" (+ 3600 (quot (System/currentTimeMillis) 1000))})
+                                   "UTF-8")))
+        sig (doto (Signature/getInstance "SHA256withRSA") (.initSign (.getPrivate @key-pair))
+              (.update (.getBytes input "UTF-8")))]
+    (str input "." (b64 (.sign sig)))))
+
+(defn- gql
+  "Posts a GraphQL request as the caller `sub` (nil for anonymous); the
+  decoded answer."
+  [handler sub query & [variables]]
+  (-> (handler {:method "POST" :path "/graphql"
+                :headers (cond-> {"content-type" "application/json"}
+                           sub (assoc "authorization" (str "Bearer " (jwt sub))))
+                :body (json/write-str (cond-> {"query" query} variables (assoc "variables" variables)))})
+      :body json/read-str))
+
+(defmacro ^:private with-app
+  "Starts an engine with the wallet context and the identity provider, a
+  superadmin (subject \"super\") claimed and an admin of wallet (\"admin\")."
+  [[app handler] & body]
+  `(when *url*
+     (let [jwks# (serve-jwks)
+           ~app (skilj/start! {:database-url *url* :contexts {"wallet" wallet/context} :background? false
+                               :identity-provider {:jwks-url (:url jwks#) :issuer "test-issuer" :audiences ["skilj"]}})
+           ~handler (skilj/rest-handler ~app)]
+       (try
+         (let [secret# @(:bootstrap ~app)
+               claimed# (gql ~handler nil (str "mutation { createSuperadmin(bootstrapSecret: \"" secret#
+                                               "\", name: \"Super\", externalSubject: \"super\") { id } }"))
+               admin# (get-in (gql ~handler "super" "mutation { createRole(name: \"Admin\", superadmin: false, externalSubject: \"admin\") { id } }")
+                              ["data" "createRole" "id"])]
+           (is (get-in claimed# ["data" "createSuperadmin" "id"]))
+           (gql ~handler "super" (str "mutation { grantRoleAccessMapping(roleId: \"" admin# "\", boundedContext: \"wallet\","
+                                      " level: ADMIN, canReadSensitive: false) { level } }"))
+           ~@body)
+         (finally
+           (skilj/stop! ~app)
+           ((:stop jwks#)))))))
+
+(defn- q [app sql & params] (db/query (:ds app) (into [sql] params)))
+
+(deftest registers-types-through-graphql
+  (with-app [app h]
+    (let [schema (json/write-str {"type" "object" "properties" {"amount" {"type" "integer"} "who" {"type" "string"}}
+                                  "required" ["amount"]})
+          register (fn [s mappings]
+                     (gql h "admin" (str "mutation($s: String!) { registerEventType(boundedContext: \"wallet\", name: \"Noted\","
+                                         " schema: $s, tagMappings: " mappings ", sensitiveFields: [], privateFields: [],"
+                                         " externalCreationAllowed: true, directCreationAllowed: false,"
+                                         " systemTriggeredAllowed: false, eventReadAllowed: true) { name schemaVersion } }")
+                          {"s" s}))]
+      (is (= {"name" "Noted" "schemaVersion" 1} (get-in (register schema "[{key: \"who\", field: \"who\"}]")
+                                                         ["data" "registerEventType"])))
+      (is (= 1 (get-in (register schema "[{key: \"who\", field: \"who\"}]") ["data" "registerEventType" "schemaVersion"])))
+      (let [evolved (json/write-str {"type" "object" "properties" {"amount" {"type" "integer"} "who" {"type" "string"}
+                                                                   "note" {"type" "string"}}
+                                     "required" ["amount"]})]
+        (is (= 2 (get-in (register evolved "[{key: \"who\", field: \"who\"}]") ["data" "registerEventType" "schemaVersion"])))
+        (is (= "tag_mapping_key_dropped" (get-in (register evolved "[]") ["errors" 0 "extensions" "code"]))))
+      (is (= "invalid_schema" (get-in (register "{\"type\": 5}" "[]") ["errors" 0 "extensions" "code"])))
+      (let [[row] (q app "SELECT schema_version, tag_mappings::text AS m, registered_by_version FROM bc_wallet.event_types WHERE name = 'Noted'")]
+        (is (= 2 (:schema_version row)))
+        (is (= [{"key" "who" "field" "who"}] (json/read-str (:m row))))
+        (is (nil? (:registered_by_version row)))))))
+
+(deftest payload-limits
+  (with-app [app h]
+    (is (= {"maxPayloadBytes" 40 "warnPayloadBytes" 65536 "maxPayloadBytesOverride" 40 "warnPayloadBytesOverride" nil}
+           (get-in (gql h "super" "mutation { setPayloadLimits(boundedContext: \"wallet\", maxPayloadBytes: 40) { maxPayloadBytes warnPayloadBytes maxPayloadBytesOverride warnPayloadBytesOverride } }")
+                   ["data" "setPayloadLimits"])))
+    (is (= :accepted (:outcome (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1}))))
+    (let [e (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "a-much-longer-wallet-identifier" :amount 1}) nil
+                 (catch clojure.lang.ExceptionInfo e e))]
+      (is (= :payload-too-large (:skilj/error (ex-data e))))
+      (is (= "this command payload is 58 bytes; this bounded context stores at most 40 bytes per payload" (.getMessage e))))
+    (is (= 1 (count (q app "SELECT 1 FROM bc_wallet.commands"))) "nothing of the refused command is written")
+    (gql h "super" "mutation { setPayloadLimits(boundedContext: \"wallet\") { maxPayloadBytes } }")
+    (is (= :accepted (:outcome (skilj/submit! app "wallet" "Deposit" {:wallet_id "a-much-longer-wallet-identifier" :amount 1}))))))
+
+(deftest private-field-grants-and-the-access-trail
+  (with-app [app h]
+    (let [reader (get-in (gql h "super" "mutation { createRole(name: \"Reader\", superadmin: false, externalSubject: \"reader\") { id } }")
+                         ["data" "createRole" "id"])
+          granted (get-in (gql h "admin" (str "mutation { grantPrivateFieldAccessForEvent(boundedContext: \"wallet\", granteeRoleId: \""
+                                              reader "\") { id status grantee { externalSubject } } }"))
+                          ["data" "grantPrivateFieldAccessForEvent"])
+          trail #(mapv (fn [r] [(:event_type_name r) (json/read-str (:payload r))])
+                       (q app "SELECT event_type_name, payload FROM bc_admin.events WHERE event_type_name LIKE 'PrivateField%' ORDER BY sequence"))]
+      (is (= "ACTIVE" (get granted "status")))
+      (is (= [(get granted "id")] (mapv #(get % "id") (get-in (gql h "admin" "{ listPrivateFieldGrants(boundedContext: \"wallet\") { id } }")
+                                                               ["data" "listPrivateFieldGrants"]))))
+      (is (= "REVOKED" (get-in (gql h "admin" (str "mutation { revokePrivateFieldAccess(boundedContext: \"wallet\", grantId: \""
+                                                   (get granted "id") "\") { status } }"))
+                               ["data" "revokePrivateFieldAccess" "status"])))
+      (is (= "private_field_grant_not_active"
+             (get-in (gql h "admin" (str "mutation { revokePrivateFieldAccess(boundedContext: \"wallet\", grantId: \""
+                                         (get granted "id") "\") { status } }"))
+                     ["errors" 0 "extensions" "code"])))
+      (let [[[t1 p1] [t2 p2]] (trail)]
+        (is (= "PrivateFieldAccessGranted" t1))
+        (is (= {"grant_id" (get granted "id") "event_sequence" nil "command_id" nil "field" nil "role_id" reader
+                "bounded_context" "wallet"}
+               (dissoc p1 "actor_role_id")))
+        (is (= "PrivateFieldAccessRevoked" t2))
+        (is (= (get granted "id") (get p2 "grant_id")))))))
+
+(deftest fetches-commands
+  (with-app [app h]
+    (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 10})
+    (skilj/submit! app "wallet" "Withdraw" {:wallet_id "w1" :amount 3})
+    (let [fetch #(get-in (gql h "admin" (str "{ fetchCommands(boundedContext: \"wallet\", commandTypes: " % ") { id payload } }"))
+                         ["data" "fetchCommands"])
+          all (fetch "[]")]
+      (is (= ["{\"amount\":10,\"wallet_id\":\"w1\"}" "{\"amount\":3,\"wallet_id\":\"w1\"}"] (mapv #(get % "payload") all)))
+      (is (= 1 (count (fetch "[\"Withdraw\"]"))))
+      (is (= [(second all)]
+             (get-in (gql h "admin" (str "{ fetchCommands(boundedContext: \"wallet\", commandTypes: [], afterCommandId: \""
+                                         (get (first all) "id") "\") { id payload } }"))
+                     ["data" "fetchCommands"])))
+      (is (= "not a valid RFC3339 timestamp: failed to parse four digit integer as year: invalid digit, expected 0-9 but got y"
+             (get-in (gql h "admin" "{ fetchCommands(boundedContext: \"wallet\", commandTypes: [], after: \"yesterday\") { id } }")
+                     ["errors" 0 "message"]))))))
+
+(deftest deletes-an-archived-bounded-context
+  (with-app [app h]
+    (let [super-id (:id (first (q app "SELECT id FROM roles WHERE external_subject = 'super'")))]
+      (gql h "super" "mutation { addBoundedContext(name: \"scratch\") { name } }")
+      (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" super-id "\", boundedContext: \"scratch\","
+                          " level: ADMIN, canReadSensitive: false) { level } }"))
+      (is (= "bounded_context_not_archived"
+             (get-in (gql h "super" "mutation { deleteBoundedContext(name: \"scratch\") { name } }") ["errors" 0 "extensions" "code"])))
+      (gql h "super" "mutation { archiveBoundedContext(name: \"scratch\") { name } }")
+      (is (= "scratch" (get-in (gql h "super" "mutation { deleteBoundedContext(name: \"scratch\") { name } }")
+                               ["data" "deleteBoundedContext" "name"])))
+      (is (empty? (q app "SELECT 1 FROM bounded_contexts WHERE name = 'scratch'")))
+      (is (empty? (q app "SELECT 1 FROM pg_namespace WHERE nspname = 'bc_scratch'")))
+      (is (= [{"reason" "bounded_context_deleted"}]
+             (mapv #(select-keys (json/read-str (:payload %)) ["reason"])
+                   (q app "SELECT payload FROM bc_admin.events WHERE event_type_name = 'AccessRevoked'")))))))
+
+(deftest command-approval
+  (with-app [app h]
+    (db/execute! (:ds app) ["INSERT INTO bc_wallet.command_approval_policies (command_type_name, approver_role,
+                             deadline_seconds, allow_self_approval) VALUES ('Deposit', 'Super', 3600, false)"])
+    (let [proposed (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 10})
+          id (:proposal-id proposed)
+          super-id (:id (first (q app "SELECT id FROM roles WHERE external_subject = 'super'")))]
+      (is (= :pending-approval (:outcome proposed)))
+      (is (empty? (q app "SELECT 1 FROM bc_wallet.events")) "nothing is decided before approval")
+      (testing "the same key finds the same proposal"
+        (let [a (skilj/submit! app "wallet" "Deposit" {:wallet_id "w2" :amount 1} {:idempotency-key "k"})
+              b (skilj/submit! app "wallet" "Deposit" {:wallet_id "w2" :amount 1} {:idempotency-key "k"})]
+          (is (= (:proposal-id a) (:proposal-id b)))))
+      (is (= "insufficient_approval_role"
+             (get-in (gql h "admin" (str "mutation { approveCommand(boundedContext: \"wallet\", proposalId: \"" id "\") { accepted } }"))
+                     ["errors" 0 "extensions" "code"])))
+      (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" super-id "\", boundedContext: \"wallet\","
+                          " level: ADMIN, canReadSensitive: false) { level } }"))
+      (let [approved (get-in (gql h "super" (str "mutation { approveCommand(boundedContext: \"wallet\", proposalId: \"" id
+                                                 "\") { accepted triggeredEventSequences proposal { status commandId } } }"))
+                             ["data" "approveCommand"])]
+        (is (= true (get approved "accepted")))
+        (is (= [0] (get approved "triggeredEventSequences")))
+        (is (= "APPROVED" (get-in approved ["proposal" "status"])))
+        (is (= (get-in approved ["proposal" "commandId"])
+               (:external_id (first (q app "SELECT external_id FROM bc_wallet.commands"))))))
+      (is (= {:balance 10} (:state (skilj/projection app "wallet" "Balance" "w1"))))
+      (testing "over REST, a trigger becomes a proposal too"
+        (let [t (skilj/create-command-token! app "wallet" "Deposit")
+              r ((skilj/rest-handler app) {:method "POST" :path "/v1/commands/trigger"
+                                           :headers {"authorization" (str "Bearer " (:credential t))
+                                                     "content-type" "application/json"}
+                                           :body "{\"payload\":{\"wallet_id\":\"w3\",\"amount\":2}}"})]
+          (is (= 200 (:status r)))
+          (is (= {"accepted" false "deduplicated" false "pendingApproval" true}
+                 (dissoc (json/read-str (:body r)) "proposalId"))))))))
+
+(deftest subscriptions-over-a-websocket
+  (with-app [app h]
+    (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1})
+    (let [server (skilj/start-rest-server! app {:host "127.0.0.1"})
+          url (str "ws://127.0.0.1:" (:port server) "/graphql")]
+      (try
+        (let [t (ws/run url [[:open "graphql-transport-ws"]
+                             [:send {"type" "connection_init" "payload" {"Authorization" (str "Bearer " (jwt "admin"))}}]
+                             [:recv 1]
+                             [:send {"type" "subscribe" "id" "e"
+                                     "payload" {"query" "subscription { allEvents(boundedContext: \"wallet\", fromSequence: -1) { sequence payload } }"}}]
+                             [:send {"type" "subscribe" "id" "p"
+                                     "payload" {"query" "subscription { projectionUpdates(boundedContext: \"wallet\", name: \"Balance\", key: \"w1\") { ... on wallet_Balance { balance } } }"}}]
+                             [:recv 2]
+                             [:do #(skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 2})]
+                             [:recv 2]
+                             [:send {"type" "complete" "id" "e"}]
+                             [:recv 1]
+                             [:close]])
+              by-id (group-by #(get % "id") (rest t))]
+          (is (= {"type" "connection_ack"} (first t)))
+          (is (= [[0 "{\"amount\":1,\"wallet_id\":\"w1\"}"] [1 "{\"amount\":2,\"wallet_id\":\"w1\"}"]]
+                 (keep #(when-let [e (get-in % ["payload" "data" "allEvents"])] [(get e "sequence") (get e "payload")])
+                       (get by-id "e"))))
+          (is (= [1 3] (keep #(get-in % ["payload" "data" "projectionUpdates" "balance"]) (get by-id "p"))))
+          (is (= {"type" "complete" "id" "e"} (last (get by-id "e")))))
+        (is (= {"data" nil "errors" [{"message" "Subscriptions are not supported on this transport."}]}
+               (gql h "admin" "subscription { allEvents(boundedContext: \"wallet\") { sequence } }")))
+        (finally ((:stop server)))))))

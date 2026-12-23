@@ -12,6 +12,8 @@
             [skilj.projections :as projections]
             [skilj.scheduler]
             [skilj.tokens]
+            [skilj.reads]
+            [skilj.encryption]
             [wallet.core :as wallet]))
 
 (def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
@@ -250,9 +252,9 @@
           (is (= :invalid-payload
                  (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1"})
                                              (catch clojure.lang.ExceptionInfo e e)))))))
-        (testing "an event type with encrypted fields"
-          (q app "UPDATE bc_wallet.event_types SET sensitive_fields =
-                  '[{\"field\":\"amount\",\"subject_key\":\"w\",\"subject_field\":\"wallet_id\"}]'
+        (testing "an event type with private fields"
+          (q app "UPDATE bc_wallet.event_types SET private_fields =
+                  '[{\"field\":\"amount\",\"kind\":\"own\"}]'
                   WHERE name = 'Deposited' RETURNING name")
           (is (= :protected-type
                  (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1})
@@ -1187,3 +1189,313 @@
           (is (= :too-many-items (error-of #(skilj/submit-batch! app "wallet" (repeat 5 {:command-type "Deposit"}))))))
         (is (= {:balance 98} (:state (skilj/projection app "wallet" "Balance" "w1"))))
         (finally (skilj/stop! app))))))
+
+;; --- the REST surface ------------------------------------------------------------
+
+(defn- rest-call [handler method path token body & {:as headers}]
+  (let [r (handler {:method method :path path
+                    :headers (merge (when token {"Authorization" (str "Bearer " (:credential token))})
+                                    {"Content-Type" "application/json"} headers)
+                    :body (when body (json/write-str body))})]
+    (cond-> r (= "application/json" (get-in r [:headers "content-type"])) (update :body json/read-str))))
+
+(deftest the-rest-surface-answers-as-skilj-rest-does
+  (when-db
+    (let [app (start {"sensors" (sensors) "wallet" wallet/context} :background? false)
+          h (skilj/rest-handler app)]
+      (try
+        (let [ext (skilj/create-external-event-token! app "sensors" "Reading")
+              direct (skilj/create-direct-creation-token! app "sensors" "Reading")
+              cmd (skilj/create-command-token! app "wallet" "Deposit")]
+          (testing "external events, with redelivery by watermark and by key"
+            (is (= {:status 201 :body {"sequence" 0 "redelivered" false}}
+                   (select-keys (rest-call h "POST" "/v1/events/external" ext
+                                           {"payload" {"sensor_id" "s1" "value" 1} "sourceContent" "raw"
+                                            "dedupe" {"partitionKey" "p" "sequence" 1}})
+                                [:status :body])))
+            (is (= {"sequence" nil "redelivered" true}
+                   (:body (rest-call h "POST" "/v1/events/external" ext
+                                     {"payload" {"sensor_id" "s1" "value" 1} "sourceContent" "raw"
+                                      "dedupe" {"partitionKey" "p" "sequence" 1}}))))
+            (is (= {"sequence" 1 "redelivered" false}
+                   (:body (rest-call h "POST" "/v1/events/external" ext
+                                     {"payload" {"sensor_id" "s1" "value" 2} "sourceContent" "raw"}
+                                     "Idempotency-Key" "m1"))))
+            (is (= {"sequence" 1 "redelivered" true}
+                   (:body (rest-call h "POST" "/v1/events/external" ext
+                                     {"payload" {"sensor_id" "s1" "value" 2} "sourceContent" "raw"}
+                                     "Idempotency-Key" "m1")))))
+          (testing "a direct event"
+            (is (= {:status 201 :body {"sequence" 2}}
+                   (select-keys (rest-call h "POST" "/v1/events/direct" direct
+                                           {"payload" {"sensor_id" "s1" "value" 3}})
+                                [:status :body]))))
+          (testing "a trigger, its repeat and a dry run"
+            (let [r (rest-call h "POST" "/v1/commands/trigger" cmd {"payload" {"wallet_id" "w1" "amount" 5}}
+                               "Idempotency-Key" "t1")]
+              (is (= 200 (:status r)))
+              (is (= {"accepted" true "triggeredEventSequences" [0] "deduplicated" false}
+                     (dissoc (:body r) "correlationId")))
+              (is (= {"accepted" true "triggeredEventSequences" [0] "deduplicated" true}
+                     (:body (rest-call h "POST" "/v1/commands/trigger" cmd {"payload" {"wallet_id" "w1" "amount" 5}}
+                                       "Idempotency-Key" "t1")))))
+            (is (= {"accepted" true} (:body (rest-call h "POST" "/v1/commands/dry-run" cmd
+                                                       {"payload" {"wallet_id" "w1" "amount" 5}})))))
+          (testing "batches"
+            (is (= [{"accepted" true "triggeredEventSequences" [1] "deduplicated" false}
+                    {"error" {"status" 400 "code" "payload_does_not_match_schema"
+                              "message" "this payload does not validate against its type's registered schema"}}
+                    {"error" {"status" 409 "code" "not_processed"
+                              "message" "not processed: an earlier item of the batch failed"}}]
+                   (->> (rest-call h "POST" "/v1/commands/trigger/batch" cmd
+                                   {"stopAtFirstFailure" true
+                                    "commands" [{"payload" {"wallet_id" "w1" "amount" 1}}
+                                                {"payload" {"wallet_id" "w1"}}
+                                                {"payload" {"wallet_id" "w1" "amount" 1}}]})
+                        :body (#(get % "outcomes"))
+                        (mapv #(-> % (dissoc "correlationId") (update "error" (fn [e] (some-> e (dissoc "hint" "guide"))))
+                                   (->> (remove (comp nil? val)) (into {}))))))))
+          (testing "refusals carry skilj's codes, messages and statuses"
+            (let [code (fn [r] [(:status r) (get-in r [:body "code"])])]
+              (is (= [401 "missing_credential"] (code (rest-call h "POST" "/v1/commands/trigger" nil {"payload" {}}))))
+              (is (= [401 "unrecognised_credential"]
+                     (code (rest-call h "POST" "/v1/commands/trigger" (assoc cmd :credential "a.b") {"payload" {}}))))
+              (is (= [403 "wrong_token_variant"] (code (rest-call h "POST" "/v1/commands/trigger" ext {"payload" {}}))))
+              (is (= [403 "external_creation_not_allowed"]
+                     (code (rest-call h "POST" "/v1/events/external"
+                                      (skilj/create-external-event-token! app "sensors" "Calibrated")
+                                      {"payload" {} "sourceContent" ""}))))
+              (is (= [400 "reserved_idempotency_key_prefix"]
+                     (code (rest-call h "POST" "/v1/commands/trigger" cmd {"payload" {"wallet_id" "w" "amount" 1}}
+                                      "Idempotency-Key" "skilj-approval:x"))))
+              (is (= [400 "batch_too_large"]
+                     (code (rest-call h "POST" "/v1/commands/trigger/batch" cmd
+                                      {"commands" (vec (repeat 101 {"payload" {}}))}))))
+              (skilj/revoke-token! app (:id cmd))
+              (is (= [403 "token_not_active"] (code (rest-call h "POST" "/v1/commands/trigger" cmd {"payload" {}}))))))
+          (testing "malformed requests, as axum answers them"
+            (is (= {:status 422 :body "Failed to deserialize the JSON body into the target type: missing field `sourceContent` at line 1 column 40"}
+                   (select-keys (rest-call h "POST" "/v1/events/external" ext {"payload" {"sensor_id" "s1" "value" 1}})
+                                [:status :body])))
+            (is (= 415 (:status (h {:method "POST" :path "/v1/events/direct"
+                                    :headers {"Authorization" (str "Bearer " (:credential direct))} :body "{}"}))))
+            (is (= 405 (:status (h {:method "GET" :path "/v1/events/direct" :headers {}}))))
+            (is (= 404 (:status (h {:method "POST" :path "/v1/nope" :headers {}}))))))
+        (finally (skilj/stop! app))))))
+
+(deftest the-rest-server-serves-over-http
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)
+          server (skilj/start-rest-server! app {:host "127.0.0.1"})]
+      (try
+        (let [token (skilj/create-command-token! app "wallet" "Deposit")
+              client (java.net.http.HttpClient/newHttpClient)
+              request (-> (java.net.http.HttpRequest/newBuilder
+                           (java.net.URI/create (str "http://127.0.0.1:" (:port server) "/v1/commands/trigger")))
+                          (.header "Authorization" (str "Bearer " (:credential token)))
+                          (.header "Content-Type" "application/json")
+                          (.POST (java.net.http.HttpRequest$BodyPublishers/ofString
+                                  "{\"payload\":{\"wallet_id\":\"w1\",\"amount\":3}}"))
+                          .build)
+              response (.send client request (java.net.http.HttpResponse$BodyHandlers/ofString))]
+          (is (= 200 (.statusCode response)))
+          (is (= true (get (json/read-str (.body response)) "accepted")))
+          (is (= {:balance 3} (:state (skilj/projection app "wallet" "Balance" "w1")))))
+        (finally ((:stop server)) (skilj/stop! app))))))
+
+(deftest event-read-tokens-fetch-consume-and-acknowledge
+  (when-db
+    (let [app (start {"sensors" (assoc-in (sensors) [:event-types 0 :event-read-allowed] true)} :background? false)]
+      (try
+        (let [ext (skilj/create-external-event-token! app "sensors" "Reading")
+              read-token #(-> (skilj/create-event-read-token! app "sensors" "Reading" (or % {}))
+                              (assoc :status :active))
+              ds (:ds app)]
+          (doseq [[s v] [["s1" 1] ["s2" 2] ["s1" 3] ["s2" 4]]]
+            (skilj/submit-external-event! app (:credential ext) (reading s v)))
+          (testing "a fetch, filtered and paged"
+            (let [t (read-token nil)
+                  {:keys [events next-cursor epoch]} (skilj.reads/fetch ds t {:max 2})]
+              (is (= [0 1] (map :sequence events)))
+              (is (= (str "1@" epoch) next-cursor))
+              (is (= [2 3] (map :sequence (:events (skilj.reads/fetch ds t {:after 1 :cursor-epoch epoch})))))
+              (is (= [1 3] (map :sequence (:events (skilj.reads/fetch ds t {:filters [{:field "value" :operator :greater-than
+                                                                                       :value "1.5"}
+                                                                                      {:field "sensor_id" :operator :in
+                                                                                       :value "s2"}]})))))
+              (is (= :epoch-changed (error-of #(skilj.reads/fetch ds t {:epoch "elsewhere"}))))
+              (is (= :invalid-filter (error-of #(skilj.reads/fetch ds t {:filters [{:field "nope" :operator :equals
+                                                                                      :value "x"}]}))))))
+          (testing "a scoped token reads only its owner's events"
+            (is (= [0 2] (map :sequence (:events (skilj.reads/fetch ds (read-token {:scope "s1"}) {}))))))
+          (testing "auto-advance consumes once"
+            (let [t (read-token nil)]
+              (is (= :cursor-ack-mode-mismatch (error-of #(skilj.reads/consume ds t {}))))
+              (is (= [0 1 2 3] (map :sequence (:events (skilj.reads/consume ds t {:mode :auto-advance})))))
+              (is (= [] (:events (skilj.reads/consume ds t {}))))
+              (is (= :not-manual-ack-cursor (error-of #(skilj.reads/acknowledge ds t 3 nil))))))
+          (testing "manual-ack serves again until acknowledged, and claims a batch"
+            (let [t (read-token {:start-from :at-sequence :start-at-sequence 1})]
+              (is (= :no-read-cursor (error-of #(skilj.reads/acknowledge ds t 1 nil))))
+              (is (= [2 3] (map :sequence (:events (skilj.reads/consume ds t {:mode :manual-ack})))))
+              (is (= [] (:events (skilj.reads/consume ds t {}))) "claimed by the first caller")
+              (is (= [2 3] (map :sequence (:events (skilj.reads/consume ds t {:lease (java.time.Duration/ZERO)}))))
+                  "redelivered once the claim lapses")
+              (skilj.reads/acknowledge ds t 2 nil)
+              (is (= :acknowledgement-regresses (error-of #(skilj.reads/acknowledge ds t 1 nil))))
+              (is (= [3] (map :sequence (:events (skilj.reads/consume ds t {})))))))
+          (testing "used tags"
+            (is (= [{:key "sensor" :value "s1"} {:key "sensor" :value "s2"}]
+                   (skilj.reads/search-used-tags ds (read-token nil) "sensor" "" 20)))
+            (is (= [{:key "sensor" :value "s1"}] (skilj.reads/search-used-tags ds (read-token {:scope "s1"}) "sensor" "s" 20)))))
+        (finally (skilj/stop! app))))))
+
+;; --- sensitive fields ------------------------------------------------------------
+
+(def ^:private patient-schema
+  {"type" "object" "properties" {"patient_id" {"type" "string"} "name" {"type" "string"} "ward" {"type" "string"}}
+   "required" ["patient_id" "name"]})
+
+(defn- clinic
+  "Patients whose names are sensitive, encrypted under the patient. Register
+  refuses a patient registered before under the same name - which decide can
+  only tell from the decrypted history."
+  [& {:keys [schedule]}]
+  (let [name-field [{:field "name" :subject-key "patient" :subject-field "patient_id"}]]
+    {:event-types [(cond-> {:name "Registered" :schema patient-schema
+                            :tag-mappings [{:key "patient" :field "patient_id"}]
+                            :sensitive-fields name-field
+                            :external-creation-allowed true}
+                     schedule (assoc :schedule "0 0 * * * *" :missed-occurrence-policy :replay-backlog
+                                     :scheduled-payload (fn [_] {:patient_id "p-sys" :name "Sys Tem"})))]
+     :command-types [{:name "Register" :schema patient-schema
+                      :tag-mappings [{:key "patient" :field "patient_id"}]
+                      :sensitive-fields name-field
+                      :decide (fn [{:keys [patient_id name] :as p} history _]
+                                (if (some #(= name (get-in % [:payload :name])) history)
+                                  (skilj/reject "already_registered" (str patient_id " is registered as that name"))
+                                  (skilj/accept (skilj/event "Registered" p))))}]}))
+
+(defn- key-file [] (str (java.nio.file.Files/createTempDirectory "skilj-keys" (make-array java.nio.file.attribute.FileAttribute 0))
+                        "/master.json"))
+
+(deftest sensitive-fields-are-encrypted-as-skilj-encrypts-them
+  (when-db
+    (let [path (key-file)
+          app (start {"clinic" (clinic)} :background? false :key-provider (skilj.encryption/key-file-provider path))]
+      (try
+        (let [r (skilj/submit! app "clinic" "Register" {:patient_id "p1" :name "Ada Lovelace" :ward "3"})
+              [cmd] (q app "SELECT id, payload FROM bc_clinic.commands")
+              [ev] (q app "SELECT sequence, payload FROM bc_clinic.events")
+              [k] (q app "SELECT id, subject_key, subject_value, status, key_provider, master_key_version, wrapped_key, wrap_nonce
+                          FROM bc_clinic.encryption_keys")]
+          (is (= :accepted (:outcome r)))
+          (testing "stored encrypted, under one key for the patient, wrapped by the key file"
+            (is (= {:subject_key "patient" :subject_value "p1" :status "active" :key_provider "file"
+                    :master_key_version 1 :wrap_nonce nil}
+                   (dissoc k :id :wrapped_key)))
+            (is (= 60 (alength ^bytes (:wrapped_key k))) "nonce, the wrapped 32-byte key and the tag")
+            (doseq [stored [(:payload cmd) (:payload ev)]
+                    :let [p (json/read-str stored)]]
+              (is (= {"patient_id" "p1" "ward" "3"} (dissoc p "name")))
+              (is (not= "Ada Lovelace" (get p "name")))
+              (is (= "Ada Lovelace"
+                     (skilj.encryption/decrypt-leaf
+                      ((:unwrap (skilj.encryption/key-file-provider path)) {:version 1 :ciphertext (:wrapped_key k)})
+                      (get p "name")))))
+            (is (= [{:event_sequence 0 :encryption_key_id (:id k)}]
+                   (q app "SELECT * FROM bc_clinic.event_encryption_keys")))
+            (is (= [{:command_id (:id cmd) :encryption_key_id (:id k)}]
+                   (q app "SELECT * FROM bc_clinic.command_encryption_keys"))))
+          (testing "the event handed back is the stored one; reveal decrypts it"
+            (is (not= "Ada Lovelace" (get-in r [:events 0 :payload :name])))
+            (is (= "Ada Lovelace" (get-in (skilj/reveal app "clinic" (first (skilj/events app "clinic"))) [:payload :name]))))
+          (testing "decide sees the history decrypted; a rejection returns it as stored"
+            (let [again (skilj/submit! app "clinic" "Register" {:patient_id "p1" :name "Ada Lovelace"})]
+              (is (= :rejected (:outcome again)))
+              (is (not= "Ada Lovelace" (get-in again [:matching-events 0 :payload :name]))))
+            (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient_id "p1" :name "Ada King"})))))
+          (testing "another instance on the same key file reads it"
+            (let [other (start {"clinic" (clinic)} :background? false
+                               :key-provider (skilj.encryption/key-file-provider path))]
+              (try
+                (is (= "Ada King" (get-in (skilj/reveal other "clinic" (second (skilj/events other "clinic")))
+                                          [:payload :name])))
+                (finally (skilj/stop! other)))))
+          (testing "forgetting the patient destroys the key"
+            (skilj/forget-subject! app "clinic" "patient" "p1")
+            (is (= [{:status "destroyed" :wrapped_key nil}]
+                   (q app "SELECT status, wrapped_key FROM bc_clinic.encryption_keys")))
+            (is (= :encryption-key-not-active
+                   (error-of #(skilj/reveal app "clinic" (first (skilj/events app "clinic"))))))
+            (is (= :sensitive-history-unavailable
+                   (error-of #(skilj/submit! app "clinic" "Register" {:patient_id "p1" :name "Ada Byron"}))))
+            (is (= :no-encryption-key (error-of #(skilj/forget-subject! app "clinic" "patient" "nobody"))))
+            (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient_id "p2" :name "Grace"})))
+                "another patient gets a key of their own")))
+        (finally (skilj/stop! app))))))
+
+(deftest sensitive-fields-on-every-write-path
+  (when-db
+    (let [app (start {"clinic" (clinic :schedule true)} :background? false
+                     :key-provider (skilj.encryption/in-memory-provider))]
+      (try
+        (testing "an external event: encrypted, its source redacted"
+          (let [t (skilj/create-external-event-token! app "clinic" "Registered")]
+            (skilj/submit-external-event! app (:credential t) {:payload {:patient_id "p9" :name "Eve"}
+                                                               :source-content "{\"name\":\"Eve\"}"})
+            (let [[row] (q app "SELECT payload, origin_source_content FROM bc_clinic.events")]
+              (is (= "[redacted]" (:origin_source_content row)))
+              (is (not= "Eve" (get (json/read-str (:payload row)) "name"))))))
+        (testing "a scheduled event"
+          (db/execute! (:ds app) ["UPDATE bc_clinic.event_types SET schedule_position = '2026-01-01T00:00:00Z'"])
+          (let [[e] (skilj/run-scheduler! app (java.time.Instant/parse "2026-01-01T01:00:30Z"))]
+            (is (not= "Sys Tem" (get-in e [:payload :name])))
+            (is (= "Sys Tem" (get-in (skilj/reveal app "clinic" e) [:payload :name])))))
+        (testing "forgetting erases the subject's parked deliveries, deadlines and proposals"
+          (let [t (skilj/create-external-event-token! app "clinic" "Registered")]
+            (db/execute! (:ds app) ["INSERT INTO bc_clinic.parked_deliveries (id, source, kind, identifier, access_token_id,
+                                     request_json, error, attempt_count, first_failed_at, last_failed_at) VALUES
+                                     ('p9', 's', 'external_event', 'i1', ?, ?::jsonb, 'e', 1, now(), now()),
+                                     ('p8', 's', 'external_event', 'i2', ?, ?::jsonb, 'e', 1, now(), now()),
+                                     ('raw', 's', 'external_event', 'i3', NULL, '{\"payload\":{\"x\":\"p9\"}}', 'e', 1, now(), now())"
+                                    (:id t) (json/write-str {"payload" {"patient_id" "p9" "name" "Eve"}})
+                                    (:id t) (json/write-str {"payload" {"patient_id" "p8" "name" "p9"}})]))
+          (db/execute! (:ds app) ["INSERT INTO bc_clinic.command_proposals (id, command_type_name, payload, metadata_version,
+                                   metadata_client_id, metadata_created_at, status, created_at) VALUES
+                                   ('cp1', 'Register', '{\"patient_id\":\"p9\",\"name\":\"x\"}', 1, 'c', now(), 'pending', now()),
+                                   ('cp2', 'Register', '{\"patient_id\":\"p1\",\"name\":\"p9\"}', 1, 'c', now(), 'pending', now())"])
+          (db/execute! (:ds app) ["INSERT INTO bc_clinic.deadlines (id, schedule_name, fire_at, tags, target_bounded_context,
+                                   target_command_type, payload, status, created_at) VALUES
+                                   ('d1', 's', now(), '[]', 'clinic', 'Register', '{\"patient_id\":\"p9\",\"name\":\"x\"}', 'pending', now())"])
+          (skilj/forget-subject! app "clinic" "patient" "p9")
+          ;; p8's payload mentions p9 only in a field that isn't its subject;
+          ;; a delivery without rules is matched by any mention.
+          (is (= ["p8"] (mapv :id (q app "SELECT id FROM bc_clinic.parked_deliveries ORDER BY id"))))
+          (is (= [["cp1" "forgotten"] ["cp2" "pending"]]
+                 (mapv (juxt :id :status) (q app "SELECT id, status FROM bc_clinic.command_proposals ORDER BY id"))))
+          (is (= [["forgotten" "{}"]] (mapv (juxt :status :payload) (q app "SELECT status, payload FROM bc_clinic.deadlines"))))
+          (is (= "destroyed" (:status (first (q app "SELECT status FROM bc_clinic.encryption_keys WHERE subject_value = 'p9'"))))))
+        (finally (skilj/stop! app))))
+    (testing "without a key provider, a write that needs one is refused"
+      (let [app (start {"clinic" (clinic)} :background? false)]
+        (try
+          (is (= :encryption-master-key-not-configured
+                 (error-of #(skilj/submit! app "clinic" "Register" {:patient_id "p1" :name "Ada"}))))
+          (finally (skilj/stop! app)))))))
+
+(deftest sensitive-field-declarations-are-checked
+  (when-db
+    (let [with-fields (fn [fields & [mappings]]
+                        {:event-types [{:name "Registered" :schema patient-schema
+                                        :tag-mappings (or mappings [{:key "patient" :field "patient_id"}])
+                                        :sensitive-fields fields}]})]
+      (is (= :invalid-sensitive-field
+             (error-of #(start {"clinic" (with-fields [{:field "nope" :subject-key "patient" :subject-field "patient_id"}])}))))
+      (is (= :invalid-sensitive-field
+             (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "nope"}])}))))
+      (is (= :reserved-subject-key
+             (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "secret" :subject-field "patient_id"}])}))))
+      (is (= :sensitive-field-tag-overlap
+             (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "patient_id"}]
+                                                       [{:key "name" :field "name"}])})))))))

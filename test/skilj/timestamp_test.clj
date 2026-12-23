@@ -1,0 +1,67 @@
+;; Expectations captured from jiff 0.2.46 itself with scripts/timestamp-probe.
+(ns skilj.timestamp-test
+  (:require [clojure.test :refer [deftest is]]
+            [skilj.timestamp :as ts]))
+
+(def ^:private cases
+  "[input, the instant's Unix nanoseconds or jiff's error message]"
+  [["2024-01-01T00:00:00Z" 1704067200000000000N]
+   ["2024-01-01T00:00:00.123456789+02:00" 1704060000123456789N]
+   ["2024-01-01t00:00z" 1704067200000000000N]
+   ["2024-01-01 10:20:30,5-05:30" 1704124230500000000N]
+   ["20240101T102030Z" 1704104430000000000N]
+   ["2024-01-01T10Z" 1704103200000000000N]
+   ["2024-06-30T23:59:60Z" 1719791999000000000N]
+   ["+002024-01-01T00:00:00Z" 1704067200000000000N]
+   ["-000000-01-01T00:00:00Z" "year zero must be written without a sign or a positive sign, but not a negative sign"]
+   ["yesterday" "failed to parse four digit integer as year: invalid digit, expected 0-9 but got y"]
+   ["20" "expected four digit year (or leading sign for six digit year), but found end of input"]
+   ["2020-13-01T00:00:00Z" "failed to parse two digit integer as month: parameter 'month' is not in the required range of 1..=12"]
+   ["2021-02-29T00:00:00Z" "parsed date is not valid: parameter 'day' for `2021-02` is invalid, must be in range `1..=28`"]
+   ["2024-01-01" "failed to find time component, which is required for parsing a timestamp"]
+   ["2024-01-01T00:00:00" "failed to find offset component, which is required for parsing a timestamp"]
+   ["2024-01-01X" "parsed value '2024-01-01', but unparsed input \"X\" remains (expected no unparsed input)"]
+   ["2024-01-01T00:00:00Zjunk" "parsed value '2024-01-01T00:00:00Z', but unparsed input \"junk\" remains (expected no unparsed input)"]
+   ["2024-01-01T25:00:00Z" "failed to parse two digit integer as hour: parameter 'hour' is not in the required range of 0..=23"]
+   ["2024-01-01T10:61Z" "failed to parse two digit integer as minute: parameter 'minute' is not in the required range of 0..=59"]
+   ["2024-01-01T10:00:00.Z" "failed to parse fractional seconds in time: found decimal after seconds component, but did not find any digits after decimal"]
+   ["2024-01-01T10:00:00+2" "failed to parse hours in UTC numeric offset: expected two digit hour after sign, but found end of input"]
+   ["2024-01-01T10:00:00+26:00" "failed to parse hours in UTC numeric offset: failed to parse hours (requires a two digit integer): parameter 'time zone offset hours' is not in the required range of -25..=25"]
+   ["2024-01-01T10:00:00+02:7" "failed to parse minutes in UTC numeric offset: expected two digit minute after hours, but found end of input"]
+   ["2024-01-01T10:00:00+02:00:00." "failed to parse fractional seconds in UTC numeric offset: found decimal after seconds component, but did not find any digits after decimal"]
+   ["2024-01-01T10:00:00+02:00:01.5" 1704095998000000000N]
+   ["2024-01-01T10:00:00Z[Europe/Amsterdam]" 1704103200000000000N]
+   ["2024-0101" "failed to parse separator after month: expected `-` separator, but found `0`"]
+   ["202401-01" "failed to parse separator after month: expected no separator since none was found after the year, but found a `-` separator"]
+   ["2024-01-01T1" "expected two digit hour, but found end of input"]
+   ["2024-01-01T10:" "expected two digit minute, but found end of input"]
+   ["2024/01/01" "failed to parse two digit integer as month: invalid digit, expected 0-9 but got /"]
+   ["2024-01-01T10:00:00ü" "parsed value '2024-01-01T10:00:00', but unparsed input \"ü\" remains (expected no unparsed input)"]
+   ["é" "expected four digit year (or leading sign for six digit year), but found end of input"]
+   ["2024-01-01T10:00:00Z[!Europe/Amsterdam]x" "parsed value '2024-01-01T10:00:00Z[!Europe/Amsterdam]', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00+02:00:01.5x" "parsed value '2024-01-01T10:00:00+02:00:01.5', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00+02x" "parsed value '2024-01-01T10:00:00+02', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00-0230x" "parsed value '2024-01-01T10:00:00-02:30', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00+023015x" "parsed value '2024-01-01T10:00:00+02:30:15', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["+012024-01-01T00:00:00Z" "failed to parse six digit integer as year: parameter 'year' is not in the required range of -9999..=9999"]
+   ["-000001-01-01T00:00:00Zx" "parsed value '-000001-01-01T00:00:00Z', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["9999-12-31T23:59:59-10:00" "failed to convert civil datetime to timestamp with offset -10: converting datetime with time zone offset `-10` to timestamp overflowed: parameter 'Unix timestamp seconds' is not in the required range of -377705023201..=253402207200"]
+   ["-009999-01-01T00:00:00+10:00" "failed to convert civil datetime to timestamp with offset +10: converting datetime with time zone offset `+10` to timestamp overflowed: parameter 'Unix timestamp seconds' is not in the required range of -377705023201..=253402207200"]
+   ["2024-01-01T10:00:00+0200" 1704096000000000000N]
+   ["2024-01-01T10:00:00.1000Zx" "parsed value '2024-01-01T10:00:00.1Z', but unparsed input \"x\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00.0000000001Z" "parsed value '2024-01-01T10:00:00', but unparsed input \"1Z\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00\\Z" "parsed value '2024-01-01T10:00:00', but unparsed input \"\\\\Z\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00\tZ" "parsed value '2024-01-01T10:00:00', but unparsed input \"\\tZ\" remains (expected no unparsed input)"]
+   ["2024-01-01T10:00:00Z[a][b=c]" 1704103200000000000N]
+   ["2024-01-01T10:00:00Z[]" "expected ASCII alphabetic byte (or underscore or period) at the start of an RFC 9557 annotation or time zone component name, but found `]` instead"]
+   ["2024-01-01T10:00:00Z[" "expected the start of an RFC 9557 annotation or IANA time zone component name, but found end of input instead"]
+   [" 2024-01-01T10:00:00Z" "failed to parse four digit integer as year: invalid digit, expected 0-9 but got  "]
+   ["2024-02-30T00:00:00Z" "parsed date is not valid: parameter 'day' for `2024-02` is invalid, must be in range `1..=29`"]
+   ["2024-01-00T00:00:00Z" "failed to parse two digit integer as day: parameter 'day' is not in the required range of 1..=31"]])
+
+(deftest parses-as-jiff-does
+  (doseq [[input expected] cases]
+    (if (string? expected)
+      (is (= expected (ts/error input)) input)
+      (let [i (ts/parse input)]
+        (is (= expected (+ (* (bigint (.getEpochSecond i)) 1000000000N) (.getNano i))) input)))))

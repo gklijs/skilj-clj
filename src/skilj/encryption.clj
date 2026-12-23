@@ -1,0 +1,473 @@
+(ns skilj.encryption
+  "Encryption of sensitive fields, as skilj (Rust) does it, so either runtime
+  reads what the other wrote.
+
+  A type declares sensitive fields, each `{:field \"ssn\" :subject-key
+  \"customer\" :subject-field \"customer_id\"}`: the string at `field` is
+  stored encrypted under the data key of its subject - the `subject-key` and
+  the payload's value at `subject-field`. Each subject has one data key, a
+  random AES-256 key provisioned on first use in the bounded context's
+  `encryption_keys` table, stored wrapped by a key provider. Forgetting a
+  subject destroys its key, and with it every value encrypted under it.
+
+  A leaf is stored as base64 of a 12-byte nonce followed by AES-256-GCM of
+  its text (no associated data), the text being the string itself, or the
+  JSON of a value that isn't one. A key provider wraps a data key the same
+  way under its own master key, prefixing the nonce.
+
+  Key providers, the same files Rust reads:
+
+  - `(key-file-provider path)`: a JSON key ring at `path`, created with a
+    first random key when missing - skilj's `KeyFileProvider`. A bounded
+    context assigned a key of its own uses `<stem>-<key>.json` beside it.
+  - `(in-memory-provider bytes)`: a fixed 32-byte key, for tests -
+    skilj's `InMemoryKeyProvider`."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [next.jdbc :as jdbc]
+            [skilj.db :as db]
+            [skilj.json :as json]
+            [skilj.query :as q])
+  (:import (java.nio.charset StandardCharsets)
+           (java.nio.file Files StandardCopyOption)
+           (java.security MessageDigest SecureRandom)
+           (java.util Base64)
+           (javax.crypto Cipher)
+           (javax.crypto.spec GCMParameterSpec SecretKeySpec)))
+
+(defn- fail [error msg & [data]]
+  (throw (ex-info msg (assoc data :skilj/error error))))
+
+;; --- AES-256-GCM -------------------------------------------------------------
+
+(def ^:private random (SecureRandom.))
+
+(defn random-bytes ^bytes [n]
+  (let [b (byte-array n)] (.nextBytes random b) b))
+
+(defn- concat-bytes ^bytes [^bytes a ^bytes b]
+  (let [out (byte-array (+ (alength a) (alength b)))]
+    (System/arraycopy a 0 out 0 (alength a))
+    (System/arraycopy b 0 out (alength a) (alength b))
+    out))
+
+(defn seal
+  "AES-256-GCM of `plaintext` under `key` and the 12-byte `nonce`, no
+  associated data: the ciphertext followed by the 16-byte tag, as ring's
+  `seal_in_place_append_tag` gives it."
+  ^bytes [^bytes key ^bytes nonce ^bytes plaintext]
+  (let [c (Cipher/getInstance "AES/GCM/NoPadding")]
+    (.init c Cipher/ENCRYPT_MODE (SecretKeySpec. key "AES") (GCMParameterSpec. 128 nonce))
+    (.doFinal c plaintext)))
+
+(defn open
+  "The plaintext `sealed` (ciphertext and tag) holds, or throws
+  `:encryption-decrypt-failed`."
+  ^bytes [^bytes key ^bytes nonce ^bytes sealed]
+  (try
+    (let [c (Cipher/getInstance "AES/GCM/NoPadding")]
+      (.init c Cipher/DECRYPT_MODE (SecretKeySpec. key "AES") (GCMParameterSpec. 128 nonce))
+      (.doFinal c sealed))
+    (catch Exception _
+      (fail :encryption-decrypt-failed
+            "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))))
+
+(defn- split-nonce [^bytes combined]
+  (when (< (alength combined) 12)
+    (fail :encryption-decrypt-failed
+          "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
+  [(java.util.Arrays/copyOfRange combined 0 12)
+   (java.util.Arrays/copyOfRange combined 12 (alength combined))])
+
+(defn encrypt-leaf
+  "skilj's `encrypt_leaf`: base64 of nonce, ciphertext and tag."
+  ^String [^bytes data-key ^String plaintext]
+  (let [nonce (random-bytes 12)]
+    (.encodeToString (Base64/getEncoder)
+                     (concat-bytes nonce (seal data-key nonce (.getBytes plaintext StandardCharsets/UTF_8))))))
+
+(defn decrypt-leaf
+  "skilj's `decrypt_leaf`."
+  ^String [^bytes data-key ^String ciphertext]
+  (let [combined (try (.decode (Base64/getDecoder) ciphertext)
+                      (catch Exception _ (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key")))
+        [nonce sealed] (split-nonce combined)]
+    (String. (open data-key nonce sealed) StandardCharsets/UTF_8)))
+
+;; --- key providers -----------------------------------------------------------
+
+(defn- hex [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
+
+(defn- unhex [^String s]
+  (when (and (string? s) (= 64 (count s)) (re-matches #"[0-9a-fA-F]+" s))
+    (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 s)))))
+
+(defn- new-keyring [^bytes first-key]
+  {"versions" [{"version" 1 "key" (hex first-key)}] "min_decryption_version" 1})
+
+(defn- keyring-latest [keyring] (get (last (get keyring "versions")) "version" 0))
+
+(defn- keyring-key [provider keyring version]
+  (when (< version (get keyring "min_decryption_version" 0))
+    (fail :encryption-key-version-retired
+          (str "the master key version " version " this data key is wrapped under is retired")))
+  (let [stored (some #(when (= version (get % "version")) %) (get keyring "versions"))]
+    (when-not (get stored "key")
+      (fail :encryption-key-version-retired
+            (str "the master key version " version " this data key is wrapped under is retired")))
+    (or (unhex (get stored "key"))
+        (fail :encryption-key-provider-refused
+              (str "key provider " provider " refused: version " version " is not a 32-byte hex key")))))
+
+(defn- keyring-wrap [provider keyring ^bytes data-key]
+  (let [version (keyring-latest keyring)
+        key (keyring-key provider keyring version)
+        nonce (random-bytes 12)]
+    {:version version :ciphertext (concat-bytes nonce (seal key nonce data-key))}))
+
+(defn- keyring-unwrap [provider keyring {:keys [version ciphertext]}]
+  (let [[nonce sealed] (split-nonce ciphertext)
+        opened (open (keyring-key provider keyring version) nonce sealed)]
+    (when-not (= 32 (alength ^bytes opened))
+      (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
+    opened))
+
+(defn- valid-key-name! [key]
+  (when-not (and (string? key) (<= 1 (count key) 64) (re-matches #"[A-Za-z0-9_-]+" key))
+    (fail :encryption-key-provider-refused
+          (str "key provider skilj refused: key name " (pr-str key)
+               " must be 1 to 64 ASCII letters, digits, '-' or '_'"))))
+
+(defn in-memory-provider
+  "skilj's `InMemoryKeyProvider` over the 32-byte master key `master-key`
+  (random when omitted). Its name is \"in-memory\"."
+  ([] (in-memory-provider (random-bytes 32)))
+  ([^bytes master-key]
+   (let [rings (atom {"" (new-keyring master-key)})
+         make (fn make [key name]
+                {:name name
+                 :wrap (fn [data-key] (keyring-wrap name (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) data-key))
+                 :unwrap (fn [wrapped] (keyring-unwrap name (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) wrapped))
+                 :key (fn [k] (valid-key-name! k) (make k (str "in-memory:" k)))
+                 :create (fn [] (when-not (@rings key) (swap! rings assoc key (new-keyring (random-bytes 32)))))})]
+     (make "" "in-memory"))))
+
+(defn- read-keyring [name ^java.io.File file]
+  (try (json/read-str (slurp file :encoding "UTF-8"))
+       (catch java.io.FileNotFoundException e
+         (fail :encryption-key-provider-unavailable (str "key provider " name " is unavailable: " (.getPath file) ": "
+                                                          (.getMessage e))))
+       (catch Exception e
+         (fail :encryption-key-provider-refused (str "key provider " name " refused: " (.getPath file)
+                                                     ": not a skilj key file: " (.getMessage e))))))
+
+(defn- write-keyring! [^java.io.File file keyring]
+  (let [dir (.getParentFile (.getAbsoluteFile file))
+        tmp (io/file dir (str (.getName file) ".tmp." (hex (random-bytes 16))))]
+    (.mkdirs dir)
+    ;; serde_json's to_string_pretty: two-space indents.
+    (spit tmp (str "{\n  \"versions\": [\n"
+                   (str/join ",\n" (map (fn [{:strs [version key]}]
+                                          (str "    {\n      \"version\": " version
+                                               (when key (str ",\n      \"key\": \"" key "\""))
+                                               "\n    }"))
+                                        (get keyring "versions")))
+                   "\n  ],\n  \"min_decryption_version\": " (get keyring "min_decryption_version") "\n}")
+          :encoding "UTF-8")
+    (try (Files/setPosixFilePermissions (.toPath tmp) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))
+         (catch Exception _ nil))
+    (Files/move (.toPath tmp) (.toPath file) (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+
+(defn key-file-provider
+  "skilj's `KeyFileProvider` on the key ring at `path` (created with a
+  random first key when missing). Its name is \"file\"; a bounded context's
+  own key `k` is the ring `<stem>-k.json` beside it, named \"file:k\"."
+  [path]
+  (let [make (fn make [^java.io.File file name]
+               {:name name
+                :wrap (fn [data-key] (keyring-wrap name (read-keyring name file) data-key))
+                :unwrap (fn [wrapped] (keyring-unwrap name (read-keyring name file) wrapped))
+                :key (fn [k]
+                       (valid-key-name! k)
+                       (let [stem (str/replace (.getName file) #"\.[^.]*$" "")]
+                         (make (io/file (.getParentFile (.getAbsoluteFile file)) (str stem "-" k ".json"))
+                               (str "file:" k))))
+                :create (fn [] (when-not (.exists file) (write-keyring! file (new-keyring (random-bytes 32)))))})
+        root (make (io/file path) "file")]
+    ((:create root))
+    root))
+
+;; --- the key service ---------------------------------------------------------
+
+(defn key-service
+  "What the engine keeps for a key provider: the provider, every provider
+  named so far (a bounded context's own keys), and a cache of unwrapped data
+  keys."
+  [provider]
+  {:provider provider
+   :providers (atom {(:name provider) provider})
+   :cache (atom {})})
+
+(defn- provider-for [{:keys [provider providers]} key-name]
+  (if key-name
+    (let [p ((:key provider) key-name)]
+      (get (swap! providers #(if (contains? % (:name p)) % (assoc % (:name p) p))) (:name p)))
+    provider))
+
+(defn- register-known-keys! [ks connectable]
+  (doseq [{:keys [key]} (db/query connectable ["SELECT key FROM encryption_master_keys WHERE key IS NOT NULL"])]
+    (provider-for ks key)))
+
+(def ^:private cache-ttl-ms (* 5 60 1000))
+
+(defn- cache-key [provider-name ^bytes ciphertext]
+  (str provider-name ":" (hex (.digest (MessageDigest/getInstance "SHA-256") ciphertext))))
+
+(defn- unwrap-row
+  "The data key of an `encryption_keys` row."
+  [{:keys [providers cache] :as ks} connectable {:keys [key_provider master_key_version wrapped_key wrap_nonce]}]
+  (when (or wrap_nonce (nil? key_provider))
+    (fail :encryption-legacy-master-key-required
+          (str "data keys wrapped before key providers are stored: configure the master key they were "
+               "wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped")))
+  (let [ck (cache-key key_provider wrapped_key)
+        hit (get @cache ck)]
+    (if (and hit (< (- (System/currentTimeMillis) (:at hit)) cache-ttl-ms))
+      (:data-key hit)
+      (let [p (or (get @providers key_provider)
+                  (do (register-known-keys! ks connectable) (get @providers key_provider))
+                  (fail :encryption-key-provider-changed
+                        (str "data keys are wrapped by key provider " key_provider ", but "
+                             (get-in ks [:provider :name]) " is configured: configure the provider, and the key, that wrapped them")))
+            data-key ((:unwrap p) {:version master_key_version :ciphertext wrapped_key})]
+        (swap! cache assoc ck {:data-key data-key :at (System/currentTimeMillis)})
+        data-key))))
+
+(def reserved-subject-key "secret")
+
+(defn- active-key-row [connectable context subject-key subject-value & [lock]]
+  (db/query-one connectable [(str "SELECT id, subject_key, subject_value, wrapped_key, wrap_nonce, key_provider,"
+                                  " master_key_version FROM " (db/schema-ident context) ".encryption_keys"
+                                  " WHERE subject_key = ? AND subject_value = ? AND status = 'active'" lock)
+                             subject-key subject-value]))
+
+(defn- context-key-and-generation [connectable context]
+  (or (db/query-one connectable ["SELECT c.generation::TEXT AS generation, a.key FROM bounded_contexts c
+                                  LEFT JOIN encryption_key_assignments a ON a.bounded_context = c.name
+                                  WHERE c.name = ?" context])
+      (fail :unknown-bounded-context (str "no bounded context " context))))
+
+(defn lock-generation!
+  "Locks the bounded context's row (FOR KEY SHARE) and checks it is still the
+  generation keys were resolved in - skilj's `lock_expected_generation`."
+  [tx context generation]
+  (let [current (:generation (db/query-one tx ["SELECT generation::TEXT AS generation FROM bounded_contexts
+                                                WHERE name = ? FOR KEY SHARE" context]))]
+    (when (not= current generation)
+      (fail :bounded-context-changed (str "bounded context " context " was deleted or recreated meanwhile")))))
+
+(defn generation [connectable context]
+  (:generation (context-key-and-generation connectable context)))
+
+(defn provision!
+  "The data key of the subject, provisioned when it has none - skilj's
+  `provision_encryption_key`: `{:id .. :data-key ..}`. Wrapped under the
+  bounded context's own key when it is assigned one, and stored only while
+  that key is still current and not retired below the wrap's version."
+  [ks ds context subject-key subject-value]
+  (when (= reserved-subject-key subject-key)
+    (fail :reserved-subject-key (str "the subject key " (pr-str subject-key) " is reserved")))
+  (loop [attempt 0]
+    (when (>= attempt 5)
+      (fail :encryption-key-provisioning-failed "the subject's key couldn't be provisioned; try again"))
+    (if-let [row (active-key-row ds context subject-key subject-value)]
+      {:id (:id row) :data-key (unwrap-row ks ds row)}
+      (let [{:keys [generation key]} (context-key-and-generation ds context)
+            provider (provider-for ks key)
+            incarnation (:incarnation (db/query-one ds ["SELECT incarnation::TEXT AS incarnation FROM encryption_master_keys
+                                                         WHERE provider = ?" (:name provider)]))]
+        (if (and key (nil? incarnation))
+          (recur (inc attempt))
+          (let [data-key (random-bytes 32)
+                wrapped ((:wrap provider) data-key)
+                stored (jdbc/with-transaction [tx ds]
+                         (lock-generation! tx context generation)
+                         (let [current-key (:key (db/query-one tx ["SELECT key FROM encryption_key_assignments
+                                                                    WHERE bounded_context = ?" context]))
+                               state (db/query-one tx ["SELECT incarnation::TEXT AS incarnation, retired_below
+                                                        FROM encryption_master_keys WHERE provider = ? FOR SHARE"
+                                                       (:name provider)])
+                               current? (and (= current-key key)
+                                             (cond
+                                               (and incarnation state) (and (= incarnation (:incarnation state))
+                                                                            (<= (:retired_below state) (:version wrapped)))
+                                               state (and (nil? key) (<= (:retired_below state) (:version wrapped)))
+                                               :else (nil? key)))]
+                           (if-not current?
+                             ::stale
+                             (or (db/query-one tx [(str "INSERT INTO " (db/schema-ident context) ".encryption_keys"
+                                                        " (subject_key, subject_value, status, created_at, wrapped_key,"
+                                                        " key_provider, master_key_version)"
+                                                        " VALUES (?, ?, 'active', now(), ?, ?, ?)"
+                                                        " ON CONFLICT (subject_key, subject_value) WHERE status = 'active'"
+                                                        " DO NOTHING RETURNING id")
+                                                   subject-key subject-value (:ciphertext wrapped) (:name provider)
+                                                   (int (:version wrapped))])
+                                 ::lost-race))))]
+            (if (map? stored)
+              (do (swap! (:cache ks) assoc (cache-key (:name provider) (:ciphertext wrapped))
+                         {:data-key data-key :at (System/currentTimeMillis)})
+                  {:id (:id stored) :data-key data-key})
+              (recur (inc attempt)))))))))
+
+(defn active-data-key
+  "The data key of the subject, or nil when it has none (never provisioned,
+  or forgotten)."
+  [ks connectable context subject-key subject-value]
+  (some->> (active-key-row connectable context subject-key subject-value) (unwrap-row ks connectable)))
+
+;; --- sensitive fields --------------------------------------------------------
+
+(defn sensitive-fields
+  "A stored type's sensitive fields (its `sensitive_fields` JSON) as
+  `[{:field :subject-key :subject-field}]`."
+  [sensitive-fields-json]
+  (mapv (fn [{:strs [field subject_key subject_field]}]
+          {:field field :subject-key subject_key :subject-field subject_field})
+        (or (json/read-str sensitive-fields-json) [])))
+
+(defn ->json
+  "Sensitive fields as skilj stores them."
+  [fields]
+  (mapv (fn [{:keys [field subject-key subject-field]}]
+          {"field" field "subject_key" subject-key "subject_field" subject-field})
+        fields))
+
+(defn- field-value [payload field]
+  (let [[outer inner] (str/split field #"\." 2)]
+    (if inner
+      (let [o (get payload outer)] (when (and (map? o) (contains? o inner)) [(get o inner)]))
+      (when (contains? payload outer) [(get payload outer)]))))
+
+(defn- set-field [payload field v]
+  (let [[outer inner] (str/split field #"\." 2)]
+    (if inner (assoc-in payload [outer inner] v) (assoc payload outer v))))
+
+(defn subjects
+  "The subjects the payload's sensitive fields name: `[[subject-key
+  subject-value] ..]`, distinct, in declaration order - skilj's
+  `sensitive_field_subjects`."
+  [fields payload]
+  (vec (distinct (keep (fn [{:keys [subject-key subject-field]}]
+                         (when-let [[v] (field-value payload subject-field)]
+                           (when-let [s (q/scalar->string v)] [subject-key s])))
+                       fields))))
+
+(defn protect
+  "The payload (parsed JSON, string keys) with each sensitive field's value
+  encrypted under its subject's data key - skilj's
+  `try_protect_sensitive_fields`. `keys` maps `[subject-key subject-value]`
+  to `{:id :data-key}`. Returns `{:payload .. :key-ids [..]}`, the ids of the
+  keys used, distinct and in order. A sensitive field present without its
+  subject is `:sensitive-field-without-subject`."
+  [fields payload keys]
+  (reduce (fn [{:keys [payload key-ids] :as acc} {:keys [field subject-key subject-field]}]
+            (if-let [[v] (field-value payload field)]
+              (let [subject (some-> (field-value payload subject-field) first q/scalar->string)
+                    _ (when-not subject
+                        (fail :sensitive-field-without-subject
+                              "a sensitive field is present but its subject field is missing or not a scalar"))
+                    {:keys [id data-key]} (or (get keys [subject-key subject])
+                                              (fail :encryption-key-not-active "this EncryptionKey is not active"))
+                    plaintext (if (string? v) v (json/write-str v))]
+                {:payload (set-field payload field (encrypt-leaf data-key plaintext))
+                 :key-ids (if (some #{id} key-ids) key-ids (conj key-ids id))})
+              acc))
+          {:payload payload :key-ids []}
+          fields))
+
+(defn redact-all
+  "The payload with every sensitive field null - skilj's fallback when it
+  can't encrypt a scheduled event's payload."
+  [fields payload]
+  (reduce (fn [p {:keys [field]}] (if (field-value p field) (set-field p field nil) p)) payload fields))
+
+(defn reveal
+  "The payload (parsed JSON) with each sensitive field decrypted, as
+  `reveal-key` (fn [subject-key subject-value] data-key-or-nil) allows -
+  skilj's `reveal_sensitive_fields`. A field whose key is gone throws
+  `:encryption-key-not-active`."
+  [fields payload reveal-key]
+  (reduce (fn [p {:keys [field subject-key subject-field]}]
+            (let [subject (some-> (field-value p subject-field) first q/scalar->string)
+                  [ct] (field-value p field)]
+              (if (and subject (string? ct))
+                (let [k (or (reveal-key subject-key subject)
+                            (fail :encryption-key-not-active "this EncryptionKey is not active"))]
+                  (set-field p field (decrypt-leaf k ct)))
+                p)))
+          payload fields))
+
+(defn resolve-keys!
+  "The data keys for every subject the payload's sensitive fields name,
+  provisioned as needed: `{[subject-key subject-value] {:id :data-key}}`.
+  Throws `:encryption-master-key-not-configured` when the payload needs one
+  and there is no key provider."
+  [ks ds context fields payload]
+  (let [subs (subjects fields payload)]
+    (when (and (seq subs) (nil? ks))
+      (fail :encryption-master-key-not-configured
+            "sensitive_fields declares a field to encrypt, but no key provider was configured (SkiljBuilder::key_provider)"))
+    (into {} (map (fn [[k v :as s]] [s (provision! ks ds context k v)])) subs)))
+
+(defn decision-history
+  "The events decide sees, each sensitive field decrypted - skilj's
+  `decision_history`. An event whose sensitive history can't be recovered
+  (its subject forgotten, its key unavailable) throws
+  `:sensitive-history-unavailable`, naming the event, not the subject."
+  [ks connectable context fields-of events]
+  (if (every? #(empty? (fields-of (:event-type %))) events)
+    events
+    (let [keys (atom {})]
+      (mapv (fn [{:keys [sequence event-type payload-json] :as e}]
+              (let [fields (fields-of event-type)]
+                (if (empty? fields)
+                  e
+                  (let [unavailable #(fail :sensitive-history-unavailable
+                                           (str "cannot decide this command: sensitive history at event " sequence
+                                                " (" event-type ") is unavailable; the subject may have been forgotten"
+                                                " or its encryption key is unavailable")
+                                           {:sequence sequence :event-type event-type})
+                        payload (json/read-str payload-json)
+                        revealed (try
+                                   (reduce (fn [p {:keys [field subject-key subject-field]}]
+                                             (let [[leaf] (field-value p field)]
+                                               (cond
+                                                 (nil? leaf) p
+                                                 (not (string? leaf)) (unavailable)
+                                                 :else
+                                                 (let [subject (or (some-> (field-value p subject-field) first q/scalar->string)
+                                                                   (unavailable))
+                                                       _ (when (= reserved-subject-key subject-key) (unavailable))
+                                                       k (or (get @keys [subject-key subject])
+                                                             (let [k (when ks (active-data-key ks connectable context subject-key subject))]
+                                                               (swap! keys assoc [subject-key subject] k)
+                                                               k)
+                                                             (unavailable))]
+                                                   (set-field p field (try (decrypt-leaf k leaf)
+                                                                           (catch clojure.lang.ExceptionInfo _ (unavailable))))))))
+                                           payload fields)
+                                   (catch clojure.lang.ExceptionInfo x
+                                     (if (= :sensitive-history-unavailable (:skilj/error (ex-data x))) (throw x) (unavailable))))
+                        text (json/write-str revealed)]
+                    (assoc e :payload-json text :payload (json/read-keywordized text))))))
+            events))))
+
+(defn link-keys!
+  "Records which keys a stored record's fields are encrypted under:
+  `event_encryption_keys` or `command_encryption_keys`."
+  [tx context table column record-id key-ids]
+  (doseq [id key-ids]
+    (db/execute! tx [(str "INSERT INTO " (db/schema-ident context) "." table " (" column ", encryption_key_id)"
+                          " VALUES (?, ?)") record-id id])))
+

@@ -1,0 +1,296 @@
+(ns skilj.graphql.registration
+  "skilj-graphql's type registration: `registerEventType` and
+  `registerCommandType`, with skilj's checks in skilj's order
+  (`register_event_type`/`register_command_type`) and its upserts. Blob
+  fields and blind tag mappings, which skilj-clj doesn't maintain, are
+  refused (`unsupported`); a projection, whose fold lives in code, is
+  registered by declaring it (`registerProjection` is refused likewise)."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [next.jdbc :as jdbc]
+            [skilj.access :as access]
+            [skilj.db :as db]
+            [skilj.graphql :as g]
+            [skilj.graphql.resolvers :as r]
+            [skilj.ids :as ids]
+            [skilj.json :as json]
+            [skilj.registry :as registry]
+            [skilj.schema :as schema]))
+
+(defn- ds [ctx] (get-in ctx [:engine :ds]))
+
+(defn- fail [error] (throw (ex-info (name error) {:skilj/error error})))
+
+(def ^:private reserved-schemas
+  (delay (json/read-str (slurp (io/resource "skilj/reserved_event_types.json") :encoding "UTF-8"))))
+
+;; --- skilj's validators, over a schema's top-level properties ------------------------
+
+(defn- schema-map [text] (try (json/read-str text) (catch Exception _ nil)))
+
+(defn- type-name [t]
+  (cond (string? t) t
+        (sequential? t) (first (filter #(and (string? %) (not= "null" %)) t))))
+
+(defn- classify
+  "skilj's `classify`: `{:scalar type}`, `:list` or nil (`FieldKind::Other`)."
+  [field-schema definitions]
+  (if-let [ref (when (map? field-schema) (get field-schema "$ref"))]
+    (when (string? ref)
+      (some-> (get definitions (last (str/split ref #"/"))) (classify definitions)))
+    (let [t (when (map? field-schema) (type-name (get field-schema "type")))]
+      (cond
+        (#{"string" "integer" "number" "boolean"} t) {:scalar t}
+        (= "array" t) (when (#{"string" "integer" "number" "boolean"}
+                             (type-name (get-in field-schema ["items" "type"])))
+                        :list)))))
+
+(defn- field-kind
+  "skilj's `resolve_field_kind`: the kind of a (possibly dotted) field, nil
+  when it doesn't resolve to a scalar or a list of scalars."
+  [parsed field]
+  (let [properties (get parsed "properties")
+        definitions (let [d (get parsed "definitions")] (when (map? d) d))]
+    (when (map? properties)
+      (let [[outer inner] (str/split field #"\." 2)
+            resolved (if inner
+                       (let [ref (get-in properties [outer "$ref"])]
+                         (when (string? ref)
+                           (get-in definitions [(last (str/split ref #"/")) "properties" inner])))
+                       (get properties field))]
+        (when resolved (classify resolved definitions))))))
+
+(defn- has-properties? [parsed] (map? (get parsed "properties")))
+
+(defn- valid-tag-mappings? [parsed mappings]
+  (or (empty? mappings)
+      (and (has-properties? parsed) (every? #(field-kind parsed (:field %)) mappings))))
+
+(defn- valid-owner-tag-key? [mappings owner]
+  (or (nil? owner) (some #(= owner (:key %)) mappings)))
+
+(defn- valid-sensitive-fields? [parsed fields]
+  (or (empty? fields)
+      (and (has-properties? parsed)
+           (every? (fn [{:keys [field subject-field]}]
+                     (and (= "string" (:scalar (field-kind parsed field)))
+                          (field-kind parsed subject-field)))
+                   fields))))
+
+(defn- valid-capability-name? [s]
+  (boolean (and s (<= 1 (alength (.getBytes ^String s "UTF-8")) 64) (re-matches #"[a-z0-9_-]+" s))))
+
+(defn- valid-private-fields? [parsed fields]
+  (or (empty? fields)
+      (and (has-properties? parsed)
+           (every? (fn [{:keys [field kind capability addressee-field]}]
+                     (and (field-kind parsed field)
+                          (case kind
+                            "own" (and (nil? capability) (nil? addressee-field))
+                            "capability" (and (valid-capability-name? capability) (nil? addressee-field))
+                            "addressed" (and (nil? capability) addressee-field
+                                             (some? (field-kind parsed addressee-field))))))
+                   fields))))
+
+(defn- check-common!
+  "skilj's `valid_schema`: JSON that compiles as a JSON Schema."
+  [{:keys [schema-text parsed]}]
+  (when-not (and parsed (schema/valid-schema? schema-text)) (fail :invalid-schema)))
+
+(defn- check-fields!
+  "The checks register_event_type and register_command_type share, from the
+  tag mappings up to and including the overlaps."
+  [{:keys [parsed tag-mappings owner-tag-key sensitive-fields private-fields blob-fields]}]
+  (when-not (valid-tag-mappings? parsed tag-mappings) (fail :invalid-tag-mapping))
+  (when-not (valid-owner-tag-key? tag-mappings owner-tag-key) (fail :invalid-owner-tag-key))
+  (when-not (valid-sensitive-fields? parsed sensitive-fields) (fail :invalid-sensitive-field))
+  (when (some #(= "secret" (:subject-key %)) sensitive-fields) (fail :subject-key-reserved))
+  (when-not (valid-private-fields? parsed private-fields) (fail :invalid-private-field))
+  (when (seq blob-fields)
+    (throw (g/coded-error "unsupported" "skilj-clj doesn't register blob fields; register this type through skilj (Rust)")))
+  (when (some #(and (not (:blind %)) (some (fn [s] (= (:field s) (:field %))) sensitive-fields)) tag-mappings)
+    (fail :sensitive-field-tag-overlap))
+  (when (or (some #(and (not (:blind %)) (some (fn [p] (= (:field p) (:field %))) private-fields)) tag-mappings)
+            (some #(some (fn [p] (= (:field p) (:field %))) private-fields) sensitive-fields))
+    (fail :private-field-overlap)))
+
+(defn- check-blind! [mappings owner system-triggered?]
+  (let [blind (filter :blind mappings)]
+    (when-not (every? (fn [m] (and (not system-triggered?) (not= owner (:key m))
+                                   (every? #(or (not= (:key %) (:key m)) (:blind %)) mappings)))
+                      blind)
+      (fail :invalid-blind-tag-mapping))
+    (when (seq blind)
+      (throw (g/coded-error "unsupported" "skilj-clj doesn't register blind tag mappings; register this type through skilj (Rust)")))))
+
+(defn- check-evolution! [existing {:keys [schema-text tag-mappings]}]
+  (when existing
+    (when-not (schema/backwards-compatible? (:schema existing) schema-text) (fail :schema-incompatible))
+    (let [old (json/read-str (:tag_mappings existing))]
+      (when-not (every? (fn [m] (some #(= (get m "key") (:key %)) tag-mappings)) old)
+        (fail :tag-mapping-key-dropped))
+      (when-not (every? (fn [m] (every? #(= (boolean (get m "blind")) (boolean (:blind %)))
+                                        (filter #(= (get m "key") (:key %)) tag-mappings)))
+                        old)
+        (fail :blind-tag-mismatch)))))
+
+;; --- arguments ------------------------------------------------------------------------
+
+(defn- declaration
+  "The registration's arguments, as skilj-graphql parses them."
+  [{:strs [schema tagMappings ownerTagKey sensitiveFields privateFields blobFields]}]
+  {:schema-text schema
+   :parsed (let [p (schema-map schema)] (when (map? p) p))
+   :tag-mappings (mapv (fn [{:strs [key field blind]}] {:key key :field field :blind (boolean blind)}) tagMappings)
+   :owner-tag-key ownerTagKey
+   :sensitive-fields (mapv (fn [{:strs [field subjectKey subjectField]}]
+                             {:field field :subject-key subjectKey :subject-field subjectField})
+                           sensitiveFields)
+   :private-fields (mapv (fn [{:strs [field kind capability addresseeField]}]
+                           {:field field :kind (case (str kind) "CAPABILITY" "capability" "ADDRESSED" "addressed" "own")
+                            :capability capability :addressee-field addresseeField})
+                         privateFields)
+   :blob-fields (vec blobFields)})
+
+(defn- stored-json
+  "The declaration's jsonb columns, as skilj serialises them."
+  [{:keys [tag-mappings sensitive-fields private-fields]}]
+  {:tag-mappings (json/write-str (mapv (fn [{:keys [key field blind]}] (cond-> {"key" key "field" field} blind (assoc "blind" true)))
+                                      tag-mappings))
+   :sensitive-fields (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
+                                             {"field" field "subject_key" subject-key "subject_field" subject-field})
+                                           sensitive-fields))
+   :private-fields (json/write-str (mapv (fn [{:keys [field kind capability addressee-field]}]
+                                           {"field" field "kind" kind "capability" capability
+                                            "addressee_field" addressee-field})
+                                         private-fields))})
+
+(defn- registrar!
+  "The caller's unscoped admin grant in an active bounded context."
+  [ctx context]
+  (let [gr (r/admin-grant! ctx context)]
+    (when (:scope gr) (fail :unscoped-admin-required))
+    gr))
+
+(defn- active-context! [ctx context]
+  (let [bc (or (db/query-one (ds ctx) ["SELECT status FROM bounded_contexts WHERE name = ?" context])
+               (throw (r/not-found "BoundedContext" context)))]
+    bc))
+
+(defn- notify-registration-changed! [ctx]
+  (try (db/execute! (ds ctx) ["SELECT pg_notify('skilj_registration_changed', '')"]) (catch Exception _ nil)))
+
+;; --- registerEventType ----------------------------------------------------------------
+
+(def ^:private policies {"SKIP" "skip" "FIRE_ONCE" "fire_once" "REPLAY_BACKLOG" "replay_backlog"})
+
+(r/resolve! "registerEventType"
+  (fn [ctx {:strs [boundedContext name externalCreationAllowed directCreationAllowed systemTriggeredAllowed
+                   eventReadAllowed systemTriggeredSchedule missedOccurrencePolicy] :as args} _]
+    (registrar! ctx boundedContext)
+    (let [d (declaration args)
+          bc (active-context! ctx boundedContext)
+          s (db/schema-ident boundedContext)
+          existing (db/query-one (ds ctx) [(str "SELECT schema, schema_version, tag_mappings::text AS tag_mappings,"
+                                                " system_triggered_allowed FROM " s ".event_types WHERE name = ?") name])
+          policy (some-> missedOccurrencePolicy str policies)]
+      (when (not= "active" (:status bc)) (fail :bounded-context-archived))
+      (check-common! d)
+      (when-let [reserved (get @reserved-schemas name)]
+        (when (not= reserved (:parsed d)) (fail :reserved-event-type-name)))
+      (check-fields! d)
+      (when (and systemTriggeredAllowed (or (nil? systemTriggeredSchedule) (nil? policy)))
+        (fail :missing-schedule-or-policy))
+      (check-blind! (:tag-mappings d) (:owner-tag-key d) systemTriggeredAllowed)
+      (check-evolution! existing d)
+      (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
+            newly-scheduled (and systemTriggeredAllowed (not (:system_triggered_allowed existing)))
+            version (cond (nil? existing) 1
+                          (= (:schema existing) (:schema-text d)) (:schema_version existing)
+                          :else (inc (:schema_version existing)))]
+        (jdbc/with-transaction [tx (ds ctx)]
+          (let [previous (:tag_mappings (db/query-one tx [(str "SELECT tag_mappings::text AS tag_mappings FROM " s
+                                                               ".event_types WHERE name = ? FOR UPDATE") name]))]
+            (db/execute! tx [(str "INSERT INTO " s ".event_types (name, schema, schema_version, tag_mappings,"
+                                  " owner_tag_key, sensitive_fields, external_creation_allowed, direct_creation_allowed,"
+                                  " system_triggered_allowed, system_triggered_schedule, missed_occurrence_policy,"
+                                  " schedule_position, last_fired_at, event_read_allowed, private_fields, blob_fields)"
+                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?,?,?,?,?,NULL,?,?::jsonb,'[]'::jsonb)"
+                                  " ON CONFLICT (name) DO UPDATE SET schema = EXCLUDED.schema,"
+                                  " schema_version = EXCLUDED.schema_version, tag_mappings = EXCLUDED.tag_mappings,"
+                                  " owner_tag_key = EXCLUDED.owner_tag_key, sensitive_fields = EXCLUDED.sensitive_fields,"
+                                  " external_creation_allowed = EXCLUDED.external_creation_allowed,"
+                                  " direct_creation_allowed = EXCLUDED.direct_creation_allowed,"
+                                  " system_triggered_allowed = EXCLUDED.system_triggered_allowed,"
+                                  " system_triggered_schedule = EXCLUDED.system_triggered_schedule,"
+                                  " missed_occurrence_policy = EXCLUDED.missed_occurrence_policy,"
+                                  " schedule_position = CASE WHEN EXCLUDED.system_triggered_allowed"
+                                  " AND NOT " s ".event_types.system_triggered_allowed THEN EXCLUDED.schedule_position"
+                                  " ELSE " s ".event_types.schedule_position END,"
+                                  " event_read_allowed = EXCLUDED.event_read_allowed,"
+                                  " private_fields = EXCLUDED.private_fields, blob_fields = EXCLUDED.blob_fields")
+                             name (:schema-text d) version tag-mappings (:owner-tag-key d) sensitive-fields
+                             (boolean externalCreationAllowed) (boolean directCreationAllowed)
+                             (boolean systemTriggeredAllowed) systemTriggeredSchedule policy
+                             (when newly-scheduled (ids/now)) (boolean eventReadAllowed) private-fields])
+            (registry/rederive-tags! tx boundedContext "event_types" name (some-> previous json/read-str)
+                                     (json/read-str tag-mappings) tag-mappings))))
+      (notify-registration-changed! ctx)
+      (r/event-type-object (r/event-type-row (ds ctx) boundedContext name)))))
+
+;; --- registerCommandType --------------------------------------------------------------
+
+(r/resolve! "registerCommandType"
+  (fn [ctx {:strs [boundedContext name restTriggerAllowed requiresApproval approvalRole approvalDeadlineSeconds
+                   approvalAllowsSelfApproval] :as args} _]
+    (registrar! ctx boundedContext)
+    (let [d (declaration args)
+          bc (active-context! ctx boundedContext)
+          s (db/schema-ident boundedContext)
+          existing (db/query-one (ds ctx) [(str "SELECT schema, schema_version, tag_mappings::text AS tag_mappings FROM "
+                                                s ".command_types WHERE name = ?") name])]
+      (when (not= "active" (:status bc)) (fail :bounded-context-archived))
+      (check-common! d)
+      (check-fields! d)
+      (check-blind! (:tag-mappings d) (:owner-tag-key d) false)
+      (check-evolution! existing d)
+      (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
+            version (cond (nil? existing) 1
+                          (= (:schema existing) (:schema-text d)) (:schema_version existing)
+                          :else (inc (:schema_version existing)))]
+        (jdbc/with-transaction [tx (ds ctx)]
+          (let [previous (:tag_mappings (db/query-one tx [(str "SELECT tag_mappings::text AS tag_mappings FROM " s
+                                                               ".command_types WHERE name = ? FOR UPDATE") name]))]
+            (db/execute! tx [(str "INSERT INTO " s ".command_types (name, schema, schema_version, tag_mappings,"
+                                  " owner_tag_key, sensitive_fields, rest_trigger_allowed, private_fields, blob_fields)"
+                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?::jsonb,'[]'::jsonb)"
+                                  " ON CONFLICT (name) DO UPDATE SET schema = EXCLUDED.schema,"
+                                  " schema_version = EXCLUDED.schema_version, tag_mappings = EXCLUDED.tag_mappings,"
+                                  " owner_tag_key = EXCLUDED.owner_tag_key, sensitive_fields = EXCLUDED.sensitive_fields,"
+                                  " rest_trigger_allowed = EXCLUDED.rest_trigger_allowed,"
+                                  " private_fields = EXCLUDED.private_fields, blob_fields = EXCLUDED.blob_fields")
+                             name (:schema-text d) version tag-mappings (:owner-tag-key d) sensitive-fields
+                             (boolean restTriggerAllowed) private-fields])
+            (registry/rederive-tags! tx boundedContext "command_types" name (some-> previous json/read-str)
+                                     (json/read-str tag-mappings) tag-mappings)))
+        (notify-registration-changed! ctx)
+        (case requiresApproval
+          true (do (when (and approvalDeadlineSeconds (<= approvalDeadlineSeconds 0))
+                     (fail :invalid-approval-policy))
+                   (db/execute! (ds ctx) [(str "INSERT INTO " s ".command_approval_policies (command_type_name,"
+                                               " approver_role, deadline_seconds, allow_self_approval) VALUES (?,?,?,?)"
+                                               " ON CONFLICT (command_type_name) DO UPDATE SET"
+                                               " approver_role = EXCLUDED.approver_role,"
+                                               " deadline_seconds = EXCLUDED.deadline_seconds,"
+                                               " allow_self_approval = EXCLUDED.allow_self_approval")
+                                          name approvalRole approvalDeadlineSeconds (boolean approvalAllowsSelfApproval)]))
+          false (db/execute! (ds ctx) [(str "DELETE FROM " s ".command_approval_policies WHERE command_type_name = ?") name])
+          nil))
+      (r/command-type-object ctx boundedContext (r/command-type-row (ds ctx) boundedContext name)))))
+
+(r/resolve! "registerProjection"
+  (fn [ctx {:strs [boundedContext]} _]
+    (registrar! ctx boundedContext)
+    (throw (g/coded-error "unsupported"
+                          (str "skilj-clj registers a projection from its declaration, where its fold lives;"
+                               " declare it in the application's bounded context")))))

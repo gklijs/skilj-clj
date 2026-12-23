@@ -15,7 +15,8 @@
             [skilj.json :as json]
             [skilj.projections :as projections]
             [skilj.query :as q]
-            [skilj.schema :as schema]))
+            [skilj.schema :as schema]
+            [skilj.scoping-tags :as scoping]))
 
 (defn- json-array [s] (or (json/read-str s) []))
 
@@ -25,15 +26,54 @@
    private_fields::text AS private_fields, blob_fields::text AS blob_fields")
 
 (defn protections
-  "What a stored type declares that this port can't honour: encrypted
-  (sensitive), private and blob fields, and blind tags. A command or event of
-  such a type is only written by skilj (Rust)."
+  "What a stored type declares that this port can't honour: private and blob
+  fields, and blind tags. A command or event of such a type is only written
+  by skilj (Rust). (Sensitive fields it encrypts, as skilj does.)"
   [row]
   (cond-> []
-    (seq (json-array (:sensitive_fields row))) (conj :sensitive-fields)
     (seq (json-array (:private_fields row))) (conj :private-fields)
     (seq (json-array (:blob_fields row))) (conj :blob-fields)
     (some #(get % "blind") (json-array (:tag_mappings row))) (conj :blind-tags)))
+
+(defn- check-sensitive-fields!
+  "skilj's checks on a declaration's sensitive fields: each a string field
+  of the schema with a subject field it declares too (`valid_sensitive_fields`),
+  none under the reserved subject key, and none also mapped as a plain tag."
+  [kind {:keys [name schema tag-mappings sensitive-fields]}]
+  (let [refuse (fn [error msg] (throw (ex-info (str kind " " name " " msg) {:skilj/error error :name name})))
+        parsed (json/read-str (schema/schema-text schema))
+        properties (get parsed "properties")
+        definitions (get parsed "definitions")
+        resolve (fn [field]
+                  (if-let [[_ outer inner] (re-matches #"([^.]*)\.(.*)" field)]
+                    (let [ref (get-in properties [outer "$ref"])]
+                      (when (string? ref) (get-in definitions [(last (str/split ref #"/")) "properties" inner])))
+                    (get properties field)))
+        scalar-type (fn [field-schema]
+                      (loop [sch field-schema depth 0]
+                        (when (and (map? sch) (< depth 8))
+                          (if-let [ref (get sch "$ref")]
+                            (recur (get definitions (last (str/split ref #"/"))) (inc depth))
+                            (let [t (get sch "type")
+                                  t (if (sequential? t) (first (remove #{"null"} t)) t)]
+                              (cond (#{"string" "integer" "number" "boolean"} t) t
+                                    (and (= "array" t)
+                                         (#{"string" "integer" "number" "boolean"}
+                                          (let [it (get-in sch ["items" "type"])] (if (sequential? it) (first (remove #{"null"} it)) it))))
+                                    "list"))))))]
+    (doseq [{:keys [field subject-key subject-field] :as f} sensitive-fields]
+      (when-not (and (string? field) (string? subject-key) (string? subject-field))
+        (refuse :invalid-sensitive-field (str "has a sensitive field without :field, :subject-key and :subject-field: " (pr-str f))))
+      (when-not (and (map? properties)
+                     (= "string" (some-> (resolve field) scalar-type))
+                     (some-> (resolve subject-field) scalar-type))
+        (refuse :invalid-sensitive-field
+                (str "declares sensitive field " field " (subject " subject-field
+                     "), which isn't a string field of its schema with a subject field the schema declares")))
+      (when (= "secret" subject-key)
+        (refuse :reserved-subject-key "uses the reserved subject key \"secret\""))
+      (when (some #(= field (:field %)) tag-mappings)
+        (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))))
 
 (defn- check-definition! [kind {:keys [name schema tag-mappings]}]
   (when-not (and (string? name) (seq name))
@@ -97,6 +137,16 @@
        (let [stored-keys (set (map #(get % "key") (json-array (:tag_mappings row))))]
          (every? stored-keys (map #(get % "key") mappings)))))
 
+(defn rederive-tags!
+  "After a registration of an event or command type wrote its tag mappings
+  (`previous` nil for a new type): skilj's re-derivation of the scoping tags
+  of its pending proposals and parked deliveries."
+  [tx context table name previous mappings mappings-text]
+  (when (scoping/needs-rederive? previous mappings)
+    (if (= "event_types" table)
+      (scoping/rederive-event-type! tx context name mappings-text)
+      (scoping/rederive-command-type! tx context name mappings-text))))
+
 (defn- register-type!
   "Upserts an event or command type. Its schema version is 1 when it is
   created and goes up by one whenever its schema changes, as skilj keeps it.
@@ -105,10 +155,14 @@
   [tx context table kind {:keys [name schema tag-mappings owner-tag-key] :as definition}
    extra app-version]
   (check-definition! kind definition)
+  (check-sensitive-fields! kind definition)
   (let [table-name (str (db/schema-ident context) "." table)
         schema-text (schema/schema-text schema)
         mappings-text (json/write-str (mapv q/mapping->json tag-mappings))
         mappings (json/read-str mappings-text)
+        sensitive-text (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
+                                               {"field" field "subject_key" subject-key "subject_field" subject-field})
+                                             (:sensitive-fields definition)))
         extra (sort-by key extra)
         row (db/query-one tx [(str "SELECT " type-columns
                                    (apply str (map #(str ", " (key %)) extra))
@@ -116,12 +170,13 @@
     (cond
       (nil? row)
       (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
-                                      " tag_mappings, owner_tag_key, registered_by_version"
+                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields"
                                       (apply str (map #(str ", " (key %)) extra))
-                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?"
+                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb"
                                       (apply str (repeat (count extra) ", ?")) ")")
-                                 name schema-text mappings-text owner-tag-key app-version]
+                                 name schema-text mappings-text owner-tag-key app-version sensitive-text]
                                 (map val extra)))
+          (rederive-tags! tx context table name nil mappings mappings-text)
           true)
 
       (skip-for-version? row app-version table name) false
@@ -129,6 +184,7 @@
       (and (= schema-text (:schema row))
            (= mappings (json/read-str (:tag_mappings row)))
            (= owner-tag-key (:owner_tag_key row))
+           (= (json/read-str sensitive-text) (json-array (:sensitive_fields row)))
            (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
            (or (nil? app-version) (= app-version (:registered_by_version row))))
       false
@@ -144,12 +200,14 @@
             (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
                                       " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
                                       " tag_mappings = ?::jsonb, owner_tag_key = ?,"
-                                      " registered_by_version = COALESCE(?, registered_by_version)"
+                                      " registered_by_version = COALESCE(?, registered_by_version),"
+                                      " sensitive_fields = ?::jsonb"
                                       (apply str (map #(str ", " (key %) " = ?") extra))
                                       " WHERE name = ?")
-                                 schema-text schema-text mappings-text owner-tag-key app-version]
+                                 schema-text schema-text mappings-text owner-tag-key app-version sensitive-text]
                                 (into (map val extra))
                                 (conj name)))
+            (rederive-tags! tx context table name (json-array (:tag_mappings row)) mappings mappings-text)
             true)))))
 
 (def missed-occurrence-policies

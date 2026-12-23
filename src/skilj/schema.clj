@@ -2,7 +2,7 @@
   "Payload validation against a registered type's JSON Schema (draft 2020-12,
   what skilj registers), as skilj checks every payload it writes."
   (:require [skilj.json :as json])
-  (:import (com.networknt.schema InputFormat JsonSchema JsonSchemaFactory
+  (:import (com.networknt.schema InputFormat JsonSchema JsonSchemaFactory SchemaLocation
                                  SpecVersion$VersionFlag ValidationMessage)))
 
 (def ^:private factory (JsonSchemaFactory/getInstance SpecVersion$VersionFlag/V202012))
@@ -26,9 +26,43 @@
   (mapv #(.getMessage ^ValidationMessage %)
         (.validate (compile-schema schema-text) payload-json InputFormat/JSON)))
 
-(defn valid-schema? [schema]
-  (try (compile-schema (schema-text schema)) true
-       (catch Exception _ false)))
+(def ^:private meta-schemas
+  "The drafts skilj's `jsonschema` crate knows, by `$schema` (with and
+  without the trailing `#`), as [version meta-schema location]."
+  (into {}
+        (mapcat (fn [[uri flag]] [[uri [flag uri]] [(str uri "#") [flag uri]]]))
+        {"https://json-schema.org/draft/2020-12/schema" SpecVersion$VersionFlag/V202012
+         "https://json-schema.org/draft/2019-09/schema" SpecVersion$VersionFlag/V201909
+         "http://json-schema.org/draft-07/schema" SpecVersion$VersionFlag/V7
+         "http://json-schema.org/draft-06/schema" SpecVersion$VersionFlag/V6
+         "http://json-schema.org/draft-04/schema" SpecVersion$VersionFlag/V4}))
+
+(def ^:private meta-validators (atom {}))
+
+(defn- meta-validator ^JsonSchema [[flag uri]]
+  (or (get @meta-validators uri)
+      (let [v (.getSchema (JsonSchemaFactory/getInstance flag) (SchemaLocation/of uri))]
+        (swap! meta-validators assoc uri v)
+        v)))
+
+(defn valid-schema?
+  "skilj's `valid_schema`: JSON that `jsonschema::validator_for` accepts -
+  an object or boolean valid against the meta-schema of the draft its
+  `$schema` names (2020-12 when it names none)."
+  [schema]
+  (let [text (schema-text schema)
+        parsed (try (json/read-str text) (catch Exception _ ::invalid))]
+    (cond
+      (boolean? parsed) true
+      (not (map? parsed)) false
+      :else (let [declared (get parsed "$schema")
+                  meta (if (nil? declared)
+                         (meta-schemas "https://json-schema.org/draft/2020-12/schema")
+                         (meta-schemas declared))]
+              (boolean
+               (and meta
+                    (empty? (.validate (meta-validator meta) text InputFormat/JSON))
+                    (try (compile-schema text) true (catch Exception _ false))))))))
 
 ;; --- backwards compatibility --------------------------------------------------
 

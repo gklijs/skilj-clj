@@ -13,16 +13,22 @@
     (skilj/submit! app \"wallet\" \"Withdraw\" {:wallet_id \"w1\" :amount 10})
 
   See README.md for defining a bounded context."
-  (:require [skilj.adapters :as adapters]
+  (:require [skilj.access :as access]
+            [skilj.adapters :as adapters]
             [skilj.commands :as commands]
             [skilj.context :as context]
             [skilj.db :as db]
+            [skilj.encryption :as enc]
+            [skilj.erasure :as erasure]
+            [skilj.payload-limits :as pl]
             [skilj.events :as events]
             [skilj.ids :as ids]
+            [skilj.json :as json]
             [skilj.migrate :as migrate]
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.registry :as registry]
+            [skilj.rest :as rest]
             [skilj.scheduler :as scheduler]
             [skilj.tokens :as tokens]
             [skilj.worker :as worker]))
@@ -50,11 +56,25 @@
     :background?                  run the worker (default true)
     :poll-interval-ms             worker poll interval (default 1000)
     :scheduler-interval-ms        how often the worker raises scheduled event types (default 1000)
-    :max-items-per-batch          the most items one batch call takes (default 100)"
+    :max-items-per-batch          the most items one batch call takes (default 100)
+    :max-events-per-read          the most events one read over REST serves (default 1000)
+    :read-cursor-checkout-lease   how long a manual-ack read cursor's served batch stays claimed,
+                                  a java.time.Duration (default 5 minutes)
+    :key-provider                 encrypts sensitive fields: (skilj.encryption/key-file-provider path),
+                                  the key file skilj (Rust) instances on the database use too
+    :identity-provider            enables the GraphQL surface: {:jwks-url :issuer :audiences [..]
+                                  :algorithm :rs256}, the identity provider whose JWTs name callers
+                                  (see skilj.access/identity-provider)
+    :max-payload-bytes            the largest payload stored, in bytes (default 256 KiB); a bounded
+                                  context's own limit, set through skilj's setPayloadLimits, wins
+    :warn-payload-bytes           payloads larger than this are logged (default 64 KiB, when below
+                                  the maximum; nil never logs)"
   [{:keys [database-url datasource contexts client-id application-version background?
-           poll-interval-ms scheduler-interval-ms max-items-per-batch]
+           poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
+           read-cursor-checkout-lease key-provider identity-provider]
     :or {client-id "skilj-clj" background? true poll-interval-ms 1000
-         scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}}]
+         scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}
+    :as options}]
   (let [ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
                                               {:skilj/error :invalid-config}))))]
@@ -64,6 +84,7 @@
         (context/ensure-context! ds name)
         (registry/register-context! ds name definition application-version))
       (migrate/record-schema-level! ds)
+      (when identity-provider (access/ensure-admin! ds))
       (let [subscriptions (atom {})
             engine {:ds ds
                     :owns-datasource? (nil? datasource)
@@ -71,10 +92,17 @@
                     :instance-id (ids/token-id)
                     :contexts contexts
                     :max-items-per-batch max-items-per-batch
+                    :key-service (some-> key-provider enc/key-service)
+                    :payload-limits (pl/base options)
+                    :identity-provider (some-> identity-provider access/identity-provider)
+                    :bootstrap (atom (when identity-provider (access/bootstrap-secret ds)))
+                    :max-events-per-read (max 1 (or max-events-per-read 1000))
+                    :read-cursor-checkout-lease (or read-cursor-checkout-lease (java.time.Duration/ofMinutes 5))
                     :subscriptions subscriptions}]
         (assoc engine :stop-worker
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
+                                 :key-service (:key-service engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
                                  :instance-id (:instance-id engine)}))))
@@ -84,8 +112,10 @@
 
 (defn stop!
   "Stops the worker and closes the pool start! opened."
-  [{:keys [stop-worker ds owns-datasource?]}]
+  [{:keys [stop-worker ds owns-datasource?] :as engine}]
   (when stop-worker (stop-worker))
+  (when-let [stop-subscriptions (resolve 'skilj.graphql.subscriptions/stop!)]
+    (stop-subscriptions engine))
   (when owns-datasource? (db/close-datasource ds)))
 
 (defn- context-def [engine context]
@@ -98,8 +128,10 @@
   `:correlation-id`, `:causation-id`, `:client-id`.
 
   Returns `{:outcome :accepted :command .. :events [..]}`,
-  `{:outcome :rejected :kind .. :reason .. :matching-events [..]}` or
-  `{:outcome :deduplicated :sequences [..]}`; throws ex-info with a
+  `{:outcome :rejected :kind .. :reason .. :matching-events [..]}`,
+  `{:outcome :deduplicated :sequences [..]}` or, for a type with an approval
+  policy, `{:outcome :pending-approval :proposal-id ..}` (an admin approves
+  it over GraphQL, where it is decided); throws ex-info with a
   `:skilj/error` key for anything that isn't a decision (invalid payload,
   unregistered type, ...)."
   ([engine context command-type payload] (submit! engine context command-type payload {}))
@@ -111,6 +143,7 @@
      (commands/submit! (:ds engine) context command-type payload definition
                        (merge {:client-id (:client-id engine)
                                :instance-id (:instance-id engine)
+                               :key-service (:key-service engine) :payload-limits (:payload-limits engine)
                                :sync-projections (by-name (filter :sync projs))}
                               opts)))))
 
@@ -126,8 +159,9 @@
   :kind .. :reason ..}`, either way with the `:matching-events` it decided
   from (the last 1000). Throws as `submit!` does for what isn't a decision."
   [engine context command-type payload]
-  (commands/dry-run (:ds engine) context command-type payload
-                    (command-definition engine context command-type) {}))
+  (dissoc (commands/dry-run (:ds engine) context command-type payload
+                            (command-definition engine context command-type) {:key-service (:key-service engine)})
+          :all-matching-events))
 
 (defn submit-batch!
   "Submits several commands in order - skilj's SubmitCommandBatch. Each item
@@ -164,6 +198,7 @@
                               {:client-id (:id token)
                                :instance-id (:instance-id engine)
                                :sync-projections (by-name (filter :sync projs))
+                               :key-service (:key-service engine) :payload-limits (:payload-limits engine)
                                :authorise (adapters/owner-scope-check token)})))))
 
 (defn trigger-batch!
@@ -185,7 +220,8 @@
   [engine credential payload]
   (let [[token context definition] (trigger-target engine credential)]
     (select-keys (commands/dry-run (:ds engine) context (:command-type token) payload definition
-                                   {:authorise (adapters/owner-scope-check token)})
+                                   {:authorise (adapters/owner-scope-check token)
+                                    :key-service (:key-service engine) :payload-limits (:payload-limits engine)})
                  [:accepted :kind :reason])))
 
 (defn events
@@ -229,7 +265,7 @@
   ([engine] (run-scheduler! engine (java.time.Instant/now)))
   ([engine now]
    (scheduler/tick! (:ds engine) (:contexts engine) now
-                    {:instance-id (:instance-id engine) :throw? true})))
+                    {:instance-id (:instance-id engine) :throw? true :key-service (:key-service engine) :payload-limits (:payload-limits engine)})))
 
 (defn projection-rebuilds
   "The projection's rebuilds: `{:pending .. :building ..}`, each nil or
@@ -294,6 +330,7 @@
 (defn- adapter-opts [engine credential]
   (let [context (:bounded-context (tokens/authenticate (:ds engine) credential))]
     {:instance-id (:instance-id engine)
+     :key-service (:key-service engine) :payload-limits (:payload-limits engine)
      :max-items-per-batch (:max-items-per-batch engine)
      :sync-projections (by-name (filter :sync (get-in engine [:contexts context :projections])))}))
 
@@ -365,3 +402,45 @@
                           (long from)))]
      (swap! (:subscriptions engine) assoc id {:context context :handler handler :position position})
      (fn [] (swap! (:subscriptions engine) dissoc id)))))
+
+(defn rest-handler
+  "skilj's REST surface (the routes under `/v1` skilj-rest serves) for this
+  engine, as a function from a request map `{:method :path :query :headers
+  :body}` to a response map `{:status :headers :body}` - mount it in any web
+  server. See `skilj.rest`."
+  [engine]
+  (rest/handler engine))
+
+(defn start-rest-server!
+  "Serves the REST surface on http-kit - and, with an identity provider,
+  GraphQL on `/graphql`: queries and mutations over `POST`, subscriptions
+  over a WebSocket. `opts`: `:port` (0, the default, picks a free one),
+  `:host`, `:threads`. Returns `{:port .. :stop (fn [])}`."
+  ([engine] (start-rest-server! engine {}))
+  ([engine opts] (rest/start-server! engine opts)))
+
+(defn forget-subject!
+  "Forgets a subject - skilj's ForgetSubject: destroys the data key its
+  sensitive fields are encrypted under, so no instance can read them again,
+  after erasing its unencrypted copies (parked deliveries naming it are
+  deleted, pending deadlines and command proposals forgotten, its blobs
+  deleted; see `skilj.erasure`). Throws `:no-encryption-key` when it has
+  none, and `:unsupported` while the context has blind tags erased with
+  subjects of its key. In-process, so without access checks."
+  [engine context subject-key subject-value]
+  (erasure/forget! (:ds engine) context subject-key subject-value)
+  nil)
+
+(defn reveal
+  "An event (or any `{:event-type :payload-json}` of the context) with its
+  sensitive fields decrypted, where their subjects' keys still exist; a
+  field whose subject was forgotten throws `:encryption-key-not-active`.
+  In-process, so without access checks."
+  [engine context {:keys [event-type payload-json] :as event}]
+  (let [ks (or (:key-service engine)
+               (throw (ex-info "no :key-provider configured" {:skilj/error :encryption-master-key-not-configured})))
+        fields (enc/sensitive-fields (:sensitive_fields (get (registry/event-types (:ds engine) context [event-type])
+                                                             event-type)))
+        text (json/write-str (enc/reveal fields (json/read-str payload-json)
+                                         (fn [k v] (enc/active-data-key ks (:ds engine) context k v))))]
+    (assoc event :payload-json text :payload (json/read-keywordized text))))

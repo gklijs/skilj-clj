@@ -50,8 +50,9 @@
 
 (defn ensure-context!
   "The bounded context `name`, created (by the system, as skilj's own startup
-  creates the contexts an application declares) when it doesn't exist."
-  [ds name]
+  creates the contexts an application declares, or by the superadmin Role
+  `creator-role-id`) when it doesn't exist."
+  [ds name & [creator-role-id]]
   (when-not (db/valid-context-name? name)
     (throw (ex-info (str "invalid bounded context name " (pr-str name)
                          ": a lowercase letter, then lowercase letters, digits or _, at most 40")
@@ -61,9 +62,10 @@
         existing)
       (let [created (jdbc/with-transaction [tx ds]
                       (when (db/query-one tx ["INSERT INTO bounded_contexts
-                                               (name, status, created_at, created_by_kind)
-                                               VALUES (?, 'active', now(), 'system')
-                                               ON CONFLICT (name) DO NOTHING RETURNING name" name])
+                                               (name, status, created_at, created_by_kind, created_by_role_id)
+                                               VALUES (?, 'active', now(), ?, ?)
+                                               ON CONFLICT (name) DO NOTHING RETURNING name"
+                                              name (if creator-role-id "superadmin" "system") creator-role-id])
                         (db/execute! tx ["SET LOCAL check_function_bodies = false"])
                         (db/execute-script! tx (provision-ddl name (db/server-major tx)))
                         true))]

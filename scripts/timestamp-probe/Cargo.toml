@@ -1,0 +1,10 @@
+# Parses each line of stdin as skilj does a timestamp (jiff's
+# `Timestamp::from_str`, the jiff version skilj pins) and prints the instant
+# or jiff's error, so skilj-clj's skilj.timestamp can be compared with it:
+#   CARGO_TARGET_DIR=<a target dir> cargo run -q --manifest-path scripts/timestamp-probe/Cargo.toml < cases
+[package]
+name = "timestamp-probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+jiff = "=0.2.46"

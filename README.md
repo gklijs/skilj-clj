@@ -158,6 +158,24 @@ AMQP). Both use skilj's tables, so Rust and Clojure instances recognise each oth
 `create-direct-event!` takes a `:payload` and optional correlation and causation ids. The
 events carry the token's id as their client id.
 
+**Sensitive fields.** A type can declare fields to store encrypted, each under the key of
+its subject, so forgetting the subject makes them unreadable everywhere at once:
+
+```clojure
+{:name "Registered" :schema registered-schema
+ :sensitive-fields [{:field "name" :subject-key "patient" :subject-field "patient_id"}]}
+
+(skilj/start! {... :key-provider (skilj.encryption/key-file-provider "/etc/skilj/master.json")})
+(skilj/reveal app "clinic" event)               ; the event with its sensitive fields decrypted
+(skilj/forget-subject! app "clinic" "patient" "p1")   ; erases the patient's copies, then its key
+```
+
+The encryption is skilj's: a data key per subject in `encryption_keys`, wrapped by the key
+provider, and each field AES-256-GCM encrypted in skilj's format. Point skilj (Rust)
+instances at the same key file and either side reads what the other wrote, which
+`scripts/encryption-interop.sh` checks against skilj-core's own code. `decide` sees the
+history decrypted; projections and REST reads see the stored ciphertext, as in skilj.
+
 **Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
 types do. The background worker writes one event per occurrence, with origin
 `system_triggered` and client `"system"`:
@@ -188,7 +206,9 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`. |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`. |
+| `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
+| `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
 | `(skilj/submit! app ctx command payload opts?)` | `opts`: `:idempotency-key`, `:correlation-id`, `:causation-id`, `:client-id`. Returns `:accepted`, `:rejected` or `:deduplicated`. Throws `ex-info` with `:skilj/error` for what isn't a decision (invalid payload, unregistered type, ...). |
 | `(skilj/dry-run app ctx command payload)` | What decide would say right now, writing nothing: `{:accepted true :events [..]}` or `{:accepted false :kind .. :reason ..}`, with the `:matching-events`. |
@@ -210,6 +230,73 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 Events handed to application code look like:
 `{:sequence 3 :event-type "Deposited" :payload {:wallet_id "w1" :amount 5} :tags [{:key "wallet" :value "w1"}] :metadata {:client-id .. :created-at #inst .. :correlation-id .. :causation-id ..} :origin {:kind "command_triggered" :command-id 4} :bounded-context "wallet"}`.
 
+## The REST surface
+
+skilj-clj serves skilj-rest's routes under `/v1`, so adapters, broker bridges and workflows
+can talk to either runtime. Requests, response bodies, status codes and error bodies are the
+same, down to the plain-text answers to malformed JSON. `scripts/rest-conformance.sh` sends
+the same 125 requests to the Rust demo server and to skilj-clj on one database and compares
+the answers.
+
+```clojure
+(def server (skilj/start-rest-server! app {:port 8080}))   ; on http-kit
+((:stop server))
+
+(def handler (skilj/rest-handler app))   ; or mount it in your own server:
+(handler {:method "POST" :path "/v1/commands/trigger" :headers {"authorization" "Bearer <id>.<secret>"
+          "content-type" "application/json"} :body "{\"payload\":{...}}"})
+```
+
+| Route | |
+|---|---|
+| `POST /v1/events/external`, `/v1/events/external/batch` | External events, with `dedupe` or an `Idempotency-Key`. |
+| `POST /v1/events/direct` | A direct event. |
+| `POST /v1/commands/trigger`, `/v1/commands/trigger/batch`, `/v1/commands/dry-run` | Commands through a command token. |
+| `GET /v1/events`, `/v1/events/consume`, `POST /v1/events/consume/ack`, `GET /v1/events/tags` | Reading one event type with an event read token: filters (`filter=field:op:value`), cursors with epochs, server-side read cursors (`mode=auto` or `manual`). |
+| `POST /v1/parked-deliveries` | Parking a delivery an adapter gave up on. |
+
+The blob routes aren't served yet.
+
+## The GraphQL surface
+
+Given an identity provider, the same server (or handler) answers `POST /graphql` as
+skilj-graphql does, on graphql-java: callers present a bearer JWT, verified against the
+provider's JWKS, that names an active Role by its external subject, and each caller gets the
+schema skilj builds for its grants - the root fields its access reaches, and one object type
+per projection it may read (`<context>_<Projection>`). Answers, errors and their codes,
+hints and guides are skilj's; `scripts/graphql-conformance.sh` asks the Rust demo server and
+skilj-clj the same questions, as the same callers, on one database, and compares the
+schemas, the answers, the events each side writes and the registrations it stores.
+
+```clojure
+(def app (skilj/start! {:database-url "..." :contexts {...}
+                        :identity-provider {:jwks-url "https://idp.example/.well-known/jwks.json"
+                                            :issuer "https://idp.example/" :audiences ["skilj"]}}))
+;; With no active superadmin yet, start! prints a bootstrap secret for the
+;; createSuperadmin mutation, as skilj does.
+```
+
+Served: roles, grants, capabilities and their delegation, and the access trail; bounded
+contexts (list, add, archive, delete) and payload limits; access tokens; registering event
+and command types; event and command queries (`queryEvents`, `countEvents`,
+`searchUsedTags`, `inspectEvent`, `fetchCommands`); submitting, batching and dry-running
+commands; projections, their schemas and rebuilds; private field grants; forgetting a
+subject; listing, discarding and retrying parked deliveries; command approvals (a command
+of a type with an approval policy becomes a proposal, in process and over REST too); the
+master key overview.
+
+Subscriptions (`allEvents`, `eventsByType`, `projectionUpdates`) are served over a
+WebSocket on `GET /graphql`, with skilj's protocols (`graphql-transport-ws`, and the older
+`graphql-ws`): the caller authenticates in `connection_init`'s payload
+(`{"Authorization": "Bearer <jwt>"}`), and the connection is closed as skilj closes it - 4408
+without `connection_init` within 10 seconds, 4403 when the credential expires, 4401 when the
+Role is revoked. Events arrive in sequence order, each once, resumed from `fromSequence`
+when given; a revoked grant ends the subscription with `grant_not_active`.
+
+Not yet: templates, rotating or assigning master keys, and registering a projection
+(skilj-clj registers a projection from its declaration, where its fold lives); these answer
+`unsupported`. Types with blob fields or blind tag mappings are left to skilj to register.
+
 ## Running Rust and Clojure side by side
 
 - **Declare a shared projection in both, with the same fold, keys and initial state.** A sync
@@ -225,8 +312,8 @@ Events handed to application code look like:
   Rust template agree. A type that only one side writes needs to be declared only there: the
   other side can still read its events.
 - **Leave what this port can't honour to Rust.** It refuses to write commands or events of a
-  type registered with sensitive (encrypted), private or blob fields or blind tags, and won't
-  overwrite such a registration.
+  type registered with private or blob fields or blind tags, and won't overwrite such a
+  registration. Sensitive fields it encrypts, as skilj does.
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
@@ -235,12 +322,11 @@ Events handed to application code look like:
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: GraphQL, REST and MCP endpoints;
-roles and grants (access tokens are here, minted in process as an unscoped admin); encryption of sensitive fields and subject erasure; blind
-tags; private fields; blobs; snapshots; retractions and doubts; deadlines;
-command approval; cross-context routes; upcasting;
-parked deliveries; broker bridges. The tables for all of these exist,
-since the schema is skilj's, and Rust instances keep using them.
+The Rust library is much larger than this port. Not here: the MCP endpoint; blind tags; writing private fields; blobs; snapshots; retractions and doubts;
+deadlines; cross-context routes;
+upcasting; master key rotation; broker bridges. The tables for all of these exist, since
+the schema is skilj's, and Rust instances keep using them. `specs/STATUS.md` has the
+details, by the specification's rule names.
 
 ## Building and testing
 
@@ -256,7 +342,26 @@ SKILJ_DATABASE_URL=postgres://postgres:postgres@localhost:5432/wallet clojure -M
 
 # both ways against the Rust demo server (needs a skilj checkout with it built)
 scripts/interop-with-rust.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# the REST surface, request by request against the Rust demo server's
+scripts/rest-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# encryption against skilj-core's own code (builds scripts/crypto-probe with cargo)
+scripts/encryption-interop.sh $SKILJ_TEST_DATABASE_URL
+
+# the GraphQL surface, caller by caller against the Rust demo server's
+scripts/graphql-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 ```
+
+Some behaviour is checked against recorded Rust output: `test/skilj/serde_numbers.tsv`
+(`scripts/serde-probe`), `test/skilj/cron_occurrences.tsv` (`scripts/cron-probe`), the
+timestamp parsing cases in `test/skilj/timestamp_test.clj` (`scripts/timestamp-probe`), the
+error codes, messages and hints in `resources/skilj/error_*.tsv`
+(`scripts/extract-error-messages.py`, `scripts/extract-error-guidance.py`), the GraphQL
+catalogue in `resources/skilj/graphql_schema.graphqls` (`scripts/capture-graphql-schema.sh`),
+the admin context's event types (`scripts/capture-admin-event-types.sh`) and the reserved
+event type schemas in `resources/skilj/reserved_event_types.json`
+(`scripts/crypto-probe reserved-schemas`). Regenerate them when skilj changes.
 
 When skilj's bounded-context shape changes, regenerate the DDL templates from a context a
 current skilj provisioned, on PostgreSQL 15–18 and on 19:

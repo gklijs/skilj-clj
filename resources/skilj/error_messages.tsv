@@ -1,0 +1,127 @@
+# skilj's error codes and message templates (thiserror attributes in skilj-core).
+# Generated with scripts/extract-error-messages.py.
+bounded_context_archived	this bounded context is archived and accepts no new writes
+schema_incompatible	this schema change is not backwards compatible
+missing_schedule_or_policy	a scheduled EventType must declare both system_triggered_schedule and missed_occurrence_policy - neither has a default
+invalid_filter	this filter is invalid: its field's declared type doesn't support the operator, its value is longer than 4096 characters (an IS_LIKE pattern, 1024), or more than 32 filters were given
+too_many_tags	at most 32 tags may be given in one query
+invalid_schema	this schema is not well-formed JSON Schema
+invalid_tag_mapping	this tag mapping names a field the schema doesn't declare
+invalid_owner_tag_key	this owner_tag_key does not name a key present in tag_mappings
+snapshot_retracted_meanwhile	a retraction in bounded context `{bounded_context}` reached a snapshot this command read; retry
+reserved_event_type_name	this name is reserved for a built-in event type
+sensitive_field_tag_overlap	a TagMapping and a SensitiveField may not name the same field
+invalid_sensitive_field	this sensitive field names a field the schema doesn't declare
+invalid_private_field	this private field names a field the schema doesn't declare, or its capability/addressee_field presence doesn't match its kind
+private_field_overlap	a private field may not also be a tag mapping or a sensitive field
+tag_mapping_key_dropped	a re-registration may not drop a tag mapping key already in use
+invalid_blind_tag_mapping	a blind tag mapping may not be the owner_tag_key, nor belong to a scheduled type
+blind_tag_mismatch	a tag key is blind in one registration of this bounded context and plain in another, or has no BlindTag declared
+blind_normalizer_changed	blind tag `{tag_key}` is stored with normalizer version {stored}, this process declares {declared}
+blind_index_key_changed	blind tag `{tag_key}` of bounded context `{bounded_context}` was hashed with a different blind_index_key than this process's
+blind_tag_key_in_use	tag key `{0}` is already mapped in the clear by a registered type
+sensitive_history_unavailable	cannot decide this command: sensitive history at event {sequence} ({event_type}) is unavailable; the subject may have been forgotten or its encryption key is unavailable
+encryption_key_not_active	this EncryptionKey is not active
+event_type_not_in_bounded_context	this named EventType belongs to a different bounded context than the grant's
+command_type_not_in_bounded_context	this named CommandType belongs to a different bounded context than the grant's
+triggered_event_not_in_bounded_context	this triggered_event belongs to a different bounded context than the grant's
+after_command_not_in_bounded_context	this after_command belongs to a different bounded context than the grant's
+cursor_ack_mode_mismatch	this EventReadToken's cursor mode doesn't match what was requested
+not_manual_ack_cursor	acknowledging requires a manual_ack cursor
+event_read_not_allowed	this EventType is not opted into event reads
+no_read_cursor	this EventReadToken has no read cursor yet - consume before acknowledging
+acknowledgement_regresses	an acknowledgement may not move a cursor backwards
+external_creation_not_allowed	this EventType is not opted into external event ingestion
+direct_creation_not_allowed	this EventType is not opted into direct event creation
+rest_trigger_not_allowed	this CommandType is not opted into REST triggering
+payload_does_not_match_schema	this payload does not validate against its type's registered schema
+sensitive_field_without_subject	a sensitive field is present but its subject_field is absent: every sensitive value needs a subject to be encrypted under
+reserved_idempotency_key_prefix	this idempotency key uses a reserved prefix - {RESERVED_IDEMPOTENCY_KEY_PREFIX:?} is reserved for skilj's own internal use
+idempotency_key_too_long	an idempotency key may be at most 255 characters
+dedupe_and_idempotency_key	an external event takes either a dedupe cursor or an idempotency key, not both
+epoch_changed	this position was read in database epoch {supplied}, but the database is now in epoch {current} (a failover or restore): events after an earlier point may be gone and their sequences reused - start again from a position read in the current epoch
+unregistered_event_type	decide() named an event type this bounded context has not registered: {0}
+payload_decode_failed	stored payload did not decode into its expected type: {0}
+correlation_id_too_long	correlation_id/causation_id must be at most {CORRELATION_ID_MAX_LEN} characters
+invalid_parked_delivery_request	parked delivery request does not match its kind's request shape: {0}
+sync_projection_not_declared	this instance does not declare sync projection {0:?}, which consumes this event type
+payload_too_large	this {kind} is {size} bytes; this bounded context stores at most {limit} bytes per payload
+blob_reference_invalid	the blob reference in {field:?} is refused: {reason}
+blob_too_large	this blob is larger than the {limit} bytes a blob may hold
+invalid_blob_field	invalid blob field: {0}
+role_not_active	this Role is not active
+grant_not_active	this RoleAccessMapping is not active
+insufficient_access_level	this grant's access level is too low for this action
+unscoped_admin_required	schema, projection rebuild, and bounded-context archival changes require an unscoped admin grant
+grant_bounded_context_mismatch	this RoleAccessMapping is scoped to a different bounded context
+grant_scope_mismatch	this grant is scoped to a value that does not match this record's own owner
+capability_not_held	this grant does not hold the capability this projection requires to query it
+invalid_capability_name	a capability name is lowercase letters, digits, '_' and '-', 1 to 64 characters
+capability_not_added	this grant already holds this capability, or holds the most capabilities allowed
+capability_not_revoked	this grant does not hold this capability
+capability_not_delegable	this capability is not one this admin grant may delegate here
+self_grant_refused	an admin grant cannot change its own capabilities
+not_default_private_reader	the caller is not this record's own default private reader
+private_field_not_declared	this field is not declared private on this record's type
+not_grantor	only the Role that made this PrivateFieldGrant may revoke it
+private_field_grant_not_active	this PrivateFieldGrant is not active
+token_not_active	this AccessToken is not active
+not_superadmin	only an active superadmin Role may perform this action
+unrecognised_subject	no active Role's external_subject matches this JWT's subject claim
+external_subject_already_claimed	this external_subject is already claimed by another active Role
+duplicate_active_mapping	this Role already holds an active RoleAccessMapping for this bounded context
+malformed_jwt	the presented JWT is malformed: {0}
+jwt_missing_key_id	the presented JWT has no key id (kid) header, so no JWKS entry can verify it
+unknown_signing_key	the presented JWT's key id (kid) doesn't match any key in the trusted IdP's JWKS, even after a refetch
+jwt_verification_failed	the presented JWT failed verification: {0}
+missing_subject_claim	the presented JWT's verified claims have no {0} claim to trust as the subject
+jwks_fetch_failed	fetching the trusted IdP's JWKS failed: {0}
+start_at_sequence_mismatch	start_from = at_sequence requires start_at_sequence and forbids start_at_time
+start_at_time_mismatch	start_from = at_time requires start_at_time and forbids start_at_sequence
+start_at_value_not_allowed	start_from = beginning or latest forbids both start_at_sequence and start_at_time
+token_scope_beyond_grant	this admin grant is scoped, so a token it mints or revokes must have the same scope (a minted one may omit it to inherit that scope)
+live_fold_paused	synchronous projection {0:?} is paused for an incompatible rebuild
+duplicate_consumed_event_type	consumedEventTypes names the EventType {0:?} more than once
+no_projection_rebuild_staged	no pending ProjectionRebuild is staged for this projection
+projection_caught_up_timed_out	the projection did not catch up to the requested sequence within the configured wait
+superadmin_already_exists	a superadmin Role already exists; the bootstrap secret can never be used again
+bootstrap_secret_mismatch	the presented bootstrap secret doesn't match
+bounded_context_name_taken	a bounded context with this name already exists
+invalid_bounded_context_name	bounded context names must start with a lowercase letter, contain only lowercase letters, digits and underscores, and be at most 40 characters long
+cannot_archive_admin_context	the admin bounded context can never be archived
+bounded_context_not_archived	a bounded context must be archived before it can be deleted
+cannot_delete_admin_context	the admin bounded context can never be deleted
+template_itself_templated	a BoundedContext used as a template must have no template of its own
+bounded_context_has_no_template	this bounded context has no template to resync from
+invalid_payload_limit	a payload limit is a number of bytes, zero or more
+secure_randomness_unavailable	secure randomness is unavailable
+secret_name_invalid	a secret name must be 1-{MAX_NAME_LEN} characters of ASCII letters, digits, '_', '.' or '-'
+secret_not_active	no secret named "{name}" has an active version
+secret_access_not_granted	this caller is not granted read access to secret "{name}"
+secret_grantee_invalid	a secret grant must name the Role it is granted to
+subject_key_reserved	the subject key "{SUBJECT_KEY}" is reserved for secrets
+encryption_master_key_not_configured	sensitive_fields declares a field to encrypt, but no key provider was configured (SkiljBuilder::key_provider)
+encryption_decrypt_failed	AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key
+encryption_key_provider_unavailable	key provider {provider} is unavailable: {message}
+encryption_key_provider_refused	key provider {provider} refused: {message}
+encryption_key_version_retired	the master key version {version} this data key is wrapped under is retired
+encryption_key_provider_changed	data keys are wrapped by key provider {stored}, but {configured} is configured: configure the provider, and the key, that wrapped them
+encryption_key_material_changed	key {provider} unwraps none of {bounded_context}'s newest data keys: it is not the key that wrapped them (a key file recreated, another Vault cluster?) - restore that key
+encryption_legacy_master_key_required	data keys wrapped before key providers are stored: configure the master key they were wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped
+encryption_legacy_master_key_changed	the legacy encryption master key unwraps none of {bounded_context}'s newest data keys from before key providers: configure the master key they were wrapped under
+command_proposal_not_found	no command proposal with id {id:?} exists in this bounded context
+command_proposal_not_pending	this command proposal is {status}, not pending approval
+command_proposal_expired	this command proposal's approval deadline has passed
+insufficient_approval_role	this command type must be approved by a Role named {required:?}
+invalid_approval_policy	an approval policy's deadline must be a positive number of seconds
+self_approval_not_allowed	the account that proposed this command may not approve it
+command_proposal_subject_forgotten	a subject this command proposal names was forgotten, so it can no longer be approved
+no_decider_registered	this CommandType has no decide() registered in the running process
+database_error	database error: {0}
+commit_outcome_unknown	commit outcome unknown: {0}
+migration_error	migration error: {0}
+unsupported	{what} has a value this build does not support; update all skilj crates to the same version
+not_processed	not processed: an earlier item of the batch failed
+blob_store_error	blob store error: {0}
+schema_too_new	the database was upgraded by {upgraded_by}, which requires schema level {min_compatible_level} or later; this release is level {level} - deploy the newer release, or restore a backup taken before the upgrade
+schema_upgrade_required	the database schema needs upgrading before this release can start: {pending}

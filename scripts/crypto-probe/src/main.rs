@@ -1,0 +1,88 @@
+//! crypto-probe <key file> encrypt <fields json> <payload json>
+//!   generates a data key per subject with skilj's KeyFileProvider, protects
+//!   the payload with skilj's try_protect_sensitive_fields and prints one
+//!   JSON object: {"payload": .., "keys": {"<subject_key>/<subject_value>":
+//!   {"version": n, "wrapped": "<hex>"}}}
+//! crypto-probe <key file> decrypt <fields json> <protected payload json> <keys json>
+//!   unwraps the keys (as encrypt prints them) and prints the payload
+//!   revealed with skilj's reveal_sensitive_fields.
+//! crypto-probe <key file> db-encrypt <database url> <context> <subject key> <subject value> <plaintext>
+//!   gets (or provisions) the subject's data key with skilj's
+//!   get_or_create_encryption_key and prints the plaintext encrypted under it.
+//! crypto-probe <key file> db-decrypt <database url> <context> <subject key> <subject value> <ciphertext>
+//!   the same, printing the ciphertext decrypted.
+//! crypto-probe reserved-schemas
+//!   prints the JSON Schemas skilj reserves event type names for
+//!   ({"EventRetracted": .., ..}), which resources/skilj/reserved_event_types.json holds.
+use skilj_core::encryption::{KeyFileProvider, KeyService, StoredWrap};
+use skilj_core::event_store::{BoundedContext, BoundedContextStatus, EncryptionKey, EncryptionKeyStatus};
+use skilj_core::shared::SensitiveField;
+use std::collections::HashMap;
+
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{x:02x}")).collect() }
+fn unhex(s: &str) -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect() }
+
+fn fields(json: &str) -> Vec<SensitiveField> { serde_json::from_str(json).unwrap() }
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args[1] == "reserved-schemas" {
+        let names = ["EventRetracted", "EventDoubted", "DoubtLifted"];
+        let schemas: serde_json::Map<String, serde_json::Value> = names
+            .iter()
+            .map(|n| (n.to_string(), skilj_core::retraction::reserved_event_type_schema(n).unwrap()))
+            .collect();
+        println!("{}", serde_json::Value::Object(schemas));
+        return;
+    }
+    let ks = KeyService::new(KeyFileProvider::open(&args[1]).unwrap());
+    if args[2].starts_with("db-") {
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let (_, _, data_key) = skilj_core::db::get_or_create_encryption_key(&pool, &args[4], &args[5], &args[6], &ks)
+            .await.unwrap();
+        match args[2].as_str() {
+            "db-encrypt" => println!("{}", skilj_core::encryption::encrypt_leaf(&data_key, &args[7])),
+            _ => println!("{}", skilj_core::encryption::decrypt_leaf(&data_key, &args[7]).unwrap()),
+        }
+        return;
+    }
+    let fields = fields(&args[3]);
+    match args[2].as_str() {
+        "encrypt" => {
+            let payload = &args[4];
+            let subjects = skilj_core::event_store::try_sensitive_field_subjects(&fields, payload).unwrap();
+            let mut keys = HashMap::new();
+            let mut out_keys = serde_json::Map::new();
+            for (k, v) in subjects {
+                let (data_key, wrapped) = ks.generate().await.unwrap();
+                out_keys.insert(format!("{k}/{v}"), serde_json::json!({"version": wrapped.version, "wrapped": hex(&wrapped.ciphertext)}));
+                keys.insert((k, v), data_key);
+            }
+            let bc = BoundedContext {
+                name: "probe".into(), status: BoundedContextStatus::Active, created_at: jiff::Timestamp::now(),
+                created_by: skilj_core::bootstrap::ContextCreator::SystemCreator, template: None,
+            };
+            let protected = skilj_core::event_store::try_protect_sensitive_fields(&fields, payload, |k, v| {
+                (EncryptionKey { bounded_context: bc.clone(), subject_key: k.into(), subject_value: v.into(),
+                                 status: EncryptionKeyStatus::Active, created_at: jiff::Timestamp::now(), destroyed_at: None },
+                 keys[&(k.to_string(), v.to_string())].clone())
+            }).unwrap();
+            println!("{}", serde_json::json!({"payload": protected.payload, "keys": out_keys}));
+        }
+        "decrypt" => {
+            let payload = &args[4];
+            let wraps: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&args[5]).unwrap();
+            let mut keys = HashMap::new();
+            for (subject, w) in wraps {
+                let wrapped = unhex(w["wrapped"].as_str().unwrap());
+                let key = ks.unwrap(StoredWrap { provider: Some("file"), version: Some(w["version"].as_u64().unwrap() as u32),
+                                                 ciphertext: &wrapped, nonce: None }).await.unwrap();
+                keys.insert(subject, key);
+            }
+            let revealed = skilj_core::event_store::reveal_sensitive_fields(&fields, payload, |k, v| keys.get(&format!("{k}/{v}")).cloned()).unwrap();
+            println!("{revealed}");
+        }
+        other => panic!("unknown mode {other}"),
+    }
+}

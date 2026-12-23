@@ -9,7 +9,11 @@
     skilj.projections-test
     skilj.cron-test
     skilj.tokens-test
-    skilj.integration-test])
+    skilj.filters-test
+    skilj.rest-body-test
+    skilj.timestamp-test
+    skilj.integration-test
+    skilj.graphql-test])
 
 (defn run [& _]
   (apply require test-namespaces)

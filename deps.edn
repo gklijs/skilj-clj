@@ -5,7 +5,9 @@
         org.postgresql/postgresql {:mvn/version "42.7.5"}
         com.zaxxer/HikariCP {:mvn/version "6.2.1"}
         metosin/jsonista {:mvn/version "0.3.13"}
-        com.networknt/json-schema-validator {:mvn/version "1.5.6"}}
+        com.networknt/json-schema-validator {:mvn/version "1.5.6"}
+        com.graphql-java/graphql-java {:mvn/version "24.1"}
+        http-kit/http-kit {:mvn/version "2.8.0"}}
  :aliases
  {;; clojure -X:test   (needs SKILJ_TEST_DATABASE_URL for the database tests)
   :test {:extra-paths ["test" "examples"]

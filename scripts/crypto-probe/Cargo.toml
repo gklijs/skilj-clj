@@ -1,0 +1,15 @@
+# Encrypts and decrypts sensitive fields with skilj-core's own code
+# (KeyFileProvider, KeyService, try_protect_sensitive_fields,
+# reveal_sensitive_fields), so skilj-clj's encryption can be checked against
+# it both ways. scripts/encryption-interop.sh builds and runs it:
+#   CARGO_TARGET_DIR=<a target dir> cargo run --manifest-path scripts/crypto-probe/Cargo.toml -- <skilj checkout> ...
+# The skilj checkout path is fixed below; edit it if yours lives elsewhere.
+[package]
+name = "crypto-probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+skilj-core = { path = "../../../skilj/skilj-core" }
+tokio = { version = "1", features = ["full"] }
+jiff = "0.2"
+serde_json = "1"

@@ -126,6 +126,13 @@
   ^String [x]
   (j/write-value-as-string (canonical x) string-keys))
 
+(defn write-ordered
+  "Compact JSON keeping each map's own iteration order - for response
+  envelopes, whose fields skilj writes in declaration order. Build them with
+  `array-map`, and pass payloads through `canonical` first."
+  ^String [x]
+  (j/write-value-as-string x string-keys))
+
 (defn read-str
   "Parses JSON with string keys - how tag mappings and queries address fields."
   [^String s]

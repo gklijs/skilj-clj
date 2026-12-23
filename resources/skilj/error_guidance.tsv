@@ -1,0 +1,48 @@
+# skilj's error guidance (skilj-core/src/error.rs GUIDANCE): code, hint, guide.
+# Generated with scripts/extract-error-guidance.py.
+blind_index_key_changed	configure the blind_index_key the stored tags were hashed with; replace a key by rotating it with previous_blind_index_keys	skilj-uniqueness#errors
+blind_index_key_not_configured	configure the new blind_index_key and previous_blind_index_keys on every instance; another instance retries meanwhile	skilj-uniqueness#errors
+blind_normalizer_changed	revert the normalizer change: NORMALIZER_VERSION has to stay the stored one	skilj-uniqueness#errors
+blind_subject_tag_is_blind	make the subject_tag a plain tag key, one without a [[blind_tag]] of its own	skilj-uniqueness#choosing-the-erasure
+blind_subject_tag_missing	every type with the blind tag must also tag its subject_tag plainly	skilj-uniqueness#choosing-the-erasure
+blind_tag_key_in_use	use a new tag key for the blind constraint: this one is already mapped in the clear	skilj-uniqueness#errors
+blind_tag_lookup_not_granted	look a blind tag up by plaintext from a grant with can_read_sensitive	skilj-uniqueness#errors
+blind_tag_mismatch	use TagMapping::blind::<B> everywhere the key is mapped	skilj-uniqueness#errors
+blind_tag_not_declared	declare the BlindTag and blind_index_key on every instance serving the bounded context	skilj-uniqueness#errors
+blind_tags_rotated	retry: a key rotation committed while the command was decided	skilj-uniqueness#errors
+blob_not_found	check that a record references the blob and that its field is visible to you	skilj-large-payloads#when-something-is-refused
+blob_reference_invalid	put the reference the upload answered in the payload unchanged, in its own bounded context; the message says what is wrong	skilj-large-payloads#when-something-is-refused
+blob_too_large	raise SkiljBuilder::max_blob_bytes, with an S3 store past what the Postgres store holds comfortably	skilj-large-payloads#when-something-is-refused
+blob_upload_not_allowed	grant the Role the blob-upload capability (grantCapability)	skilj-large-payloads#when-something-is-refused
+command_reads_nothing	give the command tag_mappings() selecting the events decide() needs, or declare consistency_query() as vec![QueryItemMapping::nothing()] when it needs none	skilj#doctor
+command_tag_unmatched	map the command's tag key on the event types decide() needs too, or remove it from the command's tag_mappings()	skilj#doctor
+direct_creation_not_allowed	the event type doesn't opt into direct creation, which is false by default: override direct_creation_allowed() to return true	skilj#decision-tree
+duplicate_registration	give each type its own NAME in its bounded context, or register only one of the two Rust types	skilj#doctor
+encryption_legacy_master_key_required	configure .legacy_encryption_master_key(...) until the background task has moved the old data keys to the key provider	skilj-bootstrap#keys-the-builder-needs-before-the-first-deploy
+encryption_master_key_not_configured	configure .key_provider(...) on the builder: a type declares sensitive fields	skilj-bootstrap#keys-the-builder-needs-before-the-first-deploy
+event_read_not_allowed	declare fn event_read_allowed() -> bool { true } on the event type to read it with an EventReadToken	skilj-temporal#getting-the-eventreadtoken
+external_creation_not_allowed	the event type doesn't opt into external creation, which is false by default: override external_creation_allowed() to return true	skilj#decision-tree
+invalid_blind_tag_mapping	tag the owner key plainly, and drop the blind mapping on a scheduled type	skilj-uniqueness#errors
+invalid_blob_field	fix the blob field's declaration: never also in sensitive_fields, and a subject can't change or be removed	skilj-large-payloads#when-something-is-refused
+invalid_consistency_query	name only registered event types and the command's own tag mappings in consistency_query(); the message says which rule	skilj#doctor
+invalid_owner_tag_key	map the owner field as a tag first: owner_tag_key() must be one of tag_mappings()'s keys	skilj#if-a-registration-or-a-submission-gets-rejected
+invalid_private_field	name a field the schema declares, with capability for Capability and addressee_field for Addressed	skilj#if-a-registration-or-a-submission-gets-rejected
+invalid_schema	derive JsonSchema on the payload or state struct, using types schemars can represent	skilj#if-a-registration-or-a-submission-gets-rejected
+invalid_sensitive_field	name scalar leaf fields the payload schema declares (check the spelling), for both field and subject_field	skilj#if-a-registration-or-a-submission-gets-rejected
+invalid_tag_mapping	map the tag to a scalar leaf field the payload schema declares (check the spelling)	skilj#if-a-registration-or-a-submission-gets-rejected
+jwt_verification_failed	check that .identity_provider names the issuer, audience and JWKS of the tokens being sent	skilj-bootstrap#identity_provider-is-a-separate-axis-easy-to-conflate-with-the-above
+live_fold_paused	wait for the rebuild to be promoted, or declare LIVE_FOLD_COMPATIBLE = true when the new fold keeps the live state's schema and meaning	skilj#decision-tree
+missing_schedule_or_policy	override both system_triggered_schedule() and missed_occurrence_policy() on a system-triggered event type	skilj#if-a-registration-or-a-submission-gets-rejected
+no_decider_registered	register the CommandType in the binary that serves requests (#[auto_register] or .command_type::<T>()); another instance may have it	skilj#if-a-registration-or-a-submission-gets-rejected
+no_identity_provider_configured	configure .identity_provider(IdpConfig::new(jwks_url, issuer, audience, algorithm)) so a bearer JWT can be verified	skilj-bootstrap#identity_provider-is-a-separate-axis-easy-to-conflate-with-the-above
+payload_does_not_match_schema	send a payload that validates against the registered schema; check what schemars renders for Option and enum fields	skilj#if-a-registration-or-a-submission-gets-rejected
+payload_too_large	move the large field to a blob, or raise the payload limit	skilj-large-payloads#when-something-is-refused
+reserved_event_type_name	EventRetracted, EventDoubted and DoubtLifted are skilj's built-in event types: rename your type, or remove its declaration and enable retractions/doubts so skilj registers the built-in	skilj#when-an-event-was-wrong
+schema_incompatible	add new fields as Option<T>; never remove, narrow or retype an existing field, and use a new type for a reshape	skilj#if-a-registration-or-a-submission-gets-rejected
+sensitive_field_tag_overlap	make the tag on the sensitive field blind (TagMapping::blind), or tag the subject field instead	skilj-uniqueness#errors
+sensitive_history_unavailable	decide() can't get this event's decrypted copy: its subject was forgotten or its key is unavailable	skilj-uniqueness#the-pattern
+skipped_no_access	check that the bounded context exists, that the reconciliation role has an active, unscoped Admin grant on it (for a blind-index key rotation, one on the tenant's template works too), and, for a projection, that every event type it consumes is registered	skilj-bootstrap#the-one-thing-every-mistake-here-comes-back-to
+snapshot_retracted_meanwhile	retry the command: a retraction reached a snapshot it read	skilj-uniqueness#correcting-a-value
+sync_projection_not_declared	keep it retryable: this instance doesn't declare the sync projection, another instance can do the work	skilj-temporal#two-independent-pieces---use-either-alone-or-both-together
+tag_mapping_key_dropped	keep every tag key an earlier registration mapped; to stop tagging a field, make a new type	skilj#if-a-registration-or-a-submission-gets-rejected
+unregistered_event_type	register an EventType with that NAME in the bounded context: usually a typo, or a missing #[auto_register] impl	skilj#if-a-registration-or-a-submission-gets-rejected

@@ -53,7 +53,8 @@
 (defn start!
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
-  [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id]
+  [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
+          payload-limits]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
         scheduled? (some :schedule (mapcat :event-types (vals contexts)))
@@ -62,7 +63,9 @@
                          (let [t (System/currentTimeMillis)]
                            (when (and scheduled? (>= (- t @last-scheduled) scheduler-interval-ms))
                              (reset! last-scheduled t)
-                             (scheduler/tick! ds contexts (Instant/now) {:instance-id instance-id}))))
+                             (scheduler/tick! ds contexts (Instant/now) {:instance-id instance-id
+                                                                         :key-service key-service
+                                                                         :payload-limits payload-limits}))))
         tick (fn []
                (run-scheduler!)
                (catch-up-projections! ds contexts)

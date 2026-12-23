@@ -1,0 +1,596 @@
+# skilj's GraphQL schema catalogue: the schema a superadmin sees, without the types
+# skilj generates per projection. Captured with scripts/capture-graphql-schema.sh.
+
+enum AccessLevel {
+  READ
+  WRITE
+  ADMIN
+}
+
+union AccessToken = ExternalEventToken | DirectCreationToken | EventReadToken | CommandToken
+
+enum AccessTokenStatus {
+  ACTIVE
+  REVOKED
+}
+
+type BatchItemError {
+  code: String!
+  message: String!
+  hint: String
+  guide: String
+}
+
+type BlobField {
+  field: String!
+  subjectKey: String
+  subjectField: String
+}
+
+input BlobFieldInput {
+  field: String!
+  subjectKey: String
+  subjectField: String
+}
+
+type BlobReference {
+  field: String!
+  id: String!
+  sha256: String!
+  size: String!
+  mediaType: String!
+}
+
+type BoundedContext {
+  name: String!
+  status: BoundedContextStatus!
+  createdAt: String!
+  createdBy: ContextCreator!
+  accessMappings: [RoleAccessMapping!]!
+}
+
+enum BoundedContextStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+type CapabilityDelegation {
+  delegable: [String!]!
+  grants: [CapabilityGrant!]!
+}
+
+type CapabilityGrant {
+  roleId: ID!
+  roleName: String!
+  capabilities: [String!]!
+}
+
+type CapabilityHistory {
+  known: Boolean!
+  held: Boolean!
+  level: String
+  canReadSensitive: Boolean!
+  scope: String
+  capabilities: [String!]!
+  delegable: [String!]!
+}
+
+type CapabilityOverviewEntry {
+  boundedContext: String!
+  required: [String!]!
+  held: [String!]!
+  requiredButNotHeld: [String!]!
+  heldButNotRequired: [String!]!
+  projections: [Projection!]!
+}
+
+type CommandApprovalPolicy {
+  approverRole: String
+  deadlineSeconds: Int
+  allowsSelfApproval: Boolean!
+}
+
+type CommandProposal {
+  id: String!
+  boundedContext: String!
+  commandTypeName: String!
+  payload: String!
+  status: CommandProposalStatus!
+  proposedBy: String!
+  createdAt: String!
+  expiresAt: String
+  decidedAt: String
+  decidedByRoleId: String
+  rejectionReason: String
+  rejectionKind: String
+  commandId: String
+  cursor: String!
+}
+
+type CommandProposalDecisionPayload {
+  accepted: Boolean!
+  rejectionReason: String
+  rejectionKind: String
+  proposal: CommandProposal!
+  triggeredEventSequences: [Int]
+}
+
+enum CommandProposalStatus {
+  PENDING
+  APPROVING
+  APPROVED
+  REJECTED
+  EXPIRED
+  FORGOTTEN
+}
+
+type CommandToken {
+  id: ID!
+  secret: String!
+  status: AccessTokenStatus!
+  createdAt: String!
+  revokedAt: String
+  scope: String
+  commandType: CommandType!
+}
+
+type CommandType {
+  name: String!
+  schema: String!
+  schemaVersion: Int!
+  tagMappings: [TagMapping!]!
+  ownerTagKey: String
+  sensitiveFields: [SensitiveField!]!
+  blobFields: [BlobField!]!
+  restTriggerAllowed: Boolean!
+  privateFields: [PrivateField!]!
+  consistencyQuery: [QueryItemMapping!]!
+  requiresApproval: Boolean!
+  approvalPolicy: CommandApprovalPolicy
+}
+
+type ContextCreator {
+  kind: String!
+  role: Role
+}
+
+type CreatedSuperadmin {
+  id: ID!
+  name: String!
+  externalSubject: String!
+}
+
+type DirectCreationToken {
+  id: ID!
+  secret: String!
+  status: AccessTokenStatus!
+  createdAt: String!
+  revokedAt: String
+  scope: String
+  eventType: EventType!
+}
+
+type DryRunCommandPayload {
+  accepted: Boolean!
+  rejectionReason: String
+  rejectionKind: String
+  events: [WouldBeEvent!]!
+  matchingEvents: [MatchingEvent!]!
+  matchingEventsTruncated: Boolean!
+}
+
+type EncryptionKey {
+  subjectKey: String!
+  subjectValue: String!
+  status: EncryptionKeyStatus!
+  createdAt: String!
+  destroyedAt: String
+}
+
+enum EncryptionKeyStatus {
+  ACTIVE
+  DESTROYED
+}
+
+type EventMeta {
+  createdAt: String!
+  correlationId: String
+  causationId: String
+  origin: EventOrigin!
+}
+
+type EventOrigin {
+  kind: String!
+  sourceContent: String
+  sourceContext: String
+  triggeringCommandType: CommandType
+  triggeringCommandPayload: String
+}
+
+enum EventReadStartPosition {
+  BEGINNING
+  LATEST
+  AT_SEQUENCE
+  AT_TIME
+}
+
+type EventReadToken {
+  id: ID!
+  secret: String!
+  status: AccessTokenStatus!
+  createdAt: String!
+  revokedAt: String
+  scope: String
+  eventType: EventType!
+  startFrom: EventReadStartPosition!
+  startAtSequence: Int
+  startAtTime: String
+}
+
+type EventType {
+  name: String!
+  schema: String!
+  schemaVersion: Int!
+  tagMappings: [TagMapping!]!
+  ownerTagKey: String
+  sensitiveFields: [SensitiveField!]!
+  blobFields: [BlobField!]!
+  externalCreationAllowed: Boolean!
+  directCreationAllowed: Boolean!
+  systemTriggeredAllowed: Boolean!
+  systemTriggeredSchedule: String
+  missedOccurrencePolicy: MissedOccurrencePolicy
+  schedulePosition: String
+  lastFiredAt: String
+  eventReadAllowed: Boolean!
+  privateFields: [PrivateField!]!
+}
+
+type ExternalEventToken {
+  id: ID!
+  secret: String!
+  status: AccessTokenStatus!
+  createdAt: String!
+  revokedAt: String
+  scope: String
+  eventType: EventType!
+}
+
+input FilterInput {
+  field: String!
+  operator: FilterOperator!
+  value: String!
+}
+
+enum FilterOperator {
+  EQUALS
+  CONTAINS
+  IS_LIKE
+  GREATER_THAN
+  LESS_THAN
+  NEAR
+  SIMILAR_COLOR
+  IN_SUBNET
+  IN
+}
+
+type InspectedEvent {
+  event: EventMeta!
+  renderedPayload: String!
+  retractedBy: Int
+  doubtedBy: Int
+}
+
+type InspectedSnapshot {
+  tagKey: String!
+  tagValue: String!
+  version: Int!
+  asOfSequence: Int!
+  state: String!
+  updatedAt: String!
+}
+
+type MasterKey {
+  provider: String!
+  key: String
+  version: Int!
+  rotatedAt: String!
+  rewrapPending: Boolean!
+  rewrappedAt: String
+  retireImmediately: Boolean!
+  retiredBelow: Int!
+  createdBySkilj: Boolean!
+  deleteAfter: String
+  boundedContexts: [String!]!
+}
+
+type MatchingEvent {
+  sequence: Int!
+  eventTypeName: String!
+  payload: String!
+}
+
+enum MissedOccurrencePolicy {
+  SKIP
+  FIRE_ONCE
+  REPLAY_BACKLOG
+}
+
+type Mutation {
+  createSuperadmin(bootstrapSecret: String!, name: String!, externalSubject: String!): CreatedSuperadmin!
+  rotateMasterKey(boundedContext: String, retireImmediately: Boolean): MasterKey!
+  assignMasterKey(boundedContext: String!, key: String, create: Boolean): MasterKey!
+  createRole(name: String!, superadmin: Boolean!, externalSubject: String!, identitySubjectKey: String): Role!
+  setRoleIdentitySubjectKey(roleId: ID!, identitySubjectKey: String): Role!
+  revokeRole(roleId: ID!): Role!
+  grantRoleAccessMapping(roleId: ID!, boundedContext: String!, level: AccessLevel!, canReadSensitive: Boolean!, scope: String): RoleAccessMapping!
+  revokeRoleAccessMapping(roleId: ID!, boundedContext: String!): RoleAccessMapping!
+  grantCapability(roleId: ID!, boundedContext: String!, capability: String!): RoleAccessMapping!
+  revokeCapability(roleId: ID!, boundedContext: String!, capability: String!): RoleAccessMapping!
+  setDelegableCapabilities(roleId: ID!, boundedContext: String!, delegable: [String!]!): RoleAccessMapping!
+  addBoundedContext(name: String!): BoundedContext!
+  createBoundedContextFromTemplate(template: String!, name: String!, roleId: ID!, level: AccessLevel!, canReadSensitive: Boolean!, scope: String): BoundedContext!
+  resyncBoundedContextFromTemplate(boundedContext: String!): BoundedContext!
+  archiveBoundedContext(name: String!): BoundedContext!
+  deleteBoundedContext(name: String!): BoundedContext!
+  setPayloadLimits(boundedContext: String!, maxPayloadBytes: Int, warnPayloadBytes: Int): PayloadLimits!
+  registerEventType(boundedContext: String!, name: String!, schema: String!, tagMappings: [TagMappingInput!]!, ownerTagKey: String, blobFields: [BlobFieldInput!], sensitiveFields: [SensitiveFieldInput!]!, privateFields: [PrivateFieldInput!]!, externalCreationAllowed: Boolean!, directCreationAllowed: Boolean!, systemTriggeredAllowed: Boolean!, eventReadAllowed: Boolean!, systemTriggeredSchedule: String, missedOccurrencePolicy: MissedOccurrencePolicy): EventType!
+  registerCommandType(boundedContext: String!, name: String!, schema: String!, tagMappings: [TagMappingInput!]!, ownerTagKey: String, blobFields: [BlobFieldInput!], sensitiveFields: [SensitiveFieldInput!]!, privateFields: [PrivateFieldInput!]!, restTriggerAllowed: Boolean!, requiresApproval: Boolean, approvalRole: String, approvalDeadlineSeconds: Int, approvalAllowsSelfApproval: Boolean): CommandType!
+  registerProjection(boundedContext: String!, name: String!, schema: String!, consumedEventTypes: [String!]!, sync: Boolean!, ownerTagKey: String, requiresCapability: String): ProjectionRegistrationResult!
+  rebuildProjection(boundedContext: String!, name: String!): ProjectionRebuild!
+  discardProjectionRebuild(boundedContext: String!, name: String!): ProjectionRebuild!
+  retryParkedDelivery(boundedContext: String!, id: String!): ParkedDelivery!
+  discardParkedDelivery(boundedContext: String!, id: String!): ParkedDelivery!
+  createExternalEventToken(boundedContext: String!, eventTypeName: String!, scope: String): ExternalEventToken!
+  createDirectCreationToken(boundedContext: String!, eventTypeName: String!, scope: String): DirectCreationToken!
+  createEventReadToken(boundedContext: String!, eventTypeName: String!, scope: String, startFrom: EventReadStartPosition, startAtSequence: Int, startAtTime: String): EventReadToken!
+  createCommandToken(boundedContext: String!, commandTypeName: String!, scope: String): CommandToken!
+  revokeToken(tokenId: ID!): AccessToken!
+  submitCommand(boundedContext: String!, commandTypeName: String!, payload: String!, idempotencyKey: String, correlationId: String, causationId: String): SubmitCommandPayload!
+  submitCommands(boundedContext: String!, commands: [SubmitCommandInput!]!): [SubmitCommandsItem!]!
+  approveCommand(boundedContext: String!, proposalId: ID!): CommandProposalDecisionPayload!
+  rejectCommand(boundedContext: String!, proposalId: ID!, reason: String): CommandProposalDecisionPayload!
+  forgetSubject(boundedContext: String!, subjectKey: String!, subjectValue: String!): EncryptionKey!
+  grantPrivateFieldAccessForEvent(boundedContext: String!, granteeRoleId: ID!, eventSequence: Int, field: String): PrivateFieldGrant!
+  grantPrivateFieldAccessForCommand(boundedContext: String!, granteeRoleId: ID!, commandId: ID, field: String): PrivateFieldGrant!
+  revokePrivateFieldAccess(boundedContext: String!, grantId: ID!): PrivateFieldGrant!
+}
+
+type ParkedDelivery {
+  id: String!
+  source: String!
+  kind: ParkedDeliveryKind!
+  identifier: String!
+  accessTokenId: String
+  targetBoundedContext: String
+  targetCommandType: String
+  requestJson: String!
+  error: String!
+  attemptCount: Int!
+  firstFailedAt: String!
+  lastFailedAt: String!
+  cursor: String!
+}
+
+enum ParkedDeliveryKind {
+  CROSS_CONTEXT_ROUTE
+  EXTERNAL_EVENT
+  COMMAND_TRIGGER
+  DEADLINE
+}
+
+type PayloadLimits {
+  boundedContext: String!
+  maxPayloadBytes: Int!
+  warnPayloadBytes: Int
+  maxPayloadBytesOverride: Int
+  warnPayloadBytesOverride: Int
+}
+
+type PrivateField {
+  field: String!
+  kind: PrivateFieldKind!
+  capability: String
+  addresseeField: String
+}
+
+type PrivateFieldGrant {
+  id: ID!
+  grantor: Role!
+  grantee: Role!
+  eventSequence: Int
+  commandId: ID
+  field: String
+  status: AccessTokenStatus!
+  createdAt: String!
+  revokedAt: String
+}
+
+input PrivateFieldInput {
+  field: String!
+  kind: PrivateFieldKind!
+  capability: String
+  addresseeField: String
+}
+
+enum PrivateFieldKind {
+  OWN
+  CAPABILITY
+  ADDRESSED
+}
+
+type Projection {
+  name: String!
+  schema: String!
+  schemaVersion: Int!
+  consumedEventTypes: [EventType!]!
+  sync: Boolean!
+  ownerTagKey: String
+  requiresCapability: String
+  caughtUpTo: Int
+  pendingRebuild: ProjectionRebuild
+  buildingRebuild: ProjectionRebuild
+}
+
+type ProjectionRebuild {
+  schema: String!
+  schemaVersion: Int!
+  consumedEventTypes: [EventType!]!
+  sync: Boolean!
+  caughtUpTo: Int
+  status: ProjectionRebuildStatus!
+}
+
+enum ProjectionRebuildStatus {
+  PENDING
+  BUILDING
+}
+
+type ProjectionRegistrationResult {
+  outcome: String!
+  projection: Projection
+  rebuild: ProjectionRebuild
+}
+
+type QueriedCommand {
+  id: String!
+  createdAt: String!
+  payload: String!
+  blobs: [BlobReference!]!
+}
+
+type QueriedEvent {
+  sequence: Int!
+  payload: String!
+  blobs: [BlobReference!]!
+}
+
+type Query {
+  boundedContexts: [BoundedContext!]!
+  capabilityOverview: [CapabilityOverviewEntry!]!
+  capabilityHistory(roleId: ID!, boundedContext: String!, asOf: String): CapabilityHistory!
+  masterKeys: [MasterKey!]!
+  capabilityDelegation(boundedContext: String!): CapabilityDelegation!
+  projections(boundedContext: String!): [Projection!]!
+  scheduledEventTypes(boundedContext: String!): [EventType!]!
+  eventTypes(boundedContext: String!): [EventType!]!
+  commandTypes(boundedContext: String!): [CommandType!]!
+  queryEvents(boundedContext: String!, eventTypes: [String!]!, tags: [TagInput!], afterSequence: Int, upToSequence: Int, correlationId: String): [QueriedEvent!]!
+  searchUsedTags(boundedContext: String!, key: String!, prefix: String, limit: Int, eventTypeName: String): [UsedTag!]!
+  countEvents(boundedContext: String!, eventTypes: [String!]!, tags: [TagInput!], correlationId: String): Int!
+  inspectEvent(boundedContext: String!, sequence: Int!): InspectedEvent!
+  epoch: String!
+  inspectSnapshot(boundedContext: String!, snapshotName: String!, tagValue: String!): InspectedSnapshot
+  fetchCommands(boundedContext: String!, commandTypes: [String!]!, afterCommandId: String, after: String, before: String, triggeredEvent: Int, correlationId: String): [QueriedCommand!]!
+  commandProposals(boundedContext: String!, commandTypeName: String, status: CommandProposalStatus, after: String): [CommandProposal!]!
+  dryRunCommand(boundedContext: String!, commandTypeName: String!, payload: String!): DryRunCommandPayload!
+  listPrivateFieldGrants(boundedContext: String!, grantorRoleId: ID): [PrivateFieldGrant!]!
+  parkedDeliveries(boundedContext: String!, after: String): [ParkedDelivery!]!
+  projectionSchema(boundedContext: String!, name: String!): Projection
+  projection(boundedContext: String!, name: String!, key: String, waitForSequence: Int): ProjectionResult!
+}
+
+type QueryItemMapping {
+  eventTypes: [String!]!
+  tagMappings: [TagMapping!]!
+  latest: Int
+  snapshot: String
+}
+
+type Role {
+  id: ID!
+  externalSubject: String!
+  name: String!
+  superadmin: Boolean!
+  status: RoleStatus!
+  createdAt: String!
+  revokedAt: String
+  identitySubjectKey: String
+}
+
+type RoleAccessMapping {
+  role: Role!
+  level: AccessLevel!
+  canReadSensitive: Boolean!
+  scope: String
+  capabilities: [String!]!
+  delegable: [String!]!
+  status: RoleStatus!
+}
+
+enum RoleStatus {
+  ACTIVE
+  REVOKED
+}
+
+type SensitiveField {
+  field: String!
+  subjectKey: String!
+  subjectField: String!
+}
+
+input SensitiveFieldInput {
+  field: String!
+  subjectKey: String!
+  subjectField: String!
+}
+
+input SubmitCommandInput {
+  commandTypeName: String!
+  payload: String!
+  idempotencyKey: String
+  correlationId: String
+  causationId: String
+}
+
+type SubmitCommandPayload {
+  accepted: Boolean!
+  rejectionReason: String
+  rejectionKind: String
+  deduplicated: Boolean!
+  correlationId: String
+  pendingApproval: Boolean!
+  proposalId: String
+  matchingEventsTruncated: Boolean
+  triggeredEventSequences: [Int]
+  matchingEvents: [MatchingEvent]
+}
+
+type SubmitCommandsItem {
+  result: SubmitCommandPayload
+  error: BatchItemError
+}
+
+type Subscription {
+  allEvents(boundedContext: String!, eventTypes: [String!], fromSequence: Int, epoch: String): QueriedEvent!
+  eventsByType(boundedContext: String!, eventType: String!, filters: [FilterInput!], fromSequence: Int, epoch: String): QueriedEvent!
+  projectionUpdates(boundedContext: String!, name: String!, key: String): ProjectionResult!
+}
+
+input TagInput {
+  key: String!
+  value: String
+  plaintext: Boolean
+}
+
+type TagMapping {
+  key: String!
+  field: String!
+  blind: Boolean!
+}
+
+input TagMappingInput {
+  key: String!
+  field: String!
+  blind: Boolean
+}
+
+type UsedTag {
+  key: String!
+  value: String
+}
+
+type WouldBeEvent {
+  eventTypeName: String!
+  payload: String!
+}

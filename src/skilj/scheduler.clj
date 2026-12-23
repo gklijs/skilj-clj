@@ -23,6 +23,8 @@
             [next.jdbc :as jdbc]
             [skilj.cron :as cron]
             [skilj.db :as db]
+            [skilj.encryption :as enc]
+            [skilj.payload-limits :as pl]
             [skilj.events :as events]
             [skilj.ids :as ids]
             [skilj.json :as json]
@@ -95,7 +97,7 @@
   Instant), `:sync-projections` (the declared projections by name),
   `:instance-id`."
   [ds context {:keys [name scheduled-payload] :as _definition}
-   ^Instant occurrence-at {:keys [now sync-projections instance-id] :or {instance-id ""}}]
+   ^Instant occurrence-at {:keys [now sync-projections instance-id key-service payload-limits] :or {instance-id ""}}]
   (let [^OffsetDateTime stamp (if now
                                  (OffsetDateTime/ofInstant (.truncatedTo now ChronoUnit/MICROS) ZoneOffset/UTC)
                                  (ids/now))
@@ -105,6 +107,15 @@
                                     :occurrence-at occurrence-at})
         payload-json (json/write-str payload)
         s (db/schema-ident context)
+        ;; The keys before any lock, as skilj resolves them. A scheduled event
+        ;; skilj can't encrypt is stored with its sensitive fields null.
+        fields (enc/sensitive-fields (:sensitive_fields (scheduled-row ds context name false)))
+        generation (when (seq fields) (enc/generation ds context))
+        keys (try (enc/resolve-keys! key-service ds context fields (json/read-str payload-json))
+                  (catch clojure.lang.ExceptionInfo e
+                    (if (= :sensitive-field-without-subject (:skilj/error (ex-data e)))
+                      ::redact
+                      (throw e))))
         event
         (jdbc/with-transaction [tx ds]
           (let [row (scheduled-row tx context name true)]
@@ -115,20 +126,37 @@
               (when-let [errs (seq (schema/errors (:schema row) payload-json))]
                 (throw (ex-info (str "scheduled payload of " name " doesn't match its schema: " (first errs))
                                 {:skilj/error :invalid-event-payload :event-type name :errors (vec errs)})))
+              (when (not= fields (enc/sensitive-fields (:sensitive_fields row)))
+                (throw (ex-info (str "event type " name " was registered again meanwhile; trying again next tick")
+                                {:skilj/error :registration-changed :event-type name})))
               (let [sequence (inc (:next_value (db/query-one tx [(str "SELECT next_value FROM " s
                                                                       ".sequence FOR UPDATE")])))
+                    parsed (json/read-str payload-json)
+                    {protected :payload key-ids :key-ids}
+                    (if (= ::redact keys)
+                      {:payload (enc/redact-all fields parsed) :key-ids []}
+                      (try (enc/protect fields parsed keys)
+                           (catch clojure.lang.ExceptionInfo x
+                             (if (= :sensitive-field-without-subject (:skilj/error (ex-data x)))
+                               {:payload (enc/redact-all fields parsed) :key-ids []}
+                               (throw x)))))
+                    _ (when (seq key-ids) (enc/lock-generation! tx context generation))
+                    stored-json (if (seq fields) (json/write-str protected) payload-json)
                     e {:bounded-context context
                        :sequence sequence
                        :event-type name
-                       :payload (json/read-keywordized payload-json)
-                       :payload-json payload-json
+                       :payload (json/read-keywordized stored-json)
+                       :payload-json stored-json
                        :tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings row)))
                                             (json/read-str payload-json))
                        :metadata {:type name :version (:schema_version row) :client-id "system"
                                   :created-at now :correlation-id (ids/token-id) :causation-id nil}
                        :origin {:kind "system_triggered"}}]
+                ;; As stored, after encryption (docs/architecture.md §238).
+                (pl/check-event! (pl/for-context (or payload-limits (pl/base {})) tx context) context e)
                 (db/execute! tx [(str "UPDATE " s ".sequence SET next_value = ?") sequence])
                 (events/insert-event! tx context e)
+                (enc/link-keys! tx context "event_encryption_keys" "event_sequence" sequence key-ids)
                 (projections/fold-into-sync-projections!
                  tx context sync-projections (projections/sync-projection-names tx context) e)
                 (let [at (OffsetDateTime/ofInstant occurrence-at ZoneOffset/UTC)]
@@ -187,7 +215,7 @@
   `contexts` (`{name definition}`); returns the events written. A failure
   is thrown with `:throw? true`, and otherwise logged and retried the next
   pass. Either way a failing occurrence holds back the ones after it."
-  [ds contexts ^Instant now {:keys [instance-id throw?]}]
+  [ds contexts ^Instant now {:keys [instance-id throw? key-service payload-limits]}]
   (vec
    (for [[context {:keys [event-types projections]}] contexts
          definition event-types
@@ -195,6 +223,8 @@
          e (try
              (tick-event-type! ds context definition now
                                {:instance-id instance-id
+                                :key-service key-service
+                                :payload-limits payload-limits
                                 :sync-projections (into {} (map (juxt :name identity))
                                                         (filter :sync projections))})
              (catch Exception e

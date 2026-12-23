@@ -11,6 +11,9 @@
      send `skilj_events` notifications."
   (:require [next.jdbc :as jdbc]
             [skilj.db :as db]
+            [skilj.approvals :as approvals]
+            [skilj.encryption :as enc]
+            [skilj.payload-limits :as pl]
             [skilj.events :as events]
             [skilj.ids :as ids]
             [skilj.json :as json]
@@ -113,8 +116,29 @@
                :version (:schema_version et)
                :payload-json payload-json
                :payload (json/read-keywordized payload-json)
+               :sensitive-fields (enc/sensitive-fields (:sensitive_fields et))
                :tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed)}))
           specs)))
+
+(defn- history-for-decide
+  "The matching events as decide sees them: sensitive fields decrypted
+  (skilj's decision history). The stored copies are what a rejection
+  returns."
+  [ds context key-service matching]
+  (let [types (registry/event-types ds context (distinct (map :event-type matching)))
+        fields-of (memoize #(enc/sensitive-fields (:sensitive_fields (get types %))))]
+    (enc/decision-history key-service ds context fields-of matching)))
+
+(defn- encrypt-row
+  "An event or command payload with its sensitive fields encrypted:
+  `{:payload-json .. :key-ids ..}`, provisioning the subjects' keys."
+  [key-service ds context fields payload-json]
+  (if (empty? fields)
+    {:payload-json payload-json :key-ids []}
+    (let [parsed (json/read-str payload-json)
+          keys (enc/resolve-keys! key-service ds context fields parsed)
+          {:keys [payload key-ids]} (enc/protect fields parsed keys)]
+      {:payload-json (json/write-str payload) :key-ids key-ids})))
 
 ;; --- submit -------------------------------------------------------------------
 
@@ -125,7 +149,7 @@
   payload on its schema. Returns the stored type (`:ct`), the `:decide`
   function, the payload (`:payload`, `:payload-json`), its consistency
   `:tags`, its `:consistency-query` and the effective `:query`."
-  [ds context command-type payload definition {:keys [correlation-id causation-id]}]
+  [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload]}]
   (check-writable! ds context)
   (ids/check-correlation-ids! correlation-id causation-id)
   (let [ct (or (registry/command-type ds context command-type)
@@ -138,7 +162,10 @@
                   {:command-type command-type :protections (vec p)}))
         decide (or (:decide definition)
                    (fail :no-decider (str "no decide function for " command-type) {:command-type command-type}))
-        payload-json (json/write-str payload)
+        ;; A caller's own JSON text (GraphQL's payload argument) is stored as it
+        ;; was sent, as skilj stores it; a payload given as data is written as
+        ;; skilj writes JSON.
+        payload-json (or raw-payload (json/write-str payload))
         _ (validate! :invalid-payload (str "payload of " command-type) (:schema ct) payload-json)
         parsed (json/read-str payload-json)
         tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct))) parsed)
@@ -161,22 +188,26 @@
   `{:accepted false :kind .. :reason ..}`; either way with the last 1000
   `:matching-events` decide saw. `opts` as `submit!` takes them; only
   `:authorise` and the ids are read."
-  [ds context command-type payload definition {:keys [authorise] :as opts}]
+  [ds context command-type payload definition {:keys [authorise key-service] :as opts}]
   (let [{:keys [decide payload query] :as prepared} (prepare ds context command-type payload definition opts)
         _ (when authorise (authorise prepared))
         now (ids/now)
         {read-events :events} (read-for-decision ds context query)
         matching (q/select-matching query read-events)
-        decision (run-decide decide payload matching command-type context now)
+        decision (run-decide decide payload (history-for-decide ds context key-service matching)
+                             command-type context now)
         shown (vec (take-last 1000 matching))]
     (if-let [{:keys [kind reason]} (:rejected decision)]
-      {:accepted false :kind kind :reason reason :matching-events shown}
+      {:accepted false :kind kind :reason reason :matching-events shown :all-matching-events matching}
       {:accepted true
        :events (mapv #(-> %
                           (select-keys [:event-type :payload :payload-json :tags])
                           (assoc :bounded-context context))
                      (build-events ds context (:accepted decision)))
-       :matching-events shown})))
+       :matching-events shown
+       :all-matching-events matching})))
+
+(declare submit-decided!)
 
 (defn submit!
   "Submits a command. `definition` is the command type's code side:
@@ -185,22 +216,52 @@
   `:causation-id`, `:idempotency-key`, `:instance-id`, `:sync-projections`
   (the declared projections by name), and `:authorise`, called with what
   `prepare` returns before anything is read, to refuse the submission by
-  throwing.
+  throwing. A command type with an approval policy is stored as a pending
+  proposal instead of being decided (see `skilj.approvals`), unless
+  `:approved` (an approval's own submission).
 
   Returns `{:outcome :accepted :command {..} :events [..]}`, `{:outcome
-  :rejected :kind .. :reason .. :matching-events [..]}` or `{:outcome
-  :deduplicated :sequences [..]}`."
+  :rejected :kind .. :reason .. :matching-events [..]}`, `{:outcome
+  :deduplicated :sequences [..]}` or `{:outcome :pending-approval
+  :proposal-id ..}`."
   [ds context command-type payload definition
-   {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections authorise]
-    :or {client-id "skilj-clj" instance-id ""} :as opts}]
-  (let [{:keys [ct decide payload-json payload tags consistency-query query] :as prepared}
+   {:keys [client-id correlation-id causation-id idempotency-key authorise key-service payload-limits]
+    :or {client-id "skilj-clj"} :as opts}]
+  (let [{:keys [ct payload-json] :as prepared}
         (prepare ds context command-type payload definition opts)
         _ (when authorise (authorise prepared))
-        causation-id (ids/present causation-id)
+        ;; A type with an approval policy is proposed, not decided (§221);
+        ;; an approval's own submission skips this.
+        routed (when-not (:approved opts)
+                 (approvals/route! ds context {:ct ct :command-type command-type :client-id client-id
+                                               :payload-json payload-json
+                                               :correlation-id (ids/present correlation-id)
+                                               :causation-id (ids/present causation-id)
+                                               :idempotency-key idempotency-key :key-service key-service
+                                               :payload-limits payload-limits}))]
+    (if (and routed (not= :ordinary (:outcome routed)))
+      routed
+      (submit-decided! ds context command-type prepared definition opts))))
+
+(defn- submit-decided!
+  [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query]} definition
+   {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections
+           key-service payload-limits]
+    :or {client-id "skilj-clj" instance-id ""}}]
+  (let [causation-id (ids/present causation-id)
         schema (db/schema-ident context)
         now (ids/now)
+        generation (enc/generation ds context)
+        command-fields (enc/sensitive-fields (:sensitive_fields ct))
+        ;; The command's own keys, before the lock, as skilj resolves them.
+        stored-command (encrypt-row key-service ds context command-fields payload-json)
+        ;; Inside the write's transaction, everything goes through its own
+        ;; connection: waiting on the pool for a second one could exhaust it.
+        decide-on (fn [connectable matching]
+                    (run-decide decide payload (history-for-decide connectable context key-service matching)
+                                command-type context now))
         {:keys [covered] read-events :events} (read-for-decision ds context query)
-        initial (run-decide decide payload (q/select-matching query read-events) command-type context now)
+        initial (decide-on ds (q/select-matching query read-events))
         correlation-id (or (ids/present correlation-id) (ids/token-id))
         result
         (jdbc/with-transaction [tx ds]
@@ -218,12 +279,20 @@
                                    vals vec)
                               read-events)
                     matching (q/select-matching query history)
-                    decision (if (seq delta)
-                               (run-decide decide payload matching command-type context now)
-                               initial)]
+                    decision (if (seq delta) (decide-on tx matching) initial)]
                 (if-let [{:keys [kind reason]} (:rejected decision)]
                   {:outcome :rejected :kind kind :reason reason :matching-events matching}
-                  (let [rows (build-events tx context (:accepted decision))
+                  (let [rows (mapv (fn [row]
+                                     (merge row (encrypt-row key-service tx context (:sensitive-fields row)
+                                                             (:payload-json row))))
+                                   (build-events tx context (:accepted decision)))
+                        ;; As stored - after encryption - and before anything
+                        ;; is written (docs/architecture.md §238).
+                        limits (pl/for-context (or payload-limits (pl/base {})) tx context)
+                        _ (pl/check! limits context :command command-type (:payload-json stored-command))
+                        _ (doseq [row rows] (pl/check! limits context :event (:event-type row) (:payload-json row)))
+                        _ (when (or (seq (:key-ids stored-command)) (some (comp seq :key-ids) rows))
+                            (enc/lock-generation! tx context generation))
                         external-id (ids/token-id)
                         sequences (mapv #(+ locked 1 %) (range (count rows)))
                         command-id (:id (db/query-one
@@ -233,7 +302,7 @@
                                                   " metadata_causation_id, consistency_tags, consistency_boundary,"
                                                   " consistency_query) VALUES (?,?,?,?,?,?,?,?,?,?::jsonb,?,?::jsonb)"
                                                   " RETURNING id")
-                                             external-id command-type payload-json command-type
+                                             external-id command-type (:payload-json stored-command) command-type
                                              (:schema_version ct) client-id now correlation-id causation-id
                                              (json/write-str (mapv q/tag->json tags))
                                              (q/boundary query history)
@@ -242,7 +311,7 @@
                                         {:bounded-context context
                                          :sequence sequence
                                          :event-type (:event-type row)
-                                         :payload (:payload row)
+                                         :payload (json/read-keywordized (:payload-json row))
                                          :payload-json (:payload-json row)
                                          :tags (:tags row)
                                          :metadata {:type (:event-type row) :version (:version row)
@@ -250,11 +319,14 @@
                                                     :correlation-id correlation-id :causation-id external-id}
                                          :origin {:kind "command_triggered" :command-id command-id}})
                                       rows sequences)]
+                    (enc/link-keys! tx context "command_encryption_keys" "command_id" command-id
+                                    (:key-ids stored-command))
                     (when (seq written)
                       (db/execute! tx [(str "UPDATE " schema ".sequence SET next_value = ?") (peek sequences)]))
                     (let [sync-names (projections/sync-projection-names tx context)]
-                      (doseq [e written]
+                      (doseq [[e row] (map vector written rows)]
                         (events/insert-event! tx context e)
+                        (enc/link-keys! tx context "event_encryption_keys" "event_sequence" (:sequence e) (:key-ids row))
                         (projections/fold-into-sync-projections! tx context sync-projections sync-names e)))
                     (when idempotency-key
                       (db/execute! tx [(str "INSERT INTO " schema ".idempotency_keys (command_type_name,"
