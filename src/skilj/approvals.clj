@@ -7,7 +7,8 @@
   `approve_command_proposal`, `reject_command_proposal` and
   `expire_command_proposals`, on the same tables, so either runtime may
   propose and either may decide."
-  (:require [clojure.tools.logging :as log]
+  (:require [skilj.blobs :as blobs]
+            [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
             [skilj.db :as db]
             [skilj.encryption :as enc]
@@ -77,6 +78,14 @@
       (when generation (enc/lock-generation! tx context generation))
       (let [p (db/query-one tx [(str "SELECT deadline_seconds FROM " s ".command_approval_policies"
                                      " WHERE command_type_name = ? FOR SHARE") command-type])
+            ;; The check, the proposal and its pins in one transaction: a
+            ;; proposal that exists can be approved as far as its blobs go.
+            ;; Held first, so two proposals of one blob queue (§239).
+            claims (blobs/claims (blobs/fields-of (:blob_fields ct)) stored)
+            blob-ids (mapv #(get-in % [:reference "$blob"]) claims)
+            _ (when p
+                (blobs/hold! tx context blob-ids now)
+                (blobs/check-claims! tx context claims))
             mappings (:tag_mappings (db/query-one tx [(str "SELECT tag_mappings::text AS tag_mappings FROM " s
                                                            ".command_types WHERE name = ? FOR SHARE") command-type]))]
         (if (or (nil? p) (nil? mappings))
@@ -100,7 +109,8 @@
                                                                 command-type client-id idempotency-key])
                                               :triggered_event_sequences (#(.getArray ^java.sql.Array %)) vec))]
                 (do (.rollback ^java.sql.Connection tx) {:outcome :deduplicated :sequences sequences})
-                {:outcome :pending-approval :proposal-id id})
+                (do (blobs/pin! tx context "command_proposal" id blob-ids)
+                    {:outcome :pending-approval :proposal-id id}))
               (if-let [existing (db/query-one tx [(str "SELECT id FROM " s ".command_proposals WHERE command_type_name = ?"
                                                        " AND metadata_client_id = ? AND idempotency_key = ? AND " open-key)
                                                   command-type client-id idempotency-key])]
@@ -264,13 +274,16 @@
                      reason now id])
     (proposal ds context id)))
 
-(defn- subject-forgotten-since? [ds context fields payload-json since]
+(defn- subject-forgotten-since?
+  "Whether a subject the payload names through its type's sensitive or
+  subject-encrypted blob fields lost its key since `since`."
+  [ds context fields blob-fields payload-json since]
   (let [parsed (try (json/read-str payload-json) (catch Exception _ nil))]
     (boolean
      (some (fn [[k v]]
              (db/query-one ds [(str "SELECT 1 FROM " (db/schema-ident context) ".encryption_keys WHERE subject_key = ?"
                                     " AND subject_value = ? AND status = 'destroyed' AND destroyed_at >= ?") k v since]))
-           (when parsed (enc/subjects fields parsed))))))
+           (when parsed (distinct (concat (enc/subjects fields parsed) (blobs/subjects blob-fields parsed))))))))
 
 (defn approve!
   "skilj's `approve_command_proposal`: claims the proposal, decides its
@@ -281,7 +294,8 @@
   (let [now (now-odt)
         p (claim! ds context id gr role :approve now)
         _ (settle-reclaimed! ds context p now)
-        ct (or (db/query-one ds [(str "SELECT sensitive_fields::text AS sensitive_fields FROM " (db/schema-ident context)
+        ct (or (db/query-one ds [(str "SELECT sensitive_fields::text AS sensitive_fields, blob_fields::text AS blob_fields"
+                                      " FROM " (db/schema-ident context)
                                       ".command_types WHERE name = ?") (:command_type_name p)])
                (do (release! ds context id)
                    ;; skilj's row_not_found: a database error.
@@ -297,7 +311,7 @@
                                (json/write-str (enc/reveal fields parsed
                                                            (fn [k v] (enc/active-data-key key-service ds context k v)))))))
                        (catch Exception e
-                         (when (subject-forgotten-since? ds context fields (:payload p) (:created_at p))
+                         (when (subject-forgotten-since? ds context fields (blobs/fields-of (:blob_fields ct)) (:payload p) (:created_at p))
                            (finish! ds context id "forgotten" nil nil nil now)
                            (fail :command-proposal-subject-forgotten
                                  "a subject this command proposal names was forgotten, so it can no longer be approved"))

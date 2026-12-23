@@ -591,7 +591,15 @@
            :event-sequence (:sequence row)}
           grants context))
 
-(defn- blobs-of [payload-json] [])
+(defn blob-references
+  "skilj-graphql's `blob_references`: the BlobReference objects of the
+  well-formed references a rendered payload shows - after redaction, so a
+  private blob field the reader isn't entitled to isn't listed."
+  [rendered]
+  (mapv (fn [{:keys [field reference]}]
+          {"field" field "id" (get reference "$blob") "sha256" (get reference "sha256")
+           "size" (str (get reference "size")) "mediaType" (get reference "media_type")})
+        ((requiring-resolve 'skilj.blobs/rendered-refs) rendered)))
 
 (resolve! "queryEvents"
           (fn [ctx {:strs [boundedContext eventTypes tags afterSequence upToSequence correlationId]} _]
@@ -600,8 +608,8 @@
                   tags (query-tags ctx boundedContext gr tags)
                   grants (grantee-grants (ds ctx) boundedContext (:role-id gr))
                   max (get-in ctx [:engine :max-events-per-read] 1000)]
-              (mapv (fn [row] {"sequence" (:sequence row) "payload" (render-event ctx gr boundedContext grants row)
-                               "blobs" (blobs-of (:payload row))})
+              (mapv (fn [row] (let [rendered (render-event ctx gr boundedContext grants row)]
+                                {"sequence" (:sequence row) "payload" rendered "blobs" (blob-references rendered)}))
                     (events-matching ctx boundedContext gr {:types types :tags tags :after afterSequence :up-to upToSequence
                                                             :correlation-id correlationId :max max})))))
 
@@ -1009,15 +1017,16 @@
                   grants (grantee-grants (ds ctx) boundedContext (:role-id gr))
                   r (access/role (ds ctx) (:role-id gr))]
               (mapv (fn [c]
-                      (let [ct (ct-rows (:command_type_name c))]
+                      (let [ct (ct-rows (:command_type_name c))
+                            rendered (render ctx gr r {:payload-json (:payload c)
+                                                       :sensitive-fields (json-list (:sensitive_fields ct))
+                                                       :private-fields (json-list (:private_fields ct))
+                                                       :client-id (:metadata_client_id c) :command-id (:id c)}
+                                             grants boundedContext)]
                         {"id" (:external_id c)
                          "createdAt" (rfc3339 (db/->instant (:metadata_created_at c)))
-                         "payload" (render ctx gr r {:payload-json (:payload c)
-                                                     :sensitive-fields (json-list (:sensitive_fields ct))
-                                                     :private-fields (json-list (:private_fields ct))
-                                                     :client-id (:metadata_client_id c) :command-id (:id c)}
-                                           grants boundedContext)
-                         "blobs" []}))
+                         "payload" rendered
+                         "blobs" (blob-references rendered)}))
                     page))))
 
 ;; --- bounded context administration -------------------------------------------------

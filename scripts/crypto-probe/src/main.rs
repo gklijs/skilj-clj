@@ -25,6 +25,12 @@
 //!   rewraps the stored tags from generation <from> to the next with rotate_blind_tag.
 //! crypto-probe db-blind-forget <database url> <context> <subject key> <subject value>
 //!   forget_subject_in_blind_tags; prints how many events lost a tag.
+//! crypto-probe <key file> db-blob-upload <database url> <context> <subject key|-> <subject value|-> <file>
+//!   uploads the file's bytes as a blob with skilj's upload_blob (PostgresBlobStore),
+//!   encrypted for the subject unless it is "-", and prints the reference JSON.
+//! crypto-probe <key file> db-blob-read <database url> <context> <id>
+//!   reads the blob with skilj's read_blob and prints its bytes in hex, or
+//!   "none" when there is no live blob, or "error: .." when its stream fails.
 //! crypto-probe reserved-schemas
 //!   prints the JSON Schema texts skilj registers its reserved event types under
 //!   ({"EventRetracted": "<schema text>", ..}), which resources/skilj/reserved_event_types.json holds.
@@ -123,6 +129,39 @@ async fn main() {
         let state = skilj_core::db::assign_encryption_key(&pool, &ks, &args[4], Some(&args[5]), true, None)
             .await.unwrap();
         println!("{}", state.provider);
+        return;
+    }
+    if args[2].starts_with("db-blob-") {
+        use futures_util::StreamExt;
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let store = skilj_core::db::PostgresBlobStore::new(pool.clone());
+        if args[2] == "db-blob-upload" {
+            let subject = (args[5] != "-").then(|| skilj_core::db::BlobSubject {
+                subject_key: &args[5],
+                subject_value: &args[6],
+                key_service: &ks,
+            });
+            let bytes = futures_util::stream::iter(vec![Ok(std::fs::read(&args[7]).unwrap())]).boxed();
+            let reference = skilj_core::db::upload_blob(
+                &pool, &store, &args[4], "application/octet-stream", bytes,
+                skilj_core::blob::DEFAULT_MAX_BLOB_BYTES, subject, jiff::Timestamp::now(),
+            ).await.unwrap();
+            println!("{}", serde_json::to_string(&reference).unwrap());
+        } else {
+            match skilj_core::db::read_blob(&pool, &store, &args[4], &args[5], Some(&ks)).await.unwrap() {
+                None => println!("none"),
+                Some((_, mut stream)) => {
+                    let mut out = Vec::new();
+                    while let Some(chunk) = stream.next().await {
+                        match chunk {
+                            Ok(chunk) => out.extend(chunk),
+                            Err(e) => { println!("error: {e}"); return; }
+                        }
+                    }
+                    println!("{}", hex(&out));
+                }
+            }
+        }
         return;
     }
     if args[2].starts_with("db-") {

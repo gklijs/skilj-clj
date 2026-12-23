@@ -84,7 +84,9 @@
    "payload_does_not_match_schema" 400 "payload_too_large" 413
    "reserved_idempotency_key_prefix" 400 "idempotency_key_too_long" 400
    "dedupe_and_idempotency_key" 400 "epoch_changed" 409 "sync_projection_not_declared" 503
-   "schema_incompatible" 409 "tag_mapping_key_dropped" 409 "not_processed" 409})
+   "schema_incompatible" 409 "tag_mapping_key_dropped" 409 "not_processed" 409
+   "blob_too_large" 413 "blob_reference_invalid" 400 "invalid_blob_field" 400 "subject_key_reserved" 400
+   "blob_upload_not_allowed" 403 "blob_not_found" 404})
 
 (def ^:private codes
   "skilj's code for each `:skilj/error` the port raises, where the two
@@ -111,6 +113,7 @@
                  "batch_too_large" 400
                  (statuses code 500))
         message (or (::message data)
+                    ({"blob_store_error" "an internal blob store error occurred"} code)
                     (message-for code (merge (into {} (map (fn [[k v]] [(name k) v])) data)
                                              (when-let [v (or (:projection data) (:event-type data))] {"0" v})
                                              {"CORRELATION_ID_MAX_LEN" 200 "SUBJECT_KEY" "secret"}))
@@ -381,9 +384,8 @@
           (refuse 403 "grant_scope_mismatch"))))))
 
 (defn- protected-row! [row]
-  (when-let [p (seq (cond-> ((requiring-resolve 'skilj.registry/protections) row)
-                      (seq (json/read-str (or (:sensitive_fields row) "[]"))) (conj :sensitive-fields)))]
-    (refuse 500 "unsupported" (str (:name row) " declares " (vec p) ", which skilj-clj can't park yet"))))
+  (when (seq (json/read-str (or (:sensitive_fields row) "[]")))
+    (refuse 500 "unsupported" (str (:name row) " declares [:sensitive-fields], which skilj-clj can't park yet"))))
 
 (defn- post-parked-deliveries [engine request]
   (let [b (body-of request {:name "ParkedDeliveryRequest"
@@ -422,15 +424,21 @@
             (refuse 400 "dedupe_and_idempotency_key"))
         req (cond-> req
               key (assoc "idempotencyKey" key)
-              ;; skilj's `protect_source_content` (sensitive and blob fields
-              ;; are refused above).
-              (and external? (seq (json/read-str (or (:private_fields row) "[]"))))
+              ;; skilj's `protect_source_content` (sensitive fields are
+              ;; refused above).
+              (and external? (or (seq (json/read-str (or (:private_fields row) "[]")))
+                                 ((requiring-resolve 'skilj.blobs/subject-encrypted?)
+                                  ((requiring-resolve 'skilj.blobs/fields-of) (:blob_fields row)))))
               (assoc "sourceContent" "[redacted]"))
         parse-time #(java.time.OffsetDateTime/ofInstant (ts/parse %)
                                                         java.time.ZoneOffset/UTC)
-        delivery
-        (db-query-one
-         ds [(str "WITH et_token AS MATERIALIZED ("
+        blob-fields ((requiring-resolve 'skilj.blobs/fields-of) (:blob_fields row))
+        delivery-id
+        ((requiring-resolve 'skilj.blobs/park-holding!)
+         ds context blob-fields (get req "payload") ((requiring-resolve 'skilj.ids/now))
+         (fn [tx]
+        (:id (db-query-one
+         tx [(str "WITH et_token AS MATERIALIZED ("
                   "SELECT et.tag_mappings FROM " s ".access_tokens tok JOIN " s ".event_types et"
                   " ON et.name = tok.event_type_name WHERE ? = 'external_event' AND tok.id = ?"
                   " AND tok.kind = 'external_event' FOR SHARE OF et),"
@@ -457,8 +465,8 @@
              ((requiring-resolve 'skilj.ids/token-id)) (get b "source") kind (get b "identifier") (:id token)
              (json/write-str req) (get b "error") (get b "attemptCount")
              (parse-time (get b "firstFailedAt")) ((requiring-resolve 'skilj.ids/now))
-             kind (json/write-str req) (json/write-str req) kind (json/write-str req) (json/write-str req)])]
-    (ok 201 (array-map "id" (:id delivery)))))
+             kind (json/write-str req) (json/write-str req) kind (json/write-str req) (json/write-str req)]))))]
+    (ok 201 (array-map "id" delivery-id))))
 
 ;; --- reads ---------------------------------------------------------------------
 
@@ -494,6 +502,262 @@
   [request]
   (reduce (fn [m [k v]] (if (= "filter" k) (update m "filter" (fnil conj []) v) (assoc m k v)))
           {} (query-pairs (:query request))))
+
+;; --- blobs (skilj-rest's blobs.rs) ----------------------------------------------
+
+(defn- blob-caller
+  "Who a blob route's `Authorization: Bearer` header names: a JWT (three
+  dot-separated parts) is a Role, `<id>.<secret>` a token."
+  [engine request]
+  (let [h (or (header request "authorization") (refuse 401 "missing_credential"
+                                                       "missing Authorization: Bearer <id>.<secret> header"))
+        malformed #(refuse 401 "malformed_credential"
+                           "Authorization header is not a well-formed \"<id>.<secret>\" bearer credential")
+        unrecognised #(refuse 401 "unrecognised_credential" "no AccessToken matches this credential")
+        c (if (str/starts-with? h "Bearer ") (subs h 7) (malformed))]
+    (if (= 2 (count (filter #{\.} c)))
+      (let [idp (or (:identity-provider engine) (unrecognised))]
+        {:role (try ((requiring-resolve 'skilj.access/role-for-jwt) (:ds engine) idp c)
+                    (catch Exception _ (unrecognised)))})
+      (let [i (str/index-of c ".")]
+        (when (or (nil? i) (zero? i) (= i (dec (count c)))) (malformed))
+        {:token (tokens/authenticate (:ds engine) c)}))))
+
+(defn- valid-subject-component? [^String v max-chars]
+  (let [cps (.toArray (.codePoints v))]
+    (and (pos? (alength cps)) (<= (alength cps) max-chars)
+         (not-any? #(Character/isISOControl (int %)) cps))))
+
+(defn- upload-subject
+  "The paired `?subjectKey` / `?subjectValue`, validated, or nil."
+  [{:strs [subjectKey subjectValue]}]
+  (cond
+    (and (nil? subjectKey) (nil? subjectValue)) nil
+    (and subjectKey subjectValue)
+    (do (when-not (valid-subject-component? subjectKey 256)
+          (refuse 400 "invalid_request" "subjectKey must be 1..=256 non-control characters"))
+        (when-not (valid-subject-component? subjectValue 1024)
+          (refuse 400 "invalid_request" "subjectValue must be 1..=1024 non-control characters"))
+        (when (= "secret" subjectKey) (refuse 400 "subject_key_reserved" (message-for "subject_key_reserved" {"SUBJECT_KEY" "secret"})))
+        [subjectKey subjectValue])
+    :else (refuse 400 "invalid_request" "subjectKey and subjectValue go together")))
+
+(defn- type-ties-subject-to-owner?
+  "skilj-rest's `type_ties_subject_to_owner`."
+  [subject-key {:keys [owner mappings blob-fields]}]
+  (boolean
+   (when owner
+     (or (= owner subject-key)
+         (let [matching (filter #(= subject-key (:subject-key %)) blob-fields)]
+           (and (seq matching)
+                (every? (fn [{:keys [subject-field]}]
+                          (or (nil? subject-field)
+                              (some #(and (not (get % "blind")) (= owner (get % "key")) (= subject-field (get % "field")))
+                                    mappings)))
+                        matching)))))))
+
+(defn- role-ties-subject-to-owner?
+  "skilj-rest's `role_ties_subject_to_owner`."
+  [subject-key types]
+  (or (boolean (some #(= subject-key (:owner %)) types))
+      (let [declaring (filter (fn [t] (some #(= subject-key (:subject-key %)) (:blob-fields t))) types)]
+        (and (seq declaring) (every? #(type-ties-subject-to-owner? subject-key %) declaring)))))
+
+(defn- type-meta [row]
+  {:owner (:owner_tag_key row)
+   :mappings (or (json/read-str (or (:tag_mappings row) "[]")) [])
+   :blob-fields ((requiring-resolve 'skilj.blobs/fields-of) (:blob_fields row))})
+
+(def ^:private type-meta-columns
+  "owner_tag_key, tag_mappings::text AS tag_mappings, blob_fields::text AS blob_fields")
+
+(defn- upload-token-policy
+  "A writing token's upload policy: active, its type opted in, its bounded
+  context active; anything that isn't such a token of this bounded context
+  is `unrecognised_credential`."
+  [engine context token]
+  (let [unrecognised #(refuse 401 "unrecognised_credential" "no AccessToken matches this credential")
+        _ (when-not (and token (#{:external-event :direct-creation :command} (:kind token))
+                         (= context (:bounded-context token)))
+            (unrecognised))
+        s ((requiring-resolve 'skilj.db/schema-ident) context)
+        q (requiring-resolve 'skilj.db/query-one)
+        row (if (= :command (:kind token))
+              (q (:ds engine) [(str "SELECT " type-meta-columns ", rest_trigger_allowed AS allowed FROM " s
+                                    ".command_types WHERE name = ?") (:command-type token)])
+              (q (:ds engine) [(str "SELECT " type-meta-columns ", " (if (= :external-event (:kind token))
+                                                                       "external_creation_allowed"
+                                                                       "direct_creation_allowed")
+                                    " AS allowed FROM " s ".event_types WHERE name = ?") (:event-type token)]))]
+    (when-not row (unrecognised))
+    (when-not (= :active (:status token)) (refuse 403 "token_not_active"))
+    (when-not (:allowed row)
+      (refuse 403 (case (:kind token)
+                    :external-event "external_creation_not_allowed"
+                    :direct-creation "direct_creation_not_allowed"
+                    :command "rest_trigger_not_allowed")))
+    (when-not (= "active" (:status (q (:ds engine) ["SELECT status FROM bounded_contexts WHERE name = ?" context])))
+      (refuse 409 "bounded_context_archived"))
+    (assoc (type-meta row) :scope (:scope token))))
+
+(defn- db-query [ds sql-params] ((requiring-resolve 'skilj.db/query) ds sql-params))
+
+(defn- post-blob [engine request context]
+  (let [caller (blob-caller engine request)
+        ds (:ds engine)
+        q (requiring-resolve 'skilj.db/query-one)
+        bc (or (q ds ["SELECT status FROM bounded_contexts WHERE name = ?" context])
+               (refuse 401 "unrecognised_credential" "no AccessToken matches this credential"))
+        auth (if-let [role (:role caller)]
+               (let [gr ((requiring-resolve 'skilj.access/grant) ds (:id role) context)]
+                 (when-not (and gr (contains? (:capabilities gr) "blob-upload"))
+                   (refuse 403 "blob_upload_not_allowed" "this grant doesn't hold the blob-upload capability"))
+                 {:role gr})
+               {:token (upload-token-policy engine context (:token caller))})
+        _ (when-not (= "active" (:status bc)) (refuse 409 "bounded_context_archived"))
+        [subject-key subject-value :as subject] (upload-subject (query-params request))
+        s ((requiring-resolve 'skilj.db/schema-ident) context)]
+    (if-let [gr (:role auth)]
+      (let [types (mapv type-meta (concat (db-query ds [(str "SELECT " type-meta-columns " FROM " s ".event_types")])
+                                          (db-query ds [(str "SELECT " type-meta-columns " FROM " s ".command_types")])))]
+        (when-not (some (fn [t] (some #(= subject-key (:subject-key %)) (:blob-fields t))) types)
+          (refuse 400 "invalid_request"
+                  "no registered event or command type in this bounded context declares a blob field for this subject"))
+        (when (and subject (:scope gr) (role-ties-subject-to-owner? subject-key types) (not= subject-value (:scope gr)))
+          (refuse 403 "grant_scope_mismatch")))
+      (let [policy (:token auth)]
+        (when-not (some #(= subject-key (:subject-key %)) (:blob-fields policy))
+          (refuse 400 "invalid_request" "this token's type declares no blob field for this subject"))
+        (when (and subject (:scope policy) (type-ties-subject-to-owner? subject-key policy)
+                   (not= subject-value (:scope policy)))
+          (refuse 403 "grant_scope_mismatch"))))
+    (let [media-type (let [ct (header request "content-type")]
+                       (if (and (string? ct) (seq ct) (<= (alength (.getBytes ^String ct "UTF-8")) 255))
+                         ct
+                         (refuse 400 "invalid_request" "a blob upload needs a Content-Type")))
+          body (or (:body-stream request) (:body request) "")
+          reference ((requiring-resolve 'skilj.blobs/upload!)
+                     ds (:blob-store engine) context media-type body
+                     {:max-bytes (:max-blob-bytes engine) :subject-key subject-key :subject-value subject-value
+                      :key-service (:key-service engine)})]
+      (ok 201 reference))))
+
+(defn- blob-readable-by-grant?
+  "skilj's `blob_access_for_mapping`: some event (or, for an admin grant,
+  command) referencing the blob shows it rendered for the grant - owner
+  scope, private field grants - and for a blob with a subject the grant may
+  read that subject's sensitive fields."
+  [engine context id gr role]
+  (let [ds (:ds engine)
+        blob ((requiring-resolve 'skilj.blobs/blob) ds context id)
+        s ((requiring-resolve 'skilj.db/schema-ident) context)
+        q (requiring-resolve 'skilj.db/query-one)
+        scoped? (fn [owner tags-text]
+                  (or (nil? (:scope gr)) (nil? owner)
+                      (some #(and (= owner (get % "key")) (= (:scope gr) (get % "value")))
+                            (json/read-str (or tags-text "[]")))))]
+    (boolean
+     (when (and blob (= :active (:status gr)))
+       (when (if-let [[k v] (:subject blob)]
+               (or (:can-read-sensitive gr)
+                   (and (= (:external-subject role) v)
+                        (or (nil? (:identity-subject-key role)) (= k (:identity-subject-key role)))))
+               true)
+         (let [render (requiring-resolve 'skilj.graphql.resolvers/render)
+               grants ((requiring-resolve 'skilj.graphql.resolvers/grantee-grants) ds context (:role-id gr))
+               ctx {:engine (dissoc engine :key-service)}]
+           ((requiring-resolve 'skilj.blobs/readable?)
+            ds context id
+            (fn [{:keys [event_sequence command_id]}]
+              (cond
+                event_sequence
+                (when-let [e (q ds [(str "SELECT e.payload, e.metadata_client_id, e.tags::text AS tags, t.owner_tag_key,"
+                                         " t.sensitive_fields::text AS s, t.private_fields::text AS p FROM " s ".events e"
+                                         " JOIN " s ".event_types t ON t.name = e.event_type_name WHERE e.sequence = ?")
+                                    event_sequence])]
+                  (when (scoped? (:owner_tag_key e) (:tags e))
+                    (render ctx gr role {:payload-json (:payload e) :sensitive-fields (json/read-str (:s e))
+                                         :private-fields (json/read-str (:p e)) :client-id (:metadata_client_id e)
+                                         :event-sequence event_sequence}
+                            grants context)))
+                (and command_id (= :admin (:level gr)))
+                (when-let [c (q ds [(str "SELECT c.payload, c.metadata_client_id, c.consistency_tags::text AS tags,"
+                                         " t.owner_tag_key, t.sensitive_fields::text AS s, t.private_fields::text AS p FROM "
+                                         s ".commands c JOIN " s ".command_types t ON t.name = c.command_type_name"
+                                         " WHERE c.id = ?") command_id])]
+                  (when (scoped? (:owner_tag_key c) (:tags c))
+                    (render ctx gr role {:payload-json (:payload c) :sensitive-fields (json/read-str (:s c))
+                                         :private-fields (json/read-str (:p c)) :client-id (:metadata_client_id c)
+                                         :command-id command_id}
+                            grants context))))))))))))
+
+(defn- blob-readable-by-token?
+  "skilj's `blob_access_for_token`: an event of the token's own type
+  references it with the field visible under REST's redaction (private
+  fields null); a blob with a subject never, since REST never decrypts."
+  [engine context id token]
+  (let [ds (:ds engine)
+        blob ((requiring-resolve 'skilj.blobs/blob) ds context id)
+        s ((requiring-resolve 'skilj.db/schema-ident) context)
+        q (requiring-resolve 'skilj.db/query-one)
+        t (q ds [(str "SELECT owner_tag_key, event_read_allowed, private_fields::text AS p FROM " s
+                      ".event_types WHERE name = ?") (:event-type token)])
+        private (keep #(get % "field") (json/read-str (or (:p t) "[]")))]
+    (boolean
+     (when (and blob (nil? (:subject blob)) (:event_read_allowed t))
+       ((requiring-resolve 'skilj.blobs/readable?)
+        ds context id
+        (fn [{:keys [event_sequence]}]
+          (when-let [e (and event_sequence
+                            (q ds [(str "SELECT payload, tags::text AS tags FROM " s ".events"
+                                        " WHERE sequence = ? AND event_type_name = ?") event_sequence (:event-type token)]))]
+            (when (or (nil? (:scope token)) (nil? (:owner_tag_key t))
+                      (some #(and (= (:owner_tag_key t) (get % "key")) (= (:scope token) (get % "value")))
+                            (json/read-str (or (:tags e) "[]"))))
+              (json/write-str (reduce (fn [p f]
+                                        (let [[outer inner] (str/split f #"\." 2)]
+                                          (cond (nil? inner) (if (contains? p outer) (assoc p outer nil) p)
+                                                (and (map? (get p outer)) (contains? (get p outer) inner))
+                                                (assoc-in p [outer inner] nil)
+                                                :else p)))
+                                      (json/read-str (:payload e)) private))))))))))
+
+(defn- get-blob [engine request context id]
+  (let [caller (blob-caller engine request)
+        ds (:ds engine)
+        q (requiring-resolve 'skilj.db/query-one)
+        not-found #(refuse 404 "blob_not_found" "no such blob")]
+    (when-not (q ds ["SELECT 1 FROM bounded_contexts WHERE name = ?" context]) (not-found))
+    (when-not (if-let [role (:role caller)]
+                (if-let [gr ((requiring-resolve 'skilj.access/grant) ds (:id role) context)]
+                  (blob-readable-by-grant? engine context id gr role)
+                  false)
+                (let [token (:token caller)]
+                  (when-not (and token (= :event-read (:kind token)))
+                    (refuse 401 "unrecognised_credential" "no AccessToken matches this credential"))
+                  (and (= :active (:status token)) (= context (:bounded-context token))
+                       (blob-readable-by-token? engine context id token))))
+      (not-found))
+    (let [{:keys [reference stream]} (or ((requiring-resolve 'skilj.blobs/read-blob)
+                                          ds (:blob-store engine) context id (:key-service engine))
+                                         (not-found))]
+      {:status 200
+       :headers {"content-disposition" "attachment"
+                 "x-content-type-options" "nosniff"
+                 "content-type" (get reference "media_type")
+                 "content-length" (str (get reference "size"))}
+       :body stream})))
+
+(defn- blob-route
+  "The blob route `path` names, as `[methods handler]`, or nil."
+  [path]
+  (when-let [[_ rest] (re-matches #"/v1/blobs/(.+)" path)]
+    (let [parts (str/split rest #"/" -1)]
+      (cond
+        (and (= 1 (count parts)) (seq (first parts)))
+        {"POST" (fn [engine request] (post-blob engine request (first parts)))}
+        (and (= 2 (count parts)) (every? seq parts))
+        {"GET" (fn [engine request] (get-blob engine request (first parts) (second parts)))}))))
 
 (def ^:private operator-names
   "equals, contains, is_like, greater_than, less_than, near, similar_color, in_subnet, in")
@@ -630,7 +894,7 @@
    "/v1/parked-deliveries" {"POST" post-parked-deliveries}})
 
 (defn- render [{:keys [status body] :as response}]
-  (if (string? body)
+  (if (or (string? body) (instance? java.io.InputStream body))
     response
     (-> response
         (assoc :body (json/write-ordered body))
@@ -644,7 +908,7 @@
     (if (and (= "/graphql" path) (:identity-provider engine))
       (((requiring-resolve 'skilj.graphql/handler) engine) request)
     (render
-     (if-let [methods (routes path)]
+     (if-let [methods (or (routes path) (blob-route path))]
        (if-let [route (methods (str/upper-case (or method "")))]
          (try
            (route engine request)
@@ -671,7 +935,9 @@
    :path (try (.getPath (java.net.URI. uri)) (catch Exception _ uri))
    :query query-string
    :headers headers
-   :body (if body (slurp body :encoding "UTF-8") "")})
+   :body (if (and body (not (str/starts-with? uri "/v1/blobs/"))) (slurp body :encoding "UTF-8") "")
+   ;; A blob upload's bytes, as they came.
+   :body-stream (when (and body (str/starts-with? uri "/v1/blobs/")) body)})
 
 (defn start-server!
   "Serves the REST surface - and, with an identity provider, GraphQL on
@@ -691,6 +957,8 @@
                     (catch Throwable t
                       (log/error t "skilj: an HTTP request failed")
                       {:status 500 :headers {} :body ""})))
-                {:ip host :port port :thread threads :legacy-return-value? false})]
+                {:ip host :port port :thread threads :legacy-return-value? false
+                 ;; An upload is refused past the blob limit by the route itself.
+                 :max-body (int (min Integer/MAX_VALUE (max 8388608 (+ 1024 (or (:max-blob-bytes engine) 0)))))})]
     {:port (hk/server-port server)
      :stop (fn [] @(hk/server-stop! server {:timeout 1000}))}))

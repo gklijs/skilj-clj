@@ -13,7 +13,8 @@
     skilj.rest-body-test
     skilj.timestamp-test
     skilj.integration-test
-    skilj.graphql-test])
+    skilj.graphql-test
+    skilj.blobs-test])
 
 (defn run [& _]
   (apply require test-namespaces)

@@ -16,6 +16,7 @@
   (:require [skilj.access :as access]
             [skilj.adapters :as adapters]
             [skilj.blind :as blind]
+            [skilj.blobs :as blobs]
             [skilj.commands :as commands]
             [skilj.context :as context]
             [skilj.db :as db]
@@ -98,7 +99,12 @@
                                   48 hours); nil keeps them forever. The worker deletes expired ones
                                   in every bounded context, as skilj does
     :deadline-retention           how long a resolved deadline (fired, cancelled, parked or forgotten)
-                                  is kept, a java.time.Duration (default 30 days); nil keeps them"
+                                  is kept, a java.time.Duration (default 30 days); nil keeps them
+    :blob-store                   where blob bytes are kept, a skilj.blobs/BlobStore (default the
+                                  bounded context's own blob_bytes table, as skilj's PostgresBlobStore)
+    :max-blob-bytes               the most bytes one blob may hold (default 64 MiB)
+    :blob-orphan-grace            how long an uploaded blob nothing references survives, a
+                                  java.time.Duration (default 24 hours)"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
            read-cursor-checkout-lease key-provider identity-provider blind-index-key
@@ -146,12 +152,18 @@
                     :bootstrap (atom (when identity-provider (access/bootstrap-secret ds)))
                     :max-events-per-read (max 1 (or max-events-per-read 1000))
                     :read-cursor-checkout-lease (or read-cursor-checkout-lease (java.time.Duration/ofMinutes 5))
+                    :blob-store (or (:blob-store options) (blobs/postgres-store ds))
+                    :max-blob-bytes (or (:max-blob-bytes options) blobs/default-max-blob-bytes)
+                    :blob-orphan-grace (or (:blob-orphan-grace options) blobs/default-orphan-grace)
                     :subscriptions subscriptions}]
         (assoc engine :stop-worker
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
                                  :tick-deadlines (fn [] (run-routes! engine) (run-deadlines! engine))
                                  :retention (:retention engine)
+                                 :collect-blobs (fn [] (blobs/collect-all! ds (:blob-store engine) (:blob-orphan-grace engine)))
+                                 :blob-collection-interval-ms (min 60000 (max 1 (.toMillis ^java.time.Duration
+                                                                                         (:blob-orphan-grace engine))))
                                  :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
@@ -589,6 +601,44 @@
   [engine context subject-key subject-value]
   (erasure/forget! (:ds engine) context subject-key subject-value)
   nil)
+
+(defn upload-blob!
+  "Uploads a blob to `context` - skilj's UploadBlob, in-process, so without
+  access checks - and returns the reference a payload carries in a declared
+  blob field: `{\"$blob\" id \"sha256\" .. \"size\" .. \"media_type\" ..}`.
+  `bytes` is an InputStream, a byte array or a string. `opts`:
+  `:subject-key` and `:subject-value`, to encrypt the bytes under that
+  subject's data key (the field declaring them names the same subject).
+  Upload first, append second: a blob nothing references is collected after
+  the engine's `:blob-orphan-grace`."
+  ([engine context media-type bytes] (upload-blob! engine context media-type bytes {}))
+  ([engine context media-type bytes {:keys [subject-key subject-value]}]
+   (when-not (= (nil? subject-key) (nil? subject-value))
+     (throw (ex-info "subject-key and subject-value go together" {:skilj/error :invalid-request})))
+   (when-not (= "active" (:status (db/query-one (:ds engine) ["SELECT status FROM bounded_contexts WHERE name = ?" context])))
+     (throw (ex-info (str "bounded context " context " is archived or doesn't exist")
+                     {:skilj/error :bounded-context-archived :bounded-context context})))
+   (blobs/upload! (:ds engine) (:blob-store engine) context media-type bytes
+                  {:max-bytes (:max-blob-bytes engine) :subject-key subject-key :subject-value subject-value
+                   :key-service (:key-service engine)})))
+
+(defn read-blob
+  "A blob's bytes - skilj's ReadBlob, in-process, so without access checks:
+  `{:reference .. :stream InputStream}`, the bytes checked against the
+  reference as they are read (an IOException at the end when they don't
+  match), or nil when there is no such blob, it was deleted or its subject
+  forgotten. Close the stream."
+  [engine context id]
+  (blobs/read-blob (:ds engine) (:blob-store engine) context id (:key-service engine)))
+
+(defn collect-blobs!
+  "Runs one blob collection pass now, rather than waiting for the worker:
+  in every bounded context, pins whose holder is gone are dropped, pending
+  blobs past the engine's `:blob-orphan-grace` that nothing holds are
+  deleted, and deleted blobs' bytes removed from the store, as are those a
+  deleted bounded context left behind."
+  [engine]
+  (blobs/collect-all! (:ds engine) (:blob-store engine) (:blob-orphan-grace engine)))
 
 (defn reveal
   "An event (or any `{:event-type :payload-json}` of the context) with its

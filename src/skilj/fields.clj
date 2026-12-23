@@ -63,15 +63,19 @@
 (defn valid-capability-name? [s]
   (boolean (and s (<= 1 (alength (.getBytes ^String s "UTF-8")) 64) (re-matches #"[a-z0-9_-]+" s))))
 
-(defn valid-private-fields? [parsed fields]
+(defn valid-private-fields?
+  "skilj's `valid_private_fields_with_blobs`: a declared blob field counts
+  as a field too - it holds a reference, and a private one redacts to null."
+  ([parsed fields] (valid-private-fields? parsed fields []))
+  ([parsed fields blob-fields]
   (or (empty? fields)
       (and (has-properties? parsed)
            (every? (fn [{:keys [field kind capability addressee-field]}]
-                     (and (field-kind parsed field)
+                     (and (or (field-kind parsed field) (some #(= field (:field %)) blob-fields))
                           (case kind
                             "own" (and (nil? capability) (nil? addressee-field))
                             "capability" (and (valid-capability-name? capability) (nil? addressee-field))
                             "addressed" (and (nil? capability) addressee-field
                                              (some? (field-kind parsed addressee-field))))))
-                   fields))))
+                   fields)))))
 

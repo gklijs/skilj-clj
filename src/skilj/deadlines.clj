@@ -216,20 +216,24 @@
 
 (defn- subject-forgotten?
   "Whether a subject the row's payload names (through its target type's
-  sensitive fields) was forgotten since the row was created."
+  sensitive or subject-encrypted blob fields) was forgotten since the row
+  was created."
   [ds row]
-  (let [ct (db/query-one ds [(str "SELECT sensitive_fields::text AS s FROM " (db/schema-ident (:target_bounded_context row))
+  (let [ct (db/query-one ds [(str "SELECT sensitive_fields::text AS s, blob_fields::text AS b FROM "
+                                  (db/schema-ident (:target_bounded_context row))
                                   ".command_types WHERE name = ?") (:target_command_type row)])
         fields (mapv (fn [{:strs [field subject_key subject_field]}] {:field field :subject-key subject_key :subject-field subject_field})
                      (or (some-> ct :s json/read-str) []))
+        blob-fields ((requiring-resolve 'skilj.blobs/fields-of) (:b ct))
         payload (try (json/read-str (:payload row)) (catch Exception _ nil))]
     (boolean
-     (and (seq fields) (map? payload)
+     (and (or (seq fields) (some :subject-key blob-fields)) (map? payload)
           (some (fn [[k v]]
                   (db/query-one ds [(str "SELECT 1 FROM " (db/schema-ident (:target_bounded_context row)) ".encryption_keys"
                                          " WHERE subject_key = ? AND subject_value = ? AND status = 'destroyed'"
                                          " AND destroyed_at >= ?") k v (:created_at row)]))
-                ((requiring-resolve 'skilj.encryption/subjects) fields payload))))))
+                (distinct (concat ((requiring-resolve 'skilj.encryption/subjects) fields payload)
+                                  ((requiring-resolve 'skilj.blobs/subjects) blob-fields payload))))))))
 
 (defn- resolve-if-forgotten! [ds s row now]
   (when (try (subject-forgotten? ds row) (catch Exception _ false))
@@ -252,7 +256,12 @@
         (let [target (db/schema-ident (:target_bounded_context row))
               request (or (try (json/read-str (:payload row)) (catch Exception _ nil)) (:payload row))]
           (log/errorf "skilj: deadline %s: its command failed %d times - parking it: %s" (:id row) attempt message)
-          (db/execute! ds [(str "INSERT INTO " target ".parked_deliveries (id, source, kind, identifier, access_token_id,"
+          ((requiring-resolve 'skilj.blobs/park-holding!)
+           ds (:target_bounded_context row)
+           ((requiring-resolve 'skilj.blobs/type-fields) ds (:target_bounded_context row) "command_types" (:target_command_type row))
+           request now
+           (fn [tx]
+          (:id (db/query-one tx [(str "INSERT INTO " target ".parked_deliveries (id, source, kind, identifier, access_token_id,"
                                 " target_bounded_context, target_command_type, request_json, error, attempt_count,"
                                 " first_failed_at, last_failed_at, tags) SELECT ?, ?, 'deadline', ?, NULL, ?, ?, ?::jsonb, ?, ?, ?, ?,"
                                 " COALESCE((SELECT " target ".extract_plain_tags(ct.tag_mappings, ?::jsonb::text) FROM "
@@ -261,10 +270,10 @@
                                 " target_bounded_context = EXCLUDED.target_bounded_context,"
                                 " target_command_type = EXCLUDED.target_command_type, request_json = EXCLUDED.request_json,"
                                 " error = EXCLUDED.error, attempt_count = EXCLUDED.attempt_count,"
-                                " last_failed_at = EXCLUDED.last_failed_at, tags = EXCLUDED.tags")
+                                " last_failed_at = EXCLUDED.last_failed_at, tags = EXCLUDED.tags RETURNING id")
                            (ids/token-id) (str "deadline:" (:schedule_name row)) (:id row) (:target_bounded_context row)
                            (:target_command_type row) (json/write-str request) message attempt (odt first-failed) now
-                           (json/write-str request) (:target_command_type row)])
+                           (json/write-str request) (:target_command_type row)]))))
           (db/execute! ds [(str "UPDATE " s ".deadlines SET status = 'parked', resolved_at = ?, attempt_count = ?,"
                                 " last_error = ?, payload = '{}' WHERE id = ? AND status = 'firing'")
                            now attempt message (:id row)])

@@ -1,14 +1,15 @@
 (ns skilj.graphql.registration
   "skilj-graphql's type registration: `registerEventType` and
   `registerCommandType`, with skilj's checks in skilj's order
-  (`register_event_type`/`register_command_type`) and its upserts. Blob
-  fields, which skilj-clj doesn't maintain, are refused (`unsupported`). `registerProjection` writes a projection's
+  (`register_event_type`/`register_command_type`) and its upserts, blob
+  fields included. `registerProjection` writes a projection's
   registration as skilj does; folding a new sync projection over existing
   events needs its fold, so such a projection must be declared."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [next.jdbc :as jdbc]
             [skilj.access :as access]
+            [skilj.blobs :as blobs]
             [skilj.db :as db]
             [skilj.fields :as fields]
             [skilj.graphql :as g]
@@ -44,14 +45,15 @@
 (defn- check-fields!
   "The checks register_event_type and register_command_type share, from the
   tag mappings up to and including the overlaps."
-  [{:keys [parsed tag-mappings owner-tag-key sensitive-fields private-fields blob-fields]}]
+  [{:keys [schema-text parsed tag-mappings owner-tag-key sensitive-fields private-fields blob-fields]} existing]
   (when-not (valid-tag-mappings? parsed tag-mappings) (fail :invalid-tag-mapping))
   (when-not (valid-owner-tag-key? tag-mappings owner-tag-key) (fail :invalid-owner-tag-key))
   (when-not (valid-sensitive-fields? parsed sensitive-fields) (fail :invalid-sensitive-field))
   (when (some #(= "secret" (:subject-key %)) sensitive-fields) (fail :subject-key-reserved))
-  (when-not (valid-private-fields? parsed private-fields) (fail :invalid-private-field))
-  (when (seq blob-fields)
-    (throw (g/coded-error "unsupported" "skilj-clj doesn't register blob fields; register this type through skilj (Rust)")))
+  (when-not (valid-private-fields? parsed private-fields blob-fields) (fail :invalid-private-field))
+  (blobs/check! schema-text blob-fields sensitive-fields)
+  (when (and existing (not (blobs/subjects-unchanged? (blobs/fields-of (:blob_fields existing)) blob-fields)))
+    (throw @blobs/subject-changed-error))
   (when (some #(and (not (:blind %)) (some (fn [s] (= (:field s) (:field %))) sensitive-fields)) tag-mappings)
     (fail :sensitive-field-tag-overlap))
   (when (or (some #(and (not (:blind %)) (some (fn [p] (= (:field p) (:field %))) private-fields)) tag-mappings)
@@ -101,12 +103,15 @@
                            {:field field :kind (case (str kind) "CAPABILITY" "capability" "ADDRESSED" "addressed" "own")
                             :capability capability :addressee-field addresseeField})
                          privateFields)
-   :blob-fields (vec blobFields)})
+   :blob-fields (mapv (fn [{:strs [field subjectKey subjectField]}]
+                        {:field field :subject-key subjectKey :subject-field subjectField})
+                      blobFields)})
 
 (defn- stored-json
   "The declaration's jsonb columns, as skilj serialises them."
-  [{:keys [tag-mappings sensitive-fields private-fields]}]
-  {:tag-mappings (json/write-str (mapv (fn [{:keys [key field blind]}] (cond-> {"key" key "field" field} blind (assoc "blind" true)))
+  [{:keys [tag-mappings sensitive-fields private-fields blob-fields]}]
+  {:blob-fields (json/write-str (blobs/->json blob-fields))
+   :tag-mappings (json/write-str (mapv (fn [{:keys [key field blind]}] (cond-> {"key" key "field" field} blind (assoc "blind" true)))
                                       tag-mappings))
    :sensitive-fields (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
                                              {"field" field "subject_key" subject-key "subject_field" subject-field})
@@ -144,19 +149,20 @@
           bc (active-context! ctx boundedContext)
           s (db/schema-ident boundedContext)
           existing (db/query-one (ds ctx) [(str "SELECT schema, schema_version, tag_mappings::text AS tag_mappings,"
+                                                " blob_fields::text AS blob_fields,"
                                                 " system_triggered_allowed FROM " s ".event_types WHERE name = ?") name])
           policy (some-> missedOccurrencePolicy str policies)]
       (when (not= "active" (:status bc)) (fail :bounded-context-archived))
       (check-common! d)
       (when-let [reserved (some-> (get @reserved-schemas name) json/read-str)]
         (when (not= reserved (:parsed d)) (fail :reserved-event-type-name)))
-      (check-fields! d)
+      (check-fields! d existing)
       (when (and systemTriggeredAllowed (or (nil? systemTriggeredSchedule) (nil? policy)))
         (fail :missing-schedule-or-policy))
       (check-blind! (:tag-mappings d) (:owner-tag-key d) systemTriggeredAllowed)
       (check-evolution! existing d)
       (check-stored-blind! ctx boundedContext (:tag-mappings d))
-      (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
+      (let [{:keys [tag-mappings sensitive-fields private-fields blob-fields]} (stored-json d)
             newly-scheduled (and systemTriggeredAllowed (not (:system_triggered_allowed existing)))
             version (cond (nil? existing) 1
                           (= (:schema existing) (:schema-text d)) (:schema_version existing)
@@ -168,7 +174,7 @@
                                   " owner_tag_key, sensitive_fields, external_creation_allowed, direct_creation_allowed,"
                                   " system_triggered_allowed, system_triggered_schedule, missed_occurrence_policy,"
                                   " schedule_position, last_fired_at, event_read_allowed, private_fields, blob_fields)"
-                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?,?,?,?,?,NULL,?,?::jsonb,'[]'::jsonb)"
+                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?,?,?,?,?,NULL,?,?::jsonb,?::jsonb)"
                                   " ON CONFLICT (name) DO UPDATE SET schema = EXCLUDED.schema,"
                                   " schema_version = EXCLUDED.schema_version, tag_mappings = EXCLUDED.tag_mappings,"
                                   " owner_tag_key = EXCLUDED.owner_tag_key, sensitive_fields = EXCLUDED.sensitive_fields,"
@@ -185,7 +191,7 @@
                              name (:schema-text d) version tag-mappings (:owner-tag-key d) sensitive-fields
                              (boolean externalCreationAllowed) (boolean directCreationAllowed)
                              (boolean systemTriggeredAllowed) systemTriggeredSchedule policy
-                             (when newly-scheduled (ids/now)) (boolean eventReadAllowed) private-fields])
+                             (when newly-scheduled (ids/now)) (boolean eventReadAllowed) private-fields blob-fields])
             (registry/rederive-tags! tx boundedContext "event_types" name (some-> previous json/read-str)
                                      (json/read-str tag-mappings) tag-mappings))))
       (notify-registration-changed! ctx)
@@ -207,15 +213,16 @@
     (let [d (declaration args)
           bc (active-context! ctx boundedContext)
           s (db/schema-ident boundedContext)
-          existing (db/query-one (ds ctx) [(str "SELECT schema, schema_version, tag_mappings::text AS tag_mappings FROM "
+          existing (db/query-one (ds ctx) [(str "SELECT schema, schema_version, tag_mappings::text AS tag_mappings,"
+                                                " blob_fields::text AS blob_fields FROM "
                                                 s ".command_types WHERE name = ?") name])]
       (when (not= "active" (:status bc)) (fail :bounded-context-archived))
       (check-common! d)
-      (check-fields! d)
+      (check-fields! d existing)
       (check-blind! (:tag-mappings d) (:owner-tag-key d) false)
       (check-evolution! existing d)
       (check-stored-blind! ctx boundedContext (:tag-mappings d))
-      (let [{:keys [tag-mappings sensitive-fields private-fields]} (stored-json d)
+      (let [{:keys [tag-mappings sensitive-fields private-fields blob-fields]} (stored-json d)
             version (cond (nil? existing) 1
                           (= (:schema existing) (:schema-text d)) (:schema_version existing)
                           :else (inc (:schema_version existing)))]
@@ -224,14 +231,14 @@
                                                                ".command_types WHERE name = ? FOR UPDATE") name]))]
             (db/execute! tx [(str "INSERT INTO " s ".command_types (name, schema, schema_version, tag_mappings,"
                                   " owner_tag_key, sensitive_fields, rest_trigger_allowed, private_fields, blob_fields)"
-                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?::jsonb,'[]'::jsonb)"
+                                  " VALUES (?,?,?,?::jsonb,?,?::jsonb,?,?::jsonb,?::jsonb)"
                                   " ON CONFLICT (name) DO UPDATE SET schema = EXCLUDED.schema,"
                                   " schema_version = EXCLUDED.schema_version, tag_mappings = EXCLUDED.tag_mappings,"
                                   " owner_tag_key = EXCLUDED.owner_tag_key, sensitive_fields = EXCLUDED.sensitive_fields,"
                                   " rest_trigger_allowed = EXCLUDED.rest_trigger_allowed,"
                                   " private_fields = EXCLUDED.private_fields, blob_fields = EXCLUDED.blob_fields")
                              name (:schema-text d) version tag-mappings (:owner-tag-key d) sensitive-fields
-                             (boolean restTriggerAllowed) private-fields])
+                             (boolean restTriggerAllowed) private-fields blob-fields])
             (registry/rederive-tags! tx boundedContext "command_types" name (some-> previous json/read-str)
                                      (json/read-str tag-mappings) tag-mappings)))
         (notify-registration-changed! ctx)

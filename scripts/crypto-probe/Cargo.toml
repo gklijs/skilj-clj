@@ -13,3 +13,4 @@ skilj-core = { path = "../../../skilj/skilj-core" }
 tokio = { version = "1", features = ["full"] }
 jiff = "0.2"
 serde_json = "1"
+futures-util = "0.3"

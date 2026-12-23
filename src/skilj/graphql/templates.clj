@@ -37,7 +37,9 @@
                            {"field" field "kind" (str/upper-case kind) "capability" capability
                             "addresseeField" addressee_field})
                          (json-list (:private_fields row)))
-   "blobFields" (json-list (:blob_fields row))
+   "blobFields" (mapv (fn [{:strs [field subject_key subject_field]}]
+                        {"field" field "subjectKey" subject_key "subjectField" subject_field})
+                      (json-list (:blob_fields row)))
    "externalCreationAllowed" (:external_creation_allowed row)
    "directCreationAllowed" (:direct_creation_allowed row)
    "systemTriggeredAllowed" (:system_triggered_allowed row)

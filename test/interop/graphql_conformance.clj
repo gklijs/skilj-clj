@@ -86,6 +86,16 @@
     (sequential? x) (mapv mask x)
     :else x))
 
+(def ^:private document-filed
+  (let [ref-schema {"type" "object" "properties" {"$blob" {"type" "string"} "sha256" {"type" "string"}
+                                                  "size" {"type" "integer"} "media_type" {"type" "string"}}}]
+    {:name "DocumentFiled"
+     :schema {"type" "object" "properties" {"id" {"type" "string"} "doc" ref-schema "hidden" ref-schema}}
+     :tag-mappings [{:key "document" :field "id"}]
+     :blob-fields [{:field "doc"} {:field "hidden"}]
+     :private-fields [{:field "hidden" :kind :own}]
+     :direct-creation-allowed true}))
+
 (defn- cases
   "[name caller query]: `%u` in a query is replaced by a value unique to each
   server (ZR, ZC), and either is replaced back in the answer; `ctx_%l` is
@@ -116,6 +126,15 @@
         reg-schema-2 (json/write-str {"type" "object" "properties" {"amount" {"type" "integer"} "account" {"type" "string"}
                                                                      "note" {"type" "string"} "extra" {"type" "string"}}
                                       "required" ["amount" "account"]})
+        blob-ref {"type" "object" "properties" {"$blob" {"type" "string"} "sha256" {"type" "string"}
+                                                 "size" {"type" "integer"} "media_type" {"type" "string"}}}
+        blob-schema (json/write-str {"type" "object" "properties" {"amount" {"type" "integer"} "account" {"type" "string"}
+                                                                    "note" {"type" "string"} "doc" blob-ref
+                                                                    "docs" {"type" "array" "items" blob-ref}}
+                                     "required" ["amount" "account"]})
+        register-blobs (fn [name blobs & [sensitive private]]
+                         (register-event name "[{key: \"account\", field: \"account\"}]" (or sensitive "[]") (or private "[]")
+                                         (str "blobFields: " blobs ",")))
         reg-schema-broken (json/write-str {"type" "object" "properties" {"amount" {"type" "string"} "account" {"type" "string"}
                                                                           "note" {"type" "string"} "extra" {"type" "string"}}
                                            "required" ["amount" "account"]})]
@@ -259,6 +278,22 @@
      ["register a private sensitive field" :admin (register-event "Bad%u" "[]" "[{field: \"note\", subjectKey: \"customer\", subjectField: \"account\"}]" "[{field: \"note\", kind: OWN}]" "") {"s" reg-schema}]
      ["register a schedule-less system type" :admin (str/replace (register-event "Bad%u" "[]" "[]" "[]" "") "systemTriggeredAllowed: false" "systemTriggeredAllowed: true") {"s" reg-schema}]
      ["register a reserved name" :admin (register-event "EventRetracted" "[]" "[]" "[]" "") {"s" reg-schema}]
+     ["register blob fields" :admin (register-blobs "Blob%u" "[{field: \"doc\"}, {field: \"docs\", subjectKey: \"customer\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["register them again" :admin (register-blobs "Blob%u" "[{field: \"doc\"}, {field: \"docs\", subjectKey: \"customer\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["give a blob field a subject" :admin (register-blobs "Blob%u" "[{field: \"doc\", subjectKey: \"customer\", subjectField: \"account\"}, {field: \"docs\", subjectKey: \"customer\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["change a blob field's subject" :admin (register-blobs "Blob%u" "[{field: \"doc\", subjectKey: \"customer\", subjectField: \"account\"}, {field: \"docs\", subjectKey: \"supplier\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["drop a blob field's subject" :admin (register-blobs "Blob%u" "[{field: \"doc\", subjectKey: \"customer\", subjectField: \"account\"}, {field: \"docs\"}]") {"s" blob-schema}]
+     ["a blob field the schema doesn't have" :admin (register-blobs "Bad%u" "[{field: \"nope\"}]") {"s" blob-schema}]
+     ["an empty blob field" :admin (register-blobs "Bad%u" "[{field: \"\"}]") {"s" blob-schema}]
+     ["a blob field twice" :admin (register-blobs "Bad%u" "[{field: \"doc\"}, {field: \"doc\"}]") {"s" blob-schema}]
+     ["half a blob subject" :admin (register-blobs "Bad%u" "[{field: \"doc\", subjectKey: \"customer\"}]") {"s" blob-schema}]
+     ["a blob subject field the schema doesn't have" :admin (register-blobs "Bad%u" "[{field: \"doc\", subjectKey: \"customer\", subjectField: \"nope\"}]") {"s" blob-schema}]
+     ["a blob field with the reserved subject key" :admin (register-blobs "Bad%u" "[{field: \"doc\", subjectKey: \"secret\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["a blob field that is sensitive" :admin (register-blobs "Bad%u" "[{field: \"note\"}]" "[{field: \"note\", subjectKey: \"customer\", subjectField: \"account\"}]") {"s" blob-schema}]
+     ["a private blob field" :admin (register-blobs "PBlob%u" "[{field: \"doc\"}]" "[]" "[{field: \"doc\", kind: OWN}]") {"s" blob-schema}]
+     ["a blob command type" :admin (str/replace (register-command "BlobCmd%u" "") "privateFields: []," "privateFields: [], blobFields: [{field: \"doc\"}],") {"s" blob-schema}]
+     ["query events with blobs" :admin "{ queryEvents(boundedContext: \"banking\", eventTypes: [\"DocumentFiled\"]) { sequence payload blobs { field id sha256 size mediaType } } }"]
+     ["query events with blobs as the reader" :reader "{ queryEvents(boundedContext: \"banking\", eventTypes: [\"DocumentFiled\"]) { sequence blobs { field id } } }"]
      ["register an event type as a reader" :reader (register-event "Bad%u" "[]" "[]" "[]" "") {"s" reg-schema}]
      ["register a command type" :admin (register-command "RegCmd%u" "requiresApproval: true, approvalRole: \"approver\", approvalDeadlineSeconds: 60,") {"s" reg-schema}]
      ["register it without approval" :admin (register-command "RegCmd%u" "requiresApproval: false,") {"s" reg-schema}]
@@ -432,7 +467,7 @@
         _ (when (get claimed "errors") (throw (ex-info "couldn't claim the superadmin" claimed)))
         superadmin (sign "conformance-superadmin")
         app (skilj/start! {:database-url url :client-id "graphql-conformance" :background? false
-                           :contexts {"banking" banking/context}
+                           :contexts {"banking" (update banking/context :event-types conj document-filed)}
                            :identity-provider {:jwks-url (:url jwks) :issuer issuer :audiences [audience]}})
         server (skilj/start-rest-server! app {:host "127.0.0.1"})
         clj-url (str "http://127.0.0.1:" (:port server) "/graphql")
@@ -480,6 +515,11 @@
                                      first_failed_at, last_failed_at) VALUES (?, 'conformance', ?, ?, ?, ?, ?, ?::jsonb,
                                      'it failed', 2, '2026-01-02T03:04:05.123456Z', '2026-01-03T00:00:00Z')"
                                     id kind id token (when target "banking") target (json/write-str request)]))
+        ;; An event with a blob in a public and in a private field.
+        _ (let [t (skilj/create-direct-creation-token! app "banking" "DocumentFiled")
+                public (skilj/upload-blob! app "banking" "application/pdf" "public")
+                private (skilj/upload-blob! app "banking" "text/plain" "private")]
+            (skilj/create-direct-event! app (:credential t) {:payload {:id "d1" :doc public :hidden private}}))
         callers {:anonymous nil :superadmin superadmin :nobody (sign "conformance-nobody")
                  :reader (sign "conformance-reader") :admin (sign demo-admin)}
         failures (atom 0)

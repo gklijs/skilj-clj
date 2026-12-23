@@ -11,7 +11,9 @@
 # With a Postgres admin URL it also checks the keys in a fresh database: each
 # side finds the data key the other provisioned. The same goes for blind tags:
 # each side starts on the blind_tags rows the other registered, and reads what
-# the other rotated or erased.
+# the other rotated or erased. And blobs: each side reads the blobs the other
+# uploaded, plain and sealed in frames for a subject, and an erasure ends both
+# sides' reads.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"

@@ -13,6 +13,7 @@
             [skilj.db :as db]
             [skilj.approvals :as approvals]
             [skilj.blind :as blind]
+            [skilj.blobs :as blobs]
             [skilj.encryption :as enc]
             [skilj.payload-limits :as pl]
             [skilj.events :as events]
@@ -122,10 +123,6 @@
                          (fail :unregistered-event-type
                                (str "event type " event-type " isn't registered in " context)
                                {:event-type event-type}))
-                  _ (when-let [p (seq (registry/protections et))]
-                      (fail :protected-type (str "event type " event-type " declares " (vec p)
-                                                 ", which skilj-clj can't write")
-                            {:event-type event-type :protections (vec p)}))
                   payload-json (json/write-str payload)
                   parsed (json/read-str payload-json)]
               (validate! :invalid-event-payload (str "payload of " event-type) (:schema et) payload-json)
@@ -134,6 +131,7 @@
                :payload-json payload-json
                :payload (json/read-keywordized payload-json)
                :sensitive-fields (enc/sensitive-fields (:sensitive_fields et))
+               :blob-fields (blobs/fields-of (:blob_fields et))
                ;; A retraction or doubt carries its target's tags (skilj.stances).
                :tags (or (:tags spec)
                          (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings et))) parsed
@@ -176,10 +174,6 @@
                (fail :unregistered-command-type
                      (str "command type " command-type " isn't registered in " context)
                      {:command-type command-type}))
-        _ (when-let [p (seq (registry/protections ct))]
-            (fail :protected-type (str "command type " command-type " declares " (vec p)
-                                       ", which skilj-clj can't write")
-                  {:command-type command-type :protections (vec p)}))
         decide (or (:decide definition)
                    (fail :no-decider (str "no decide function for " command-type) {:command-type command-type}))
         ;; A caller's own JSON text (GraphQL's payload argument) is stored as it
@@ -337,10 +331,16 @@
                         limits (pl/for-context (or payload-limits (pl/base {})) tx context)
                         _ (pl/check! limits context :command command-type (:payload-json stored-command))
                         _ (doseq [row rows] (pl/check! limits context :event (:event-type row) (:payload-json row)))
+                        sequences (mapv #(+ locked 1 %) (range (count rows)))
+                        ;; Every blob reference is to a blob this bounded
+                        ;; context holds, before anything is written (§239).
+                        blob-claims (into (blobs/claims (blobs/fields-of (:blob_fields ct)) (:payload-json stored-command))
+                                          (mapcat (fn [row sequence] (blobs/claims (:blob-fields row) (:payload-json row) sequence))
+                                                  rows sequences))
+                        _ (blobs/check-claims! tx context blob-claims)
                         _ (when (or (seq (:key-ids stored-command)) (some (comp seq :key-ids) rows))
                             (enc/lock-generation! tx context generation))
                         external-id (ids/token-id)
-                        sequences (mapv #(+ locked 1 %) (range (count rows)))
                         command-id (:id (db/query-one
                                          tx [(str "INSERT INTO " schema ".commands (external_id,"
                                                   " command_type_name, payload, metadata_type, metadata_version,"
@@ -374,6 +374,7 @@
                         (events/insert-event! tx context e)
                         (enc/link-keys! tx context "event_encryption_keys" "event_sequence" (:sequence e) (:key-ids row))
                         (projections/fold-into-sync-projections! tx context sync-projections sync-names e)))
+                    (blobs/record-claims! tx context blob-claims command-id now)
                     (when idempotency-key
                       (db/execute! tx [(str "INSERT INTO " schema ".idempotency_keys (command_type_name,"
                                             " client_id, idempotency_key, triggered_event_sequences, created_at)"

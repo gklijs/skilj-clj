@@ -164,6 +164,49 @@
                      (trail "EncryptionKeyAssigned"))))
           (finally (skilj/stop! app)))))
     (when url
+      ;; Blobs in one database: each side reads what the other uploaded,
+      ;; plain and sealed in frames for a subject, and an erasure on one
+      ;; side ends the other's reads.
+      (let [app (skilj/start! {:database-url url :background? false :key-provider provider
+                               :contexts {"files" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}})
+            ds (:ds app)
+            hex (fn [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
+            clj-read (fn [id] (when-let [{:keys [stream]} (skilj/read-blob app "files" id)]
+                                (with-open [^java.io.InputStream s stream] (hex (.readAllBytes s)))))
+            rust-read (fn [id] (probe binary key-file "db-blob-read" url "files" id))
+            sizes [0 5 65536 65537 140000]]
+        (try
+          (doseq [n sizes, subject [nil "c1"]]
+            (let [data (byte-array (map #(unchecked-byte (* 7 %)) (range n)))
+                  what (str n " bytes" (when subject " for a subject"))
+                  clj-ref (skilj/upload-blob! app "files" "application/octet-stream" data
+                                              (if subject {:subject-key "customer" :subject-value subject} {}))
+                  file (str dir "/blob.bin")
+                  _ (with-open [o (java.io.FileOutputStream. file)] (.write o data))
+                  rust-ref (json/read-str (probe binary key-file "db-blob-upload" url "files"
+                                                 (if subject "customer" "-") (or subject "-") file))]
+              (check (str "Rust reads the blob Clojure uploaded, " what) (hex data) (rust-read (get clj-ref "$blob")))
+              (check (str "Clojure reads the blob Rust uploaded, " what) (hex data) (clj-read (get rust-ref "$blob")))
+              (check (str "both store the reference alike, " what)
+                     (dissoc rust-ref "$blob" "sha256") (dissoc (into {} clj-ref) "$blob" "sha256"))
+              (check (str "the rows alike, " what)
+                     (vec
+                           (skilj.db/query ds ["SELECT x.size, x.media_type, x.state, x.subject_key, x.subject_value,
+                                                octet_length(b.bytes) AS stored FROM bc_files.blobs x JOIN bc_files.blob_bytes b
+                                                ON b.storage_key = x.storage_key WHERE x.id = ?" (get rust-ref "$blob")]))
+                     (vec
+                           (skilj.db/query ds ["SELECT x.size, x.media_type, x.state, x.subject_key, x.subject_value,
+                                                octet_length(b.bytes) AS stored FROM bc_files.blobs x JOIN bc_files.blob_bytes b
+                                                ON b.storage_key = x.storage_key WHERE x.id = ?" (get clj-ref "$blob")])))))
+          (check "one key for the subject, whoever provisioned it" [1]
+                 (mapv :n (skilj.db/query ds ["SELECT count(*) AS n FROM bc_files.encryption_keys GROUP BY subject_value"])))
+          (let [sealed (get (json/read-str (probe binary key-file "db-blob-upload" url "files" "customer" "c1"
+                                                    (do (spit (str dir "/blob.bin") "x") (str dir "/blob.bin")))) "$blob")]
+            (skilj/forget-subject! app "files" "customer" "c1")
+            (check "Rust reads nothing of a subject Clojure forgot" "none" (rust-read sealed))
+            (check "nor does Clojure" nil (clj-read sealed)))
+          (finally (skilj/stop! app)))))
+    (when url
       ;; Blind tags in one database: what each side registers, rotates and
       ;; erases, the other accepts and reads alike.
       (let [k0 (apply str (repeat 32 "01"))

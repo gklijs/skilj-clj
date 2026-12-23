@@ -252,12 +252,6 @@
           (is (= :invalid-payload
                  (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1"})
                                              (catch clojure.lang.ExceptionInfo e e)))))))
-        (testing "an event type with blob fields"
-          (q app "UPDATE bc_wallet.event_types SET blob_fields = '[{\"field\":\"amount\"}]'
-                  WHERE name = 'Deposited' RETURNING name")
-          (is (= :protected-type
-                 (:skilj/error (ex-data (try (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1})
-                                             (catch clojure.lang.ExceptionInfo e e)))))))
         (finally (skilj/stop! app))))))
 
 (def ^:private noted-context

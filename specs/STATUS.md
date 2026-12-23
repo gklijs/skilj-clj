@@ -136,6 +136,22 @@ listed here as a gap.
   blind tags under their own keys; GraphQL looks a value up by its plaintext
   (`blind_tag_lookup_not_granted`). The hashes, fingerprints, registration, rotation and
   erasure are checked against skilj-core's own code (`scripts/encryption-interop.sh`).
+- Blobs, the claim check (§239): `BlobField` declared on event and command types
+  (`:blob-fields`, and `blobFields` over GraphQL) with skilj's checks
+  (`blob_field_problems`, a subject never changed or dropped, a blob field may be private),
+  `UploadBlob` and `ReadBlob` in-process and as `BlobTransfer` and `TokenBlobTransfer`
+  (skilj-rest's `POST /v1/blobs/{boundedContext}` and `GET /v1/blobs/{boundedContext}/{id}`:
+  writing tokens and Roles holding `blob-upload`, downloads through event read tokens and
+  readable records, a refusal answered as absence). Every write path checks each reference
+  under the write lock (`blob_reference_invalid`) and records it (`ReferenceBlob`); pending
+  proposals and parked deliveries pin what they name (`PinBlob`); a collection pass once a
+  minute releases dead pins (`ReleaseBlobPin`), deletes orphans (`CollectBlobs`) and removes
+  deleted blobs' bytes (`RemoveBlobBytes`), those of deleted bounded contexts too. A subject
+  blob is sealed in frames under the subject's data key and erased by `ForgetSubject`;
+  GraphQL lists a rendered payload's `blobs`. The bytes are kept in skilj's
+  `PostgresBlobStore` table, or a `BlobStore` of the application's. Checked against
+  skilj-core's own upload and read (`scripts/encryption-interop.sh`) and against the Rust
+  demo server's REST and GraphQL answers.
 - `config.idempotency_key_retention`: recorded idempotency keys, of commands and of external
   messages, deleted after the retention (`:idempotency-key-retention`, 48 hours, or kept
   forever), and resolved deadlines after skilj's deadline retention (30 days), in every
@@ -151,10 +167,8 @@ listed here as a gap.
 - **Private fields and keys:** the background master key lifecycle (recording a key in use,
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
   skilj instance on the database does it; the Vault transit key provider and the legacy
-  master key. skilj-clj refuses to write a command or event of a type that declares blob
-  fields, and to register such a type.
-- **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`,
-  and so the REST blob routes).
+  master key.
+- An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
 - **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), upcasting.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
@@ -170,8 +184,11 @@ listed here as a gap.
 
 - A bare `-0` in a payload is read as `0`, where the spec says `-0.0`. skilj-clj never
   writes a bare `-0`, so only a hand-written JSON payload could reach it.
-- Over REST, parking a failed delivery of a type with sensitive or blob fields is refused
-  (`unsupported`), where skilj checks the subjects' keys and pins the blobs.
+- Over REST, parking a failed delivery of a type with sensitive fields is refused
+  (`unsupported`), where skilj checks the subjects' keys.
+- On http-kit, a blob upload more than 1 KiB over `:max-blob-bytes` (or 8 MiB, whichever is
+  more) is cut off by http-kit with a plain 413, where skilj answers `blob_too_large`. Below
+  that the route refuses it with `blob_too_large` itself.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj

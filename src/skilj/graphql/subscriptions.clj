@@ -199,13 +199,13 @@
                                :let [owner (:owner (prot (:event-type e)))]
                                :when (or (nil? scope) (nil? owner)
                                          (some #(and (= owner (:key %)) (= scope (:value %))) (:tags e)))]
-                         (emit! {"sequence" (:sequence e)
-                                 "payload" (r/render-event ctx gr context grants
-                                                           {:payload (:payload-json e)
-                                                            :metadata_client_id (get-in e [:metadata :client-id])
-                                                            :sequence (:sequence e)
-                                                            :protections (prot (:event-type e))})
-                                 "blobs" []})))))
+                         (let [rendered (r/render-event ctx gr context grants
+                                                        {:payload (:payload-json e)
+                                                         :metadata_client_id (get-in e [:metadata :client-id])
+                                                         :sequence (:sequence e)
+                                                         :protections (prot (:event-type e))})]
+                           (emit! {"sequence" (:sequence e) "payload" rendered
+                                   "blobs" (r/blob-references rendered)}))))))
                  (reset! position (:sequence (peek batch)))
                  (when (= limit (count batch)) (recur)))))
            true))

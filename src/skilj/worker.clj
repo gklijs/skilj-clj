@@ -70,9 +70,18 @@
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
   [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
-          payload-limits tick-deadlines retention]
+          payload-limits tick-deadlines retention collect-blobs blob-collection-interval-ms]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
+        ;; Once a minute (more often only when the grace is shorter), never
+        ;; at startup (docs/architecture.md §239).
+        next-collection (atom (+ (System/currentTimeMillis) (or blob-collection-interval-ms 60000)))
+        run-collection! (fn []
+                          (let [t (System/currentTimeMillis)]
+                            (when (and collect-blobs (>= t @next-collection))
+                              (reset! next-collection (+ t blob-collection-interval-ms))
+                              (try (collect-blobs)
+                                   (catch Exception e (log/warn e "skilj: blob collection failed"))))))
         sweeps (mapv (fn [s] (assoc s :next-at (atom (:first-at-ms s))))
                      (retention/schedule retention (System/currentTimeMillis)))
         run-retention! (fn []
@@ -99,7 +108,8 @@
                       (catch Exception e (log/warn e "skilj: a deadline tick failed"))))
                (catch-up-projections! ds (with-tenants ds contexts))
                (feed-subscriptions! ds subscriptions)
-               (run-retention!))
+               (run-retention!)
+               (run-collection!))
         thread
         (Thread.
          (fn []

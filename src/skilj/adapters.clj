@@ -28,6 +28,7 @@
   trigger."
   (:require [next.jdbc :as jdbc]
             [skilj.blind :as blind]
+            [skilj.blobs :as blobs]
             [skilj.db :as db]
             [skilj.encryption :as enc]
             [skilj.payload-limits :as pl]
@@ -36,7 +37,6 @@
             [skilj.json :as json]
             [skilj.projections :as projections]
             [skilj.query :as q]
-            [skilj.registry :as registry]
             [skilj.schema :as schema]
             [skilj.tokens :as tokens])
   (:import (java.sql Connection Savepoint)))
@@ -110,9 +110,6 @@
     (when-not (= "active" (:context_status row))
       (fail :bounded-context-archived (str "bounded context " (:bounded-context token) " is archived")
             {:bounded-context (:bounded-context token)}))
-    (when-let [p (seq (registry/protections row))]
-      (fail :protected-type (str "event type " (:name row) " declares " (vec p) ", which skilj-clj can't write")
-            {:event-type (:name row) :protections (vec p)}))
     (when (= :external-event kind)
       (when-not (string? source-content)
         (fail :invalid-request "an external event needs its :source-content, a string"))
@@ -188,14 +185,18 @@
                            ;; that protects fields would bypass the protection.
                            (= :external-event kind) (assoc :source-content
                                                            (if (or (seq fields)
-                                                                   (seq (json/read-str (or (:private_fields event-type-row) "[]"))))
+                                                                   (seq (json/read-str (or (:private_fields event-type-row) "[]")))
+                                                                   (blobs/subject-encrypted? (blobs/fields-of (:blob_fields event-type-row))))
                                                              "[redacted]"
                                                              source-content))
                            source-context (assoc :source-context source-context))}]
           ;; As stored, after encryption (docs/architecture.md §238).
           (pl/check-event! (pl/for-context (or payload-limits (pl/base {})) tx bounded-context) bounded-context e)
-          (db/execute! tx [(str "UPDATE " schema ".sequence SET next_value = ?") sequence])
-          (events/insert-event! tx bounded-context e)
+          (let [claims (blobs/claims (blobs/fields-of (:blob_fields event-type-row)) payload-json sequence)]
+            (blobs/check-claims! tx bounded-context claims)
+            (db/execute! tx [(str "UPDATE " schema ".sequence SET next_value = ?") sequence])
+            (events/insert-event! tx bounded-context e)
+            (blobs/record-claims! tx bounded-context claims nil now))
           (enc/link-keys! tx bounded-context "event_encryption_keys" "event_sequence" sequence key-ids)
           (projections/fold-into-sync-projections!
            tx bounded-context sync-projections (projections/sync-projection-names tx bounded-context) e)

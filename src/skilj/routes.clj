@@ -15,7 +15,8 @@
   blocks the route and is retried with backoff, then parked (kind
   `cross_context_route`) and passed over. `:start-from` (`:beginning`, the
   default, `:latest`, a sequence or an Instant) seeds a new cursor."
-  (:require [clojure.tools.logging :as log]
+  (:require [skilj.blobs :as blobs]
+            [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
             [skilj.db :as db]
             [skilj.events :as events]
@@ -66,7 +67,10 @@
 (defn- park! [ds {:keys [name target-context command-type]} sequence payload-json message attempt ^Instant first-failed ^Instant now]
   (let [t (db/schema-ident target-context)
         request (or (try (json/read-str payload-json) (catch Exception _ nil)) payload-json)]
-    (db/execute! ds [(str "INSERT INTO " t ".parked_deliveries (id, source, kind, identifier, access_token_id,"
+    (blobs/park-holding!
+     ds target-context (blobs/type-fields ds target-context "command_types" command-type) request (odt now)
+     (fn [tx]
+    (:id (db/query-one tx [(str "INSERT INTO " t ".parked_deliveries (id, source, kind, identifier, access_token_id,"
                           " target_bounded_context, target_command_type, request_json, error, attempt_count,"
                           " first_failed_at, last_failed_at, tags) SELECT ?, ?, 'cross_context_route', ?, NULL, ?, ?, ?::jsonb, ?, ?, ?, ?,"
                           " COALESCE((SELECT " t ".extract_plain_tags(ct.tag_mappings, ?::jsonb::text) FROM " t
@@ -75,10 +79,10 @@
                           " target_bounded_context = EXCLUDED.target_bounded_context,"
                           " target_command_type = EXCLUDED.target_command_type, request_json = EXCLUDED.request_json,"
                           " error = EXCLUDED.error, attempt_count = EXCLUDED.attempt_count,"
-                          " last_failed_at = EXCLUDED.last_failed_at, tags = EXCLUDED.tags")
+                          " last_failed_at = EXCLUDED.last_failed_at, tags = EXCLUDED.tags RETURNING id")
                      (ids/token-id) (str "cross-context-route:" name) (str sequence) target-context command-type
                      (json/write-str request) message attempt (odt first-failed) (odt now)
-                     (json/write-str request) command-type])))
+                     (json/write-str request) command-type]))))))
 
 (defn catch-up!
   "Runs the route declared in `context` over the events it hasn't routed

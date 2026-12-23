@@ -30,7 +30,7 @@
                              (str/split #";") first)
        :body (.body r)})))
 
-(def ^:private masked #{"sequence" "triggeredEventSequences" "correlationId" "nextCursor" "epoch" "id"})
+(def ^:private masked #{"sequence" "triggeredEventSequences" "correlationId" "nextCursor" "epoch" "id" "$blob" "sha256"})
 
 (defn- mask [x]
   (cond
@@ -314,10 +314,71 @@
         ["consume: from a sequence" (consume at "?mode=auto") true]])
      [["consume: a type that doesn't allow reads" (get-req "/v1/events/consume?mode=auto" denied) true]])))
 
+(def ^:private ref-schema
+  {"type" "object" "properties" {"$blob" {"type" "string"} "sha256" {"type" "string"} "size" {"type" "integer"}
+                                 "media_type" {"type" "string"}}})
+
+(def ^:private document-filed
+  {:name "DocumentFiled"
+   :schema {"type" "object" "properties" {"id" {"type" "string"} "customer" {"type" "string"}
+                                          "doc" ref-schema "scan" ref-schema "note" {"type" "string"}}}
+   :tag-mappings [{:key "document" :field "id"}]
+   :blob-fields [{:field "doc"} {:field "scan" :subject-key "customer" :subject-field "customer"}]
+   :direct-creation-allowed true :event-read-allowed true})
+
+(defn- blob-cases
+  "The blob routes. A blob is each server's own, so a case naming one is a
+  function of the server: `refs` maps it to the reference that server's
+  upload answered."
+  [{:keys [direct deposit revoked]} file reader refs]
+  (let [upload (fn [token & {:keys [query type body path]}]
+                 {:method "POST" :path (str (or path "/v1/blobs/banking") query)
+                  :headers (cond-> {"authorization" (str "Bearer " (:credential token))}
+                             (not= :none type) (assoc "content-type" (or type "application/pdf")))
+                  :body (or body "%PDF bytes")})
+        own (fn [f] (fn [unique] (fill (f (refs unique)) unique)))
+        filed (fn [payload] (json-post "/v1/events/direct" file {"payload" payload}))
+        download (fn [token id & [path]] {:method "GET" :path (or path (str "/v1/blobs/banking/" id))
+                                          :headers (if token {"authorization" (str "Bearer " (:credential token))} {})})]
+    [["blob: upload" (upload file)]
+     ["blob: upload with a command token of a type without blob fields" (upload deposit)]
+     ["blob: upload without a credential" {:method "POST" :path "/v1/blobs/banking" :body "x"}]
+     ["blob: upload with a malformed credential" (assoc-in (upload file) [:headers "authorization"] "Bearer abc")]
+     ["blob: upload with an unknown token" (assoc-in (upload file) [:headers "authorization"] "Bearer abc.def")]
+     ["blob: upload with a JWT and no identity provider"
+      (assoc-in (upload file) [:headers "authorization"] "Bearer a.b.c")]
+     ["blob: upload with an event read token" (upload reader)]
+     ["blob: upload with a revoked token" (upload revoked)]
+     ["blob: upload to an unknown bounded context" (upload file :path "/v1/blobs/nope")]
+     ["blob: upload without a content type" (upload file :type :none)]
+     ["blob: upload for a subject no field declares" (upload file :query "?subjectKey=supplier&subjectValue=s1")]
+     ["blob: upload with half a subject" (upload file :query "?subjectKey=customer")]
+     ["blob: upload for the reserved subject key" (upload file :query "?subjectKey=secret&subjectValue=s1")]
+     ["blob: upload for a subject with a control character" (upload file :query "?subjectKey=customer&subjectValue=a%0Ab")]
+     ["blob: upload for a subject without a key provider" (upload file :query "?subjectKey=customer&subjectValue=c1")]
+     ["blob: upload, empty" (upload file :body "")]
+     ["blob: GET on the upload route" {:method "GET" :path "/v1/blobs/banking"}]
+     ["blob: a reference to a blob nobody uploaded"
+      (filed {"id" "d" "doc" {"$blob" "nope" "sha256" "ab" "size" 1 "media_type" "application/pdf"}})]
+     ["blob: a malformed reference" (filed {"id" "d" "doc" {"$blob" "nope"}})]
+     ["blob: a reference in an undeclared field" (filed {"id" "d" "note" "n" "doc" nil "extra" {"$blob" "x"}})]
+     ["blob: a reference with another size" (own #(filed {"id" "d" "doc" (assoc % "size" 99)}))]
+     ["blob: a reference whose subject differs" (own #(filed {"id" "d" "customer" "c1" "scan" %}))]
+     ["blob: not referenced yet, so nobody's to read" (own #(download reader (get % "$blob")))]
+     ["blob: an event referencing it" (own #(filed {"id" "d-%u" "doc" %}))]
+     ["blob: read through an event read token" (own #(download reader (get % "$blob")))]
+     ["blob: read without a credential" (own #(download nil (get % "$blob")))]
+     ["blob: read with a writing token" (own #(download file (get % "$blob")))]
+     ["blob: read from an unknown bounded context" (own #(download reader nil (str "/v1/blobs/nope/" (get % "$blob"))))]
+     ["blob: read a blob that doesn't exist" (download reader "nope")]
+     ["blob: a path too long" (download reader nil "/v1/blobs/banking/a/b")]
+     ["blob: POST on the read route" (own #(assoc (download reader (get % "$blob")) :method "POST"))]]))
+
 (defn -main [url rust-base]
   (let [context (-> banking/context
                     (assoc-in [:event-types 0 :direct-creation-allowed] true)
-                    (assoc-in [:event-types 0 :event-read-allowed] true))
+                    (assoc-in [:event-types 0 :event-read-allowed] true)
+                    (update :event-types conj document-filed))
         app (skilj/start! {:database-url url :client-id "rest-conformance" :background? false
                            :contexts {"banking" context}})
         server (skilj/start-rest-server! app {:host "127.0.0.1"})
@@ -332,7 +393,15 @@
                            (skilj/revoke-token! app (:id t))
                            t)}
         read-cases (read-cases app)
-        results (for [[n request exact?] (concat (cases tokens) read-cases)]
+        file (skilj/create-direct-creation-token! app "banking" "DocumentFiled")
+        file-reader (skilj/create-event-read-token! app "banking" "DocumentFiled")
+        own-upload (fn [base] (json/read-str (:body (send! base {:method "POST" :path "/v1/blobs/banking"
+                                                                 :headers {"authorization" (str "Bearer " (:credential file))
+                                                                           "content-type" "application/pdf"}
+                                                                 :body "%PDF own"}))))
+        refs {"r1" (own-upload rust-base) "c1" (own-upload clj-base)}
+        results (for [[n request exact?] (concat (cases tokens) read-cases
+                                                 (blob-cases tokens file file-reader refs))]
                   (let [for-server (fn [unique] (if (fn? request) (request unique) (fill request unique)))
                         rust (normalise (send! rust-base (for-server "r1")) "r1" exact?)
                         clj (normalise (send! clj-base (for-server "c1")) "c1" exact?)]

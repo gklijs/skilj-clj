@@ -263,6 +263,30 @@ the value is free again; `:keep` keeps it taken. Over GraphQL, `queryEvents` and
 `countEvents` look a value up with `{key, value, plaintext: true}`, for a grant that can
 read sensitive fields. `skilj.blind/compact-uppercase` is the other built-in normalizer.
 
+**Blobs.** A payload never carries large bytes: it carries a reference to a blob uploaded
+first, `{"$blob": id, "sha256": .., "size": .., "media_type": ..}`, in a field the type
+declares as a blob field. Every write checks each reference under the bounded context's
+write lock: the field is declared, and the blob is this context's, not deleted, and matches
+in size, hash, media type and subject. Anything else is refused (`:blob-reference-invalid`)
+without taking a sequence. A blob field with a subject has its bytes encrypted under that
+subject's data key, so `forget-subject!` erases them with the rest. A blob nothing
+references is collected after `:blob-orphan-grace` (24 hours); a pending proposal or a
+parked delivery holds the blobs it will replay.
+
+```clojure
+{:name "ContractSigned" :schema contract-schema   ; contract: an object with $blob, sha256, size, media_type
+ :blob-fields [{:field "contract"}
+               {:field "scan" :subject-key "customer" :subject-field "customer_id"}]}
+
+(def ref (skilj/upload-blob! app "sales" "application/pdf" (io/input-stream "contract.pdf")))
+(skilj/submit! app "sales" "SignContract" {:customer_id "c1" :contract ref})
+(with-open [in (:stream (skilj/read-blob app "sales" (get ref "$blob")))] (io/copy in out))
+```
+
+The bytes are kept in the bounded context's own `blob_bytes` table by default, as skilj's
+`PostgresBlobStore` keeps them; `:blob-store` takes another `skilj.blobs/BlobStore`. Rust
+and Clojure read and collect each other's blobs.
+
 **Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
 types do. The background worker writes one event per occurrence, with origin
 `system_triggered` and client `"system"`:
@@ -293,9 +317,12 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB) and `:blob-orphan-grace` (24 hours). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
+| `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
+| `(skilj/read-blob app ctx id)` | `{:reference .. :stream ..}`, the bytes checked against the reference as they're read, or nil when the blob is gone. |
+| `(skilj/collect-blobs! app)` | One collection pass now, as the worker runs every minute: orphans past the grace deleted, deleted blobs' bytes removed. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
 | `(skilj/submit! app ctx command payload opts?)` | `opts`: `:idempotency-key`, `:correlation-id`, `:causation-id`, `:client-id`. Returns `:accepted`, `:rejected` or `:deduplicated`. Throws `ex-info` with `:skilj/error` for what isn't a decision (invalid payload, unregistered type, ...). |
 | `(skilj/dry-run app ctx command payload)` | What decide would say right now, writing nothing: `{:accepted true :events [..]}` or `{:accepted false :kind .. :reason ..}`, with the `:matching-events`. |
@@ -323,7 +350,7 @@ Events handed to application code look like:
 skilj-clj serves skilj-rest's routes under `/v1`, so adapters, broker bridges and workflows
 can talk to either runtime. Requests, response bodies, status codes and error bodies are the
 same, down to the plain-text answers to malformed JSON. `scripts/rest-conformance.sh` sends
-the same 125 requests to the Rust demo server and to skilj-clj on one database and compares
+the same 156 requests to the Rust demo server and to skilj-clj on one database and compares
 the answers.
 
 ```clojure
@@ -342,8 +369,7 @@ the answers.
 | `POST /v1/commands/trigger`, `/v1/commands/trigger/batch`, `/v1/commands/dry-run` | Commands through a command token. |
 | `GET /v1/events`, `/v1/events/consume`, `POST /v1/events/consume/ack`, `GET /v1/events/tags` | Reading one event type with an event read token: filters (`filter=field:op:value`), cursors with epochs, server-side read cursors (`mode=auto` or `manual`). |
 | `POST /v1/parked-deliveries` | Parking a delivery an adapter gave up on. |
-
-The blob routes aren't served yet.
+| `POST /v1/blobs/{boundedContext}`, `GET /v1/blobs/{boundedContext}/{id}` | Uploading a blob (`Content-Type` its media type, `?subjectKey=&subjectValue=` for a subject) with a writing token whose type declares a matching blob field, or a Role's JWT whose grant holds `blob-upload`; downloading one through an event read token, or a Role that can read a record showing it. Anyone else is told it doesn't exist. |
 
 ## The GraphQL surface
 
@@ -402,9 +428,8 @@ existing events only when this engine declares it (its fold lives in code). Type
   stages a rebuild. The wallet example uses schemars' exact schema text, so it and the
   Rust template agree. A type that only one side writes needs to be declared only there: the
   other side can still read its events.
-- **Leave what this port can't honour to Rust.** It refuses to write commands or events of a
-  type registered with blob fields, and won't overwrite such a registration. Sensitive
-  fields it encrypts, private fields it redacts and blind tags it hashes, as skilj does.
+- **Sensitive fields, private fields, blind tags and blobs work alike on both sides.** This
+  port encrypts, redacts, hashes and checks them as skilj does.
 - **Configure the same `blind_index_key` everywhere.** Blind tags hash alike on both sides
   only under the same root key; a mismatch is refused at startup (`blind_index_key_changed`).
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
@@ -415,7 +440,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; blobs; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.

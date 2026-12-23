@@ -31,7 +31,7 @@
   "What only a schema at skilj's current shape has. A context missing one was
   provisioned by an older skilj and has to be upgraded by a current one."
   ["event_tag_refs" "event_tag_values" "registrations_generation" "blind_tags"
-   "idempotency_keys" "projection_state"])
+   "idempotency_keys" "projection_state" "blobs" "blob_bytes" "blob_references" "blob_pins"])
 
 (defn check-shape!
   "Refuses a bounded context whose schema predates the shape this port writes."

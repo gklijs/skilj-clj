@@ -19,7 +19,8 @@
   checks the occurrence again against the locked position, writes the event
   with the next sequence, folds the sync projections and moves the position
   and `last_fired_at` to the occurrence."
-  (:require [clojure.tools.logging :as log]
+  (:require [skilj.blobs :as blobs]
+            [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
             [skilj.cron :as cron]
             [skilj.db :as db]
@@ -120,9 +121,6 @@
         (jdbc/with-transaction [tx ds]
           (let [row (scheduled-row tx context name true)]
             (when (and row (eligible? row occurrence-at now))
-              (when-let [p (seq (registry/protections row))]
-                (throw (ex-info (str "event type " name " declares " (vec p) ", which skilj-clj can't write")
-                                {:skilj/error :protected-type :event-type name :protections (vec p)})))
               (when-let [errs (seq (schema/errors (:schema row) payload-json))]
                 (throw (ex-info (str "scheduled payload of " name " doesn't match its schema: " (first errs))
                                 {:skilj/error :invalid-event-payload :event-type name :errors (vec errs)})))
@@ -154,8 +152,11 @@
                        :origin {:kind "system_triggered"}}]
                 ;; As stored, after encryption (docs/architecture.md §238).
                 (pl/check-event! (pl/for-context (or payload-limits (pl/base {})) tx context) context e)
-                (db/execute! tx [(str "UPDATE " s ".sequence SET next_value = ?") sequence])
-                (events/insert-event! tx context e)
+                (let [claims (blobs/claims (blobs/fields-of (:blob_fields row)) stored-json sequence)]
+                  (blobs/check-claims! tx context claims)
+                  (db/execute! tx [(str "UPDATE " s ".sequence SET next_value = ?") sequence])
+                  (events/insert-event! tx context e)
+                  (blobs/record-claims! tx context claims nil stamp))
                 (enc/link-keys! tx context "event_encryption_keys" "event_sequence" sequence key-ids)
                 (projections/fold-into-sync-projections!
                  tx context sync-projections (projections/sync-projection-names tx context) e)

@@ -18,6 +18,7 @@
             [skilj.query :as q]
             [skilj.schema :as schema]
             [skilj.blind :as blind]
+            [skilj.blobs :as blobs]
             [skilj.scoping-tags :as scoping]
             [skilj.stances :as stances]))
 
@@ -27,15 +28,6 @@
   "name, schema, schema_version, owner_tag_key, registered_by_version,
    tag_mappings::text AS tag_mappings, sensitive_fields::text AS sensitive_fields,
    private_fields::text AS private_fields, blob_fields::text AS blob_fields")
-
-(defn protections
-  "What a stored type declares that this port can't honour: blob fields. A
-  command or event of such a type is only written by skilj (Rust).
-  (Sensitive fields it encrypts, private fields it redacts and blind tags it
-  hashes, as skilj does.)"
-  [row]
-  (cond-> []
-    (seq (json-array (:blob_fields row))) (conj :blob-fields)))
 
 (defn- check-sensitive-fields!
   "skilj's checks on a declaration's sensitive fields: each a string field
@@ -90,12 +82,12 @@
   schema, with a capability for `:capability` and an addressee field for
   `:addressed` (`valid_private_fields`), and none also a tag mapping or a
   sensitive field."
-  [kind {:keys [name schema tag-mappings sensitive-fields private-fields]}]
+  [kind {:keys [name schema tag-mappings sensitive-fields private-fields blob-fields]}]
   (when (seq private-fields)
     (let [parsed (fields/schema-map (schema/schema-text schema))
           as-strings (mapv #(update % :kind (fn [k] (some-> k clojure.core/name))) private-fields)]
       (when-not (and (every? #(#{:own :capability :addressed} (:kind %)) private-fields)
-                     (fields/valid-private-fields? parsed as-strings))
+                     (fields/valid-private-fields? parsed as-strings blob-fields))
         (throw (ex-info (str kind " " name " declares a private field that names a field the schema doesn't declare,"
                              " or whose :capability/:addressee-field doesn't match its :kind (:own, :capability or"
                              " :addressed)")
@@ -151,11 +143,16 @@
                table name (:registered_by_version row) version)
     true))
 
-(defn- refuse-protected! [kind row]
-  (when-let [p (seq (protections row))]
-    (throw (ex-info (str kind " " (:name row) " is registered with " (vec p)
-                         ", which skilj-clj can't honour; leave its registration to skilj (Rust)")
-                    {:skilj/error :protected-type :name (:name row) :protections (vec p)}))))
+(defn- check-blob-fields!
+  "skilj's checks on a declaration's blob fields (`validate_blob_fields`),
+  and that re-registration keeps each stored subject (`stored` the stored
+  blob fields)."
+  [kind {:keys [name schema blob-fields sensitive-fields]} stored]
+  (let [named (fn [e] (ex-info (str kind " " name ": " (ex-message e)) (assoc (ex-data e) :name name)))]
+    (when-let [[e] (first (blobs/problems (schema/schema-text schema) blob-fields sensitive-fields))]
+      (throw (named e)))
+    (when-not (blobs/subjects-unchanged? stored blob-fields)
+      (throw (named @blobs/subject-changed-error)))))
 
 (defn- refusal [kind name msg data]
   (ex-info (str kind " " name " " msg) (assoc data :name name)))
@@ -210,9 +207,10 @@
   (check-definition! kind definition)
   (check-sensitive-fields! kind definition)
   (check-private-fields! kind definition)
-  (let [stored-mappings (some-> (db/query-one tx [(str "SELECT tag_mappings::text AS m FROM " (db/schema-ident context)
-                                                       "." table " WHERE name = ?") name])
-                                :m json-array)]
+  (let [stored-row (db/query-one tx [(str "SELECT tag_mappings::text AS m, blob_fields::text AS b FROM "
+                                          (db/schema-ident context) "." table " WHERE name = ?") name])
+        stored-mappings (some-> stored-row :m json-array)]
+    (check-blob-fields! kind definition (blobs/fields-of (:b stored-row)))
     (try (check-blind-mappings! tx context tag-mappings owner-tag-key (some? (get extra "system_triggered_schedule"))
                                 stored-mappings)
          (catch clojure.lang.ExceptionInfo e
@@ -228,15 +226,21 @@
         extra (sort-by key extra)
         row (db/query-one tx [(str "SELECT " type-columns
                                    (apply str (map #(str ", " (key %)) extra))
-                                   " FROM " table-name " WHERE name = ? FOR UPDATE") name])]
+                                   " FROM " table-name " WHERE name = ? FOR UPDATE") name])
+        ;; Startup never drops a stored blob field's subject: new bytes would
+        ;; be stored in plaintext (skilj's `keep_stored_blob_subjects`).
+        blob-text (json/write-str (blobs/->json (blobs/keep-stored-subjects (:blob-fields definition)
+                                                                            (blobs/fields-of (:blob_fields row)))))]
     (cond
       (nil? row)
       (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
-                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields, private_fields"
+                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields, private_fields,"
+                                      " blob_fields"
                                       (apply str (map #(str ", " (key %)) extra))
-                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb, ?::jsonb"
+                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb"
                                       (apply str (repeat (count extra) ", ?")) ")")
-                                 name schema-text mappings-text owner-tag-key app-version sensitive-text private-text]
+                                 name schema-text mappings-text owner-tag-key app-version sensitive-text private-text
+                                 blob-text]
                                 (map val extra)))
           (rederive-tags! tx context table name nil mappings mappings-text)
           true)
@@ -248,6 +252,7 @@
            (= owner-tag-key (:owner_tag_key row))
            (= (json/read-str sensitive-text) (json-array (:sensitive_fields row)))
            (= (json/read-str private-text) (json-array (:private_fields row)))
+           (= (json/read-str blob-text) (json-array (:blob_fields row)))
            (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
            (or (nil? app-version) (= app-version (:registered_by_version row))))
       false
@@ -259,16 +264,15 @@
                          kind name)
               false)
           (throw problem))
-        (do (refuse-protected! kind row)
-            (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
+        (do (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
                                       " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
                                       " tag_mappings = ?::jsonb, owner_tag_key = ?,"
                                       " registered_by_version = COALESCE(?, registered_by_version),"
-                                      " sensitive_fields = ?::jsonb, private_fields = ?::jsonb"
+                                      " sensitive_fields = ?::jsonb, private_fields = ?::jsonb, blob_fields = ?::jsonb"
                                       (apply str (map #(str ", " (key %) " = ?") extra))
                                       " WHERE name = ?")
                                  schema-text schema-text mappings-text owner-tag-key app-version sensitive-text
-                                 private-text]
+                                 private-text blob-text]
                                 (into (map val extra))
                                 (conj name)))
             (rederive-tags! tx context table name (json-array (:tag_mappings row)) mappings mappings-text)
