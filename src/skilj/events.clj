@@ -77,15 +77,26 @@
 (defn matching
   "The events matching any item of `query`, in sequence order, within
   (`:after`, `:up-to`]. An item with `:latest` contributes only its last that
-  many; pass items without `:latest` to get every match."
-  [connectable context query & [{:keys [after up-to] :or {after -1 up-to Long/MAX_VALUE}}]]
+  many; pass items without `:latest` to get every match. `:afters`, one
+  position per item, starts each item after its own position instead - a
+  snapshot item after its state's (skilj's `list_events_matching_items_with_bc`)."
+  [connectable context query & [{:keys [after afters up-to] :or {after -1 up-to Long/MAX_VALUE}}]]
   (let [schema (db/schema-ident context)
+        afters (or afters (repeat after))
         sequences (into (sorted-set)
-                        (comp (keep #(item-sequences-sql schema % after up-to))
+                        (comp (keep (fn [[item item-after]] (item-sequences-sql schema item item-after up-to)))
                               (mapcat #(db/query connectable %))
                               (map :sequence))
-                        query)]
+                        (map vector query afters))]
     (by-sequences connectable context sequences)))
+
+(defn select-events
+  "The events a `WHERE ...` clause (and `params`) selects from the bounded
+  context's events, in the clause's order."
+  [connectable context where params]
+  (mapv #(row->event context %)
+        (db/query connectable (into [(str "SELECT " columns " FROM " (db/schema-ident context) ".events " where)]
+                                    params))))
 
 (defn read-events
   "Events of a bounded context in sequence order: after `:after` (exclusive),

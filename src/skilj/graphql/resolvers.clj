@@ -1094,12 +1094,27 @@
                 {"boundedContext" boundedContext "maxPayloadBytes" max "warnPayloadBytes" warn
                  "maxPayloadBytesOverride" maxPayloadBytes "warnPayloadBytesOverride" warnPayloadBytes}))))
 
-;; skilj-clj declares no snapshots (summaries and snapshots aren't ported), so
-;; every name is unknown here.
+;; SnapshotInspection: one stored row of a snapshot the bounded context's
+;; declaration names (skilj-graphql's `inspect_snapshot_field`). A scoped grant
+;; on a snapshot with an owner dimension fails closed alike for a row owned by
+;; someone else and for a value nothing has touched.
 (resolve! "inspectSnapshot"
-          (fn [ctx {:strs [boundedContext snapshotName]} _]
-            (admin-grant! ctx boundedContext)
-            (throw (not-found "Snapshot" snapshotName))))
+          (fn [ctx {:strs [boundedContext snapshotName tagValue]} _]
+            (let [gr (admin-grant! ctx boundedContext)
+                  snapshot (or (some #(when (= snapshotName (:name %)) %)
+                                     (:snapshots (declared-context ctx boundedContext)))
+                               (throw (not-found "Snapshot" snapshotName)))
+                  row ((requiring-resolve 'skilj.snapshots/stored-row) (ds ctx) boundedContext snapshot tagValue)
+                  scoped (and (:owner-tag-key snapshot) (:scope gr))]
+              (when (and scoped (or (nil? row) (not= (:scope gr) (:owner row))))
+                (throw (ex-info "scope" {:skilj/error :grant-scope-mismatch})))
+              (when row
+                {"tagKey" (:tag-key snapshot)
+                 "tagValue" tagValue
+                 "version" (:version row)
+                 "asOfSequence" (:as-of-sequence row)
+                 "state" (:state-json row)
+                 "updatedAt" (rfc3339 (:updated-at row))}))))
 
 ;; --- private field grants -----------------------------------------------------------
 

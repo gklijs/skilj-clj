@@ -65,8 +65,8 @@ listed here as a gap.
 - Retraction and doubt (§235, §236): the reserved `EventRetracted`, `EventDoubted` and
   `DoubtLifted` registered as skilj registers them (owned or not), each checked under the
   lock in `ProcessCommand` and `DryRunCommand` with skilj's typed rejections, and stored
-  with the target's tags, its position tag and the target's type and owner. Snapshots,
-  which pass over retracted events, aren't ported.
+  with the target's tags, its position tag and the target's type and owner. A snapshot's
+  state passes over retracted events (see below).
 - Deadlines: `ScheduleDeadline`, `CancelDeadline`, `FireDueDeadline` and `RetryDeadline`,
   declared on a bounded context (`:deadlines`, `:deadline-cancels`), with skilj's cursors,
   deterministic ids, recurrence and missed run policies, firing claims, the cancel's
@@ -166,6 +166,24 @@ listed here as a gap.
   messages, deleted after the retention (`:idempotency-key-retention`, 48 hours, or kept
   forever), and resolved deadlines after skilj's deadline retention (30 days), in every
   bounded context, batched and timed as skilj does it.
+- Summaries, skilj's snapshots (`Summary`, `SummaryState`, `FoldSummaries`, §202): declared on
+  a bounded context (`:snapshots`) and read through snapshot items (`QueryItemMapping.snapshot`,
+  one item per value a list field derives), with decide handed each state brought up to the
+  command's read and, on a conflict, up to the lock. Stored as skilj stores them
+  (`snapshots`, `snapshot_progress`, `snapshot_partition_progress`, the every-value version
+  marker), folded in the background by skilj's chunked catch-up - partitioned too - and shared
+  with skilj instances both ways; a row at another version is refolded from the value's
+  history. Retractions are passed over, a state holding an event retracted since is refolded,
+  in a read and in catch-up, and a command a retraction reaches between its read and the lock
+  goes back to its read (`snapshot_retracted_meanwhile`); doubts leave a state as it is.
+  `InspectSnapshot` over GraphQL, with the owner scope failing closed. Checked against the Rust
+  demo server: rows each side folds decide the other's commands (`scripts/interop-with-rust.sh`),
+  and `inspectSnapshot` answers alike (`scripts/graphql-conformance.sh`). The older form, a
+  summary named beside decide(), isn't offered: no skilj-clj command type predates snapshot
+  items.
+- `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
+  (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
+  (`blind_snapshot_conflict`).
 - The `derive_tags` number rule, checked against recorded serde_json output
   (`test/skilj/serde_numbers.tsv`).
 
@@ -173,13 +191,12 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- `inspectSnapshot` knows no snapshots.
 - **Private fields and keys:** the background master key lifecycle (recording a key in use,
   scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
   skilj instance on the database does it; the Vault transit key provider and the legacy
   master key.
 - An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
-- **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), upcasting.
+- Upcasting.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 

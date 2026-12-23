@@ -11,7 +11,13 @@
   derived from a payload it becomes a query item `{:event-types [..] :tags
   [..] :latest n}`. An event matches an item when its type is one of the
   item's types (any type when there are none) and it carries every one of the
-  item's tags."
+  item's tags.
+
+  A snapshot item (docs/architecture.md §202) also names a snapshot,
+  `:snapshot \"AccountBalance\"`, with one tag mapping keyed by the
+  snapshot's tag key and no types or latest: it matches as a tag item does,
+  but decide is handed the snapshot's state for the tag value instead of the
+  events (see `skilj.snapshots`)."
   (:require [skilj.json :as json]))
 
 ;; --- tags -------------------------------------------------------------------
@@ -82,27 +88,66 @@
   []
   {:event-types [] :tag-mappings [] :latest nil})
 
+(defn snapshot-item
+  "A query item mapping reading snapshot `snapshot-name`'s state for the
+  value of `tag-key` the payload's `field` derives - skilj's
+  `QueryItemMapping::snapshot`."
+  [snapshot-name tag-key field]
+  {:event-types [] :tag-mappings [{:key tag-key :field field}] :latest nil :snapshot snapshot-name})
+
 (defn derive-query
   "The query items `mappings` derive from the parsed payload. An item one of
-  whose mappings derives no tag at all matches nothing. `blinder` and
-  `context` as for `derive-tags`."
+  whose mappings derives no tag at all matches nothing. A snapshot item
+  derives one item per value its tag mapping derives - a list field names
+  several, each with its own state - and an item matching nothing when it
+  derives none, or only a tag without a value. `blinder` and `context` as
+  for `derive-tags`."
   ([mappings payload] (derive-query mappings payload nil nil))
   ([mappings payload blinder context]
-   (mapv
-    (fn [{:keys [event-types tag-mappings latest]}]
-      (let [{:keys [underived tags]}
-            (reduce (fn [acc m]
-                      (let [derived (derive-tags [m] payload blinder context)]
-                        (cond
-                          (empty? derived) (assoc acc :underived true)
-                          (:underived acc) acc
-                          :else (update acc :tags #(reduce push-unique % derived)))))
-                    {:underived false :tags []}
-                    tag-mappings)]
-        (if underived
-          {:event-types [] :tags [] :latest latest}
-          {:event-types (vec event-types) :tags tags :latest latest})))
-    mappings)))
+   (into []
+         (mapcat
+          (fn [{:keys [event-types tag-mappings latest snapshot]}]
+            (if snapshot
+              (let [tags (filterv :value (derive-tags tag-mappings payload blinder context))]
+                (if (empty? tags)
+                  [{:event-types [] :tags [] :latest nil :snapshot snapshot}]
+                  (mapv (fn [tag] {:event-types [] :tags [tag] :latest nil :snapshot snapshot}) tags)))
+              (let [{:keys [underived tags]}
+                    (reduce (fn [acc m]
+                              (let [derived (derive-tags [m] payload blinder context)]
+                                (cond
+                                  (empty? derived) (assoc acc :underived true)
+                                  (:underived acc) acc
+                                  :else (update acc :tags #(reduce push-unique % derived)))))
+                            {:underived false :tags []}
+                            tag-mappings)]
+                [(if underived
+                   {:event-types [] :tags [] :latest latest}
+                   {:event-types (vec event-types) :tags tags :latest latest})]))))
+         mappings)))
+
+(defn event-items
+  "The items of `query` that hand decide events: all but its snapshot items,
+  whose events are folded into their states instead."
+  [query]
+  (filterv (complement :snapshot) query))
+
+(defn has-snapshots?
+  "Whether `query` holds a snapshot item that can match an event: one whose
+  tag derived a value."
+  [query]
+  (boolean (some #(and (:snapshot %) (seq (:tags %))) query)))
+
+(declare effective-query)
+
+(defn decided-on
+  "The items whose events decide is handed: the command's query without its
+  snapshot items, or for a type without a query, one item per non-null
+  consistency tag - skilj's `decided_on`."
+  [consistency-query consistency-tags]
+  (if (seq consistency-query)
+    (event-items consistency-query)
+    (effective-query consistency-query consistency-tags)))
 
 (defn effective-query
   "The query a command is decided with: its own, or without one, one item per
@@ -171,10 +216,11 @@
 
 (defn item->json
   "A query item as skilj stores it in `commands.consistency_query`."
-  [{:keys [event-types tags latest]}]
-  {"event_types" (vec event-types)
-   "tags" (mapv (fn [{:keys [key value]}] {"key" key "value" value}) tags)
-   "latest" latest})
+  [{:keys [event-types tags latest snapshot]}]
+  (cond-> {"event_types" (vec event-types)
+           "tags" (mapv (fn [{:keys [key value]}] {"key" key "value" value}) tags)
+           "latest" latest}
+    snapshot (assoc "snapshot" snapshot)))
 
 (defn tag->json [{:keys [key value]}] {"key" key "value" value})
 

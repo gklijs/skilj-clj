@@ -15,7 +15,8 @@
     skilj.integration-test
     skilj.graphql-test
     skilj.graphql-limits-test
-    skilj.blobs-test])
+    skilj.blobs-test
+    skilj.snapshots-test])
 
 (defn run [& _]
   (apply require test-namespaces)

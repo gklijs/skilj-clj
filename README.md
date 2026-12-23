@@ -101,7 +101,41 @@ event carrying any of its tags. To read less, declare query items, as in skilj:
 ```
 
 A tag mapping's `:field` may be dotted (`customer.id`, one level), and an array field gives one
-tag per distinct element, as in skilj.
+tag per distinct element, as in skilj. `start!` refuses a query that skilj's `build()` refuses:
+an event type the context doesn't declare, a tag mapping that isn't one of the command type's,
+`(skilj/nothing)` next to other items or with `:latest`, or `:latest 0`.
+
+**Snapshots.** A command over a long history can read a summary of it instead: a snapshot,
+kept per value of one tag key and folded from every event carrying that value, whatever its
+type. Declare it on the context and read it through a snapshot item:
+
+```clojure
+(def account-balance
+  {:name "AccountBalance" :tag-key "account" :version 1 :initial {:balance 0}
+   :fold (fn [state {:keys [event-type payload]}]
+           (case event-type
+             "Deposited" (update state :balance + (:amount payload))
+             "Withdrawn" (update state :balance - (:amount payload))
+             state))})
+
+{:snapshots [account-balance]
+ :command-types
+ [{:name "Withdraw" :schema .. :tag-mappings [{:key "account" :field "account_id"}]
+   :consistency-query [(skilj/snapshot-item account-balance "account_id")]
+   :decide (fn [{:keys [account_id amount] :as p} _events ctx]
+             (let [{:keys [balance]} (skilj/snapshot-state ctx "AccountBalance" account_id)] ..))}]}
+```
+
+decide gets the state with every event carrying the value folded in, up to its read and, on a
+conflict, up to the lock. The worker folds the rows in the background (`snapshot_progress`), so
+a command only folds what came after its row. Bump `:version` whenever the fold or the state
+changes: a row of another version is ignored and refolded from the value's history. An event
+carrying several values, a transfer between two accounts, is folded into each of them; give
+`:fold-for (fn [state tag-value event] ..)` to tell them apart. A list field in a snapshot item
+reads one state per value. Folds see stored payloads, with sensitive fields still encrypted. A
+retraction and what it retracts are passed over, and a state holding an event retracted since
+is refolded. `:owner-tag-key` names the owner dimension `inspectSnapshot` scopes by, and
+`:partition-count` splits the catch-up as a projection's does.
 
 **Changing definitions.** A type's or projection's schema may only change backwards
 compatibly, as in skilj: a field stays, keeps its `type`, may only become optional, and a new
@@ -332,7 +366,8 @@ A type declared without `:schedule` has scheduling switched off, as in skilj.
 | `(skilj/matching-events app ctx query)` | The events a query selects, e.g. `[{:event-types [] :tags [{:key "wallet" :value "w1"}]}]`. |
 | `(skilj/projection app ctx name key?)` | `{:state .. :as-of-sequence ..}` of one instance (`key` is `""` for an unkeyed projection). |
 | `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. |
-| `(skilj/catch-up! app)` | Catches up async projections and building rebuilds now, and promotes caught-up rebuilds. |
+| `(skilj/catch-up! app)` | Catches up async projections, building rebuilds and snapshots now, and promotes caught-up rebuilds. `catch-up-snapshots!` does only the snapshots. |
+| `(skilj/snapshot app ctx name tag-value)` | A declared snapshot's stored row, `{:state .. :as-of-sequence .. :version .. :owner ..}`, or nil. |
 | `(skilj/run-retention! app now?)` | Deletes, in every bounded context, the idempotency keys and external message keys past `:idempotency-key-retention` and the deadlines resolved longer ago than `:deadline-retention`, as the worker does (keys first an hour after start, then every minute; deadlines every hour). |
 | `(skilj/run-scheduler! app now?)` | Fires what's due for the scheduled event types now (or at the instant `now`). Returns the events written. |
 | `(skilj/create-external-event-token! app ctx event-type opts?)` | Mints a token for submitting external events of one type. `create-direct-creation-token!`, `create-command-token!` and `create-event-read-token!` (`:start-from` `:beginning`/`:latest`/`:at-sequence`/`:at-time`) mint the other kinds. `opts`: `:scope`. Returns the token with its `:credential` (`<id>.<secret>`), shown only this once. |
@@ -432,6 +467,8 @@ existing events only when this engine declares it (its fold lives in code). Type
   port encrypts, redacts, hashes and checks them as skilj does.
 - **Configure the same `blind_index_key` everywhere.** Blind tags hash alike on both sides
   only under the same root key; a mismatch is refused at startup (`blind_index_key_changed`).
+- **Declare a shared snapshot in both, with the same tag key, version, fold and initial
+  state.** Both sides fold the same rows and trust each other's at the same `:version`.
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
@@ -440,7 +477,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; snapshots; upcasting; rewrapping data keys and retiring master key versions; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; upcasting; rewrapping data keys and retiring master key versions; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.

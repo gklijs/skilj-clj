@@ -409,3 +409,30 @@
           (is (= :rejected (:outcome (skilj/submit! app "crm_acme" "Register" {:customer "c2" :email "Alice@example.com"}))))
           (is (not= hashed (:value (first (filter #(= "email" (:key %)) (:tags (first (skilj/events app "crm_acme" {})))))))
               "the same address hashes differently in the tenant"))))))
+
+(def ^:private funds
+  "A snapshot of each wallet's deposits, owned by the wallet."
+  {:name "Funds" :tag-key "wallet" :version 3 :initial {:total 0} :owner-tag-key "wallet"
+   :fold (fn [state {:keys [event-type payload]}]
+           (cond-> state (= "Deposited" event-type) (update :total + (:amount payload))))})
+
+(deftest inspects-a-snapshot
+  (with-app [app h {:contexts {"wallet" (assoc wallet/context :snapshots [funds])}}]
+    (let [scoped (get-in (gql h "super" "mutation { createRole(name: \"Scoped\", superadmin: false, externalSubject: \"scoped\") { id } }")
+                         ["data" "createRole" "id"])
+          inspect (fn [who value]
+                    (gql h who (str "{ inspectSnapshot(boundedContext: \"wallet\", snapshotName: \"Funds\", tagValue: \""
+                                    value "\") { tagKey tagValue version asOfSequence state } }")))]
+      (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" scoped "\", boundedContext: \"wallet\","
+                          " level: ADMIN, canReadSensitive: false, scope: \"w1\") { level } }"))
+      (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 4})
+      (skilj/submit! app "wallet" "Deposit" {:wallet_id "w2" :amount 9})
+      (skilj/catch-up-snapshots! app)
+      (is (= {"data" {"inspectSnapshot" {"tagKey" "wallet" "tagValue" "w1" "version" 3 "asOfSequence" 0
+                                         "state" "{\"total\": 4}"}}}
+             (inspect "admin" "w1")))
+      (is (= {"data" {"inspectSnapshot" nil}} (inspect "admin" "w3")) "nothing recorded yet")
+      (is (= "w1" (get-in (inspect "scoped" "w1") ["data" "inspectSnapshot" "tagValue"])) "its own owner")
+      (is (= "grant_scope_mismatch" (get-in (inspect "scoped" "w2") ["errors" 0 "extensions" "code"])))
+      (is (= "grant_scope_mismatch" (get-in (inspect "scoped" "w3") ["errors" 0 "extensions" "code"]))
+          "an untouched value fails closed for a scoped grant"))))

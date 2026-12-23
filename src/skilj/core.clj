@@ -36,6 +36,7 @@
             [skilj.rest :as rest]
             [skilj.retention :as retention]
             [skilj.scheduler :as scheduler]
+            [skilj.snapshots :as snapshots]
             [skilj.tokens :as tokens]
             [skilj.worker :as worker]))
 
@@ -48,9 +49,26 @@
   [(skilj/nothing)]` says decide needs no history."
   q/nothing)
 
+(defn snapshot-item
+  "A consistency query item reading `snapshot`'s state (a snapshot
+  definition, or its name and tag key) for the tag value the payload's
+  `field` derives - skilj's `QueryItemMapping::snapshot`. decide's context
+  then holds the state, brought up to date, under `:snapshots` (see
+  `snapshot-state`), and not the events. The command type must map `field`
+  under the snapshot's tag key among its `:tag-mappings`."
+  ([snapshot field] (q/snapshot-item (:name snapshot) (:tag-key snapshot) field))
+  ([snapshot-name tag-key field] (q/snapshot-item snapshot-name tag-key field)))
+
+(defn snapshot-state
+  "In decide, snapshot `snapshot-name`'s state for `tag-value`, as of the
+  command's read: one of the values the query's snapshot items derive, else
+  nil - skilj's `Decision::snapshot`."
+  [decision-context snapshot-name tag-value]
+  (get-in decision-context [:snapshots snapshot-name tag-value]))
+
 (defn- by-name [defs] (into {} (map (juxt :name identity)) defs))
 
-(declare run-deadlines! run-routes!)
+(declare run-deadlines! run-routes! catch-up-snapshots!)
 
 (defn- retention-options
   "The two retentions from start!'s options: absent means skilj's default,
@@ -66,7 +84,8 @@
 
   Config:
     :database-url / :datasource   a postgres:// or jdbc: URL, a map, or a DataSource
-    :contexts                     {\"name\" {:event-types [..] :command-types [..] :projections [..]}}
+    :contexts                     {\"name\" {:event-types [..] :command-types [..] :projections [..]
+                                  :snapshots [..]}} (see skilj.snapshots for snapshots)
     :client-id                    recorded as the client of every command (default \"skilj-clj\")
     :application-version          optional integer, skilj's registered_by_version
     :background?                  run the worker (default true)
@@ -119,7 +138,9 @@
          scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}
     :as options}]
   (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
-  (let [ds (db/datasource (or datasource database-url
+  (snapshots/check-config! contexts)
+  (let [contexts (snapshots/attach contexts)
+        ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
                                               {:skilj/error :invalid-config}))))
         blind-index (blind/index (cond-> (vec previous-blind-index-keys) blind-index-key (conj blind-index-key))
@@ -344,15 +365,38 @@
    (projections/state (:ds engine) context projection-name key)))
 
 (defn catch-up!
-  "Catches up every declared async projection and building rebuild now, and
-  promotes each rebuild that is then caught up, rather than waiting for the
-  worker."
+  "Catches up every declared async projection, building rebuild and snapshot
+  now, and promotes each rebuild that is then caught up, rather than waiting
+  for the worker."
   [engine]
   (doseq [[context {projs :projections}] (:contexts engine)
           p projs]
     (when-not (:sync p)
       (while (pos? (projections/catch-up! (:ds engine) context p))))
-    (projections/advance-rebuild! (:ds engine) context p)))
+    (projections/advance-rebuild! (:ds engine) context p))
+  (catch-up-snapshots! engine))
+
+(defn catch-up-snapshots!
+  "Brings every declared snapshot up to the latest committed event now,
+  rather than waiting for the worker (see skilj.snapshots)."
+  [engine]
+  (doseq [[context {:keys [snapshots]}] (:contexts engine)
+          :when (seq snapshots)]
+    (while (pos? (snapshots/catch-up! (:ds engine) context snapshots)))))
+
+(defn snapshot
+  "The stored row of a declared snapshot for `tag-value` - `{:state ..
+  :as-of-sequence .. :version .. :owner .. :updated-at ..}`, the state
+  keywordized - or nil when nothing is stored for it. What the background
+  catch-up has folded; a command reads it with the events since on top."
+  [engine context snapshot-name tag-value]
+  (let [snapshot (or (some #(when (= snapshot-name (:name %)) %) (:snapshots (context-def engine context)))
+                     (throw (ex-info (str "snapshot " snapshot-name " isn't declared in " context)
+                                     {:skilj/error :unknown-snapshot :snapshot snapshot-name})))]
+    (some-> (snapshots/stored-row (:ds engine) context snapshot tag-value)
+            (as-> row (-> row
+                          (assoc :state (json/read-keywordized (:state-json row)))
+                          (dissoc :state-json))))))
 
 (defn run-scheduler!
   "Raises what came due for every declared scheduled event type now (or at

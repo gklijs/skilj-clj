@@ -23,6 +23,7 @@
             [skilj.query :as q]
             [skilj.registry :as registry]
             [skilj.schema :as schema]
+            [skilj.snapshots :as snapshots]
             [skilj.stances :as stances]))
 
 ;; --- decisions --------------------------------------------------------------
@@ -77,26 +78,38 @@
           (->> (mapv long))))
 
 (defn- read-for-decision
-  "The optimistic read: the events the query selects, and the position the
-  read is complete through - one consistent snapshot."
-  [ds context query]
-  (if (or (empty? query) (q/reads-nothing? query))
-    {:events [] :covered (events/latest-sequence ds context)}
+  "The optimistic read: the events the query selects, the position the read
+  is complete through, and the states of its snapshot items (see
+  `skilj.snapshots/read-query`) - one consistent snapshot of the database."
+  [ds context query snapshot-defs]
+  (cond
+    (or (empty? query) (q/reads-nothing? query))
+    {:events [] :covered (events/latest-sequence ds context) :states []}
+
+    (q/has-snapshots? query)
+    (jdbc/with-transaction [tx ds {:isolation :repeatable-read :read-only true}]
+      (snapshots/read-query tx context snapshot-defs query))
+
+    :else
     (jdbc/with-transaction [tx ds {:isolation :repeatable-read :read-only true}]
       (let [covered (events/latest-sequence tx context)]
         {:covered covered
-         :events (events/matching tx context query {:up-to covered})}))))
+         :events (events/matching tx context query {:up-to covered})
+         :states []}))))
 
 (defn- run-decide
   "Calls decide with the payload, the matching events and the decision
   context: `:now` - the instant the submission is stamped with, the same one
-  the command's `created_at` and idempotency row carry - `:bounded-context`
-  and `:command-type` - and for a deadline's command `:deadline`
-  (`{:scheduled-at :deadline-at :expired}`, skilj's `DeadlineContext`)."
-  [decide payload matching command-type context now & [deadline]]
+  the command's `created_at` and idempotency row carry - `:bounded-context`,
+  `:command-type`, for a query with snapshot items `:snapshots` - their
+  states, `{snapshot-name {tag-value state}}` - and for a deadline's command
+  `:deadline` (`{:scheduled-at :deadline-at :expired}`, skilj's
+  `DeadlineContext`)."
+  [decide payload matching states command-type context now & [deadline]]
   (check-decision (decide payload matching (cond-> {:now (.toInstant ^java.time.OffsetDateTime now)
                                                     :bounded-context context
                                                     :command-type command-type}
+                                             (seq states) (assoc :snapshots (snapshots/decision-states states))
                                              deadline (assoc :deadline deadline)))
                   command-type))
 
@@ -166,7 +179,9 @@
   context is active, the type registered and writable, the ids valid and the
   payload on its schema. Returns the stored type (`:ct`), the `:decide`
   function, the payload (`:payload`, `:payload-json`), its consistency
-  `:tags`, its `:consistency-query` and the effective `:query`."
+  `:tags`, its `:consistency-query`, the effective `:query`, the items whose
+  events decide is handed (`:decided-on`) and the bounded context's declared
+  snapshots (`:snapshot-defs`)."
   [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload blind-index]}]
   (check-writable! ds context)
   (ids/check-correlation-ids! correlation-id causation-id)
@@ -195,7 +210,9 @@
      :payload (json/read-keywordized payload-json)
      :tags tags
      :consistency-query consistency-query
-     :query (q/effective-query consistency-query tags)}))
+     :query (q/effective-query consistency-query tags)
+     :decided-on (q/decided-on consistency-query tags)
+     :snapshot-defs (:snapshot-defs definition)}))
 
 (defn dry-run
   "What decide would say about the command right now - skilj's DryRunCommand,
@@ -206,13 +223,14 @@
   `:matching-events` decide saw. `opts` as `submit!` takes them; only
   `:authorise` and the ids are read."
   [ds context command-type payload definition {:keys [authorise key-service] :as opts}]
-  (let [{:keys [decide payload query ct tags] :as prepared} (prepare ds context command-type payload definition opts)
+  (let [{:keys [decide payload query decided-on snapshot-defs ct tags] :as prepared}
+        (prepare ds context command-type payload definition opts)
         _ (when authorise (authorise prepared))
         now (ids/now)
-        {read-events :events} (read-for-decision ds context query)
-        matching (q/select-matching query read-events)
+        {read-events :events states :states} (read-for-decision ds context query snapshot-defs)
+        matching (q/select-matching decided-on read-events)
         decision (with-stances ds context ct tags
-                   (run-decide decide payload (history-for-decide ds context key-service matching)
+                   (run-decide decide payload (history-for-decide ds context key-service matching) states
                                command-type context now))
         shown (vec (take-last 1000 matching))]
     (if-let [{:keys [kind reason]} (:rejected decision)]
@@ -251,10 +269,11 @@
         submit-decided! (fn [prepared]
                           ;; Sent back to the read once when a blind-index key
                           ;; rotation committed between the read and the lock
-                          ;; (docs/architecture.md §209).
+                          ;; (docs/architecture.md §209), or a retraction that
+                          ;; reaches a snapshot state it read (§235).
                           (try (submit-decided! ds context command-type prepared definition opts)
                                (catch clojure.lang.ExceptionInfo e
-                                 (if (= :blind-tags-rotated (:skilj/error (ex-data e)))
+                                 (if (#{:blind-tags-rotated :snapshot-retracted-meanwhile} (:skilj/error (ex-data e)))
                                    (submit-decided! ds context command-type
                                                     (prepare ds context command-type payload definition opts)
                                                     definition opts)
@@ -273,7 +292,8 @@
       (submit-decided! prepared))))
 
 (defn- submit-decided!
-  [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query parsed blinder]}
+  [ds context command-type {:keys [ct decide payload-json payload tags consistency-query query decided-on
+                                   snapshot-defs parsed blinder]}
    definition
    {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections
            key-service payload-limits deadline blind-index]
@@ -287,11 +307,11 @@
         stored-command (encrypt-row key-service ds context command-fields payload-json)
         ;; Inside the write's transaction, everything goes through its own
         ;; connection: waiting on the pool for a second one could exhaust it.
-        decide-on (fn [connectable matching]
-                    (run-decide decide payload (history-for-decide connectable context key-service matching)
+        decide-on (fn [connectable matching states]
+                    (run-decide decide payload (history-for-decide connectable context key-service matching) states
                                 command-type context now deadline))
-        {:keys [covered] read-events :events} (read-for-decision ds context query)
-        initial (decide-on ds (q/select-matching query read-events))
+        {:keys [covered states] read-events :events} (read-for-decision ds context query snapshot-defs)
+        initial (decide-on ds (q/select-matching decided-on read-events) states)
         correlation-id (or (ids/present correlation-id) (ids/token-id))
         result
         (jdbc/with-transaction [tx ds]
@@ -318,8 +338,19 @@
                                    (reduce (fn [m e] (assoc m (:sequence e) e)) (sorted-map))
                                    vals vec)
                               read-events)
-                    matching (q/select-matching query history)
-                    decision (with-stances tx context ct tags (if (seq delta) (decide-on tx matching) initial))]
+                    ;; A snapshot item's new events are folded into its state.
+                    ;; A retraction since the read that reaches into a state
+                    ;; would need the value's whole history refolded, holding
+                    ;; up every writer: the command goes back to its read.
+                    states (if (and (seq delta) (seq states))
+                             (if (seq (snapshots/stale-states consistency-query states history))
+                               (throw (snapshots/retracted-meanwhile-error context))
+                               (snapshots/fold-into-states snapshot-defs consistency-query states history))
+                             states)
+                    boundary (let [b (q/boundary query history) sb (snapshots/states-boundary states)]
+                               (if (and b sb) (max b sb) (or b sb)))
+                    matching (q/select-matching decided-on history)
+                    decision (with-stances tx context ct tags (if (seq delta) (decide-on tx matching states) initial))]
                 (if-let [{:keys [kind reason]} (:rejected decision)]
                   {:outcome :rejected :kind kind :reason reason :matching-events matching}
                   (let [rows (mapv (fn [row]
@@ -351,7 +382,7 @@
                                              external-id command-type (:payload-json stored-command) command-type
                                              (:schema_version ct) client-id now correlation-id causation-id
                                              (json/write-str (mapv q/tag->json tags))
-                                             (q/boundary query history)
+                                             boundary
                                              (json/write-str (mapv q/item->json consistency-query))]))
                         written (mapv (fn [row sequence]
                                         {:bounded-context context
@@ -387,7 +418,7 @@
                                :command-type command-type
                                :payload payload
                                :tags tags
-                               :consistency-boundary (q/boundary query history)
+                               :consistency-boundary boundary
                                :consistency-query consistency-query
                                :metadata {:client-id client-id :created-at (.toInstant now)
                                           :correlation-id correlation-id :causation-id causation-id}}

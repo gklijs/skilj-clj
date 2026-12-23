@@ -22,12 +22,19 @@ if [ -z "$cp" ]; then
 fi
 clj() { java -cp "src:resources:test:examples:$cp" clojure.main -m interop.banking "$url" "$@" 2>&1 | grep -v SLF4J; }
 psql_admin() { docker run --rm --network host postgres:19 psql "$admin" -qc "$1"; }
+psql_db() { docker run --rm --network host postgres:19 psql "$url" -qtAc "$1"; }
+snapshot_row() { psql_db "SELECT snapshot_version, as_of_sequence, state::text FROM bc_banking.snapshots WHERE tag_value = '$1'"; }
 psql_admin "CREATE DATABASE $db"
 log=$(mktemp)
 trap 'kill $pid 2>/dev/null || true; psql_admin "DROP DATABASE IF EXISTS $db WITH (FORCE)"; rm -f "$log"' EXIT
 
 echo "--- Clojure creates the database and writes"
 clj acc 100 40
+
+echo "--- Clojure folds the snapshot, as skilj stores it"
+clj snapshot catch-up
+row=$(snapshot_row acc); echo "clojure's row: $row"
+[ "$row" = '1099511627777|1|{"balance": 60}' ] || { echo "FAIL: Clojure's snapshot row isn't skilj's"; exit 1; }
 
 echo "--- Rust starts on it"
 DATABASE_URL="$url" PORT=$port "$server" > "$log" 2>&1 & pid=$!
@@ -38,6 +45,17 @@ trigger() {
   curl -s -H "authorization: Bearer $(token "$1")" -H 'content-type: application/json' \
        -d "{\"payload\":{\"account_id\":\"acc\",\"amount\":$2}}" "http://localhost:$port/v1/commands/trigger"; echo
 }
+# Rust trusts Clojure's row: with its state changed by hand, Rust decides on that.
+# The demo mints no token for WithdrawMoneyFast; Clojure's works against Rust.
+fast=$(clj token mint WithdrawMoneyFast | tail -1)
+psql_db "UPDATE bc_banking.snapshots SET state = '{\"balance\": 1000}' WHERE tag_value = 'acc'"
+out=$(curl -s -H "authorization: Bearer $fast" -H 'content-type: application/json' \
+           -d '{"payload":{"account_id":"acc","amount":61}}' "http://localhost:$port/v1/commands/dry-run"); echo "rust: dry run WithdrawMoneyFast 61 on a row saying 1000 -> $out"
+grep -q '"accepted":true' <<<"$out" || { echo "FAIL: Rust didn't decide from Clojure's snapshot row"; exit 1; }
+psql_db "UPDATE bc_banking.snapshots SET state = '{\"balance\": 60}' WHERE tag_value = 'acc'"
+out=$(curl -s -H "authorization: Bearer $fast" -H 'content-type: application/json' \
+           -d '{"payload":{"account_id":"acc","amount":61}}' "http://localhost:$port/v1/commands/trigger"); echo "rust: WithdrawMoneyFast 61 -> $out"
+grep -q 'balance 60,' <<<"$out" || { echo "FAIL: Rust's snapshot read didn't see Clojure's events"; exit 1; }
 out=$(trigger WithdrawMoney 61); echo "rust: WithdrawMoney 61 -> $out"
 grep -q 'balance 60,' <<<"$out" || { echo "FAIL: Rust didn't see Clojure's events"; exit 1; }
 out=$(trigger DepositMoney 5); echo "rust: DepositMoney 5 -> $out"
@@ -87,4 +105,14 @@ echo "--- Clojure again"
 out=$(clj acc 1 70); echo "$out"
 grep -q "WithdrawMoney 70 -> accepted \[9\]" <<<"$out" || { echo "FAIL: Clojure didn't see Rust's events"; exit 1; }
 grep -q "AccountBalance acc = 0" <<<"$out" || { echo "FAIL: projection out of step"; exit 1; }
+
+echo "--- Rust folds the snapshot; Clojure decides from its row"
+for _ in $(seq 1 40); do [ "$(snapshot_row acc)" = '1099511627777|9|{"balance": 0}' ] && break; sleep 0.25; done
+row=$(snapshot_row acc); echo "rust's row: $row"
+[ "$row" = '1099511627777|9|{"balance": 0}' ] || { echo "FAIL: Rust didn't fold the events into the snapshot"; exit 1; }
+out=$(clj snapshot row acc | tail -1); echo "$out"
+grep -q "snapshot acc balance 0 as of 9 version 1" <<<"$out" || { echo "FAIL: Clojure didn't read Rust's row"; exit 1; }
+psql_db "UPDATE bc_banking.snapshots SET state = '{\"balance\": 1000}' WHERE tag_value = 'acc'"
+out=$(clj snapshot fast acc 500 | tail -1); echo "clojure, on a row saying 1000: $out"
+grep -q "WithdrawMoneyFast 500 -> accepted \[10\]" <<<"$out" || { echo "FAIL: Clojure didn't decide from Rust's snapshot row"; exit 1; }
 echo "OK: both directions"

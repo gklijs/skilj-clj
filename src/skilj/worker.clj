@@ -1,16 +1,18 @@
 (ns skilj.worker
   "One background thread per engine: it LISTENs on `skilj_events` (sent by
   every skilj instance, Rust or Clojure, after each write), raises scheduled
-  event types, catches up async projections and building rebuilds, promotes
-  caught-up rebuilds, and feeds subscriptions. Notifications are only a wake-up -
-  the thread also polls, so a lost notification delays nothing for long."
+  event types, catches up async projections, building rebuilds and
+  snapshots, promotes caught-up rebuilds, and feeds subscriptions.
+  Notifications are only a wake-up - the thread also polls, so a lost
+  notification delays nothing for long."
   (:require [clojure.tools.logging :as log]
             [skilj.db :as db]
             [skilj.events :as events]
             [skilj.json :as json]
             [skilj.projections :as projections]
             [skilj.retention :as retention]
-            [skilj.scheduler :as scheduler])
+            [skilj.scheduler :as scheduler]
+            [skilj.snapshots :as snapshots])
   (:import (java.sql Connection)
            (java.time Instant)
            (org.postgresql PGConnection PGNotification)))
@@ -38,6 +40,16 @@
       (projections/advance-rebuild! ds context p)
       (catch Exception e
         (log/warnf e "skilj: catching up projection %s/%s failed" context (:name p))))))
+
+(defn- catch-up-snapshots!
+  "Catches up the declared snapshots of each bounded context."
+  [ds contexts]
+  (doseq [[context {:keys [snapshots]}] contexts
+          :when (seq snapshots)]
+    (try
+      (while (pos? (snapshots/catch-up! ds context snapshots)))
+      (catch Exception e
+        (log/warnf e "skilj: catching up the snapshots of %s failed" context)))))
 
 (defn- with-tenants
   "The declared contexts and every tenant created from one of them, each
@@ -106,7 +118,9 @@
                (when tick-deadlines
                  (try (tick-deadlines)
                       (catch Exception e (log/warn e "skilj: a deadline tick failed"))))
-               (catch-up-projections! ds (with-tenants ds contexts))
+               (let [contexts (with-tenants ds contexts)]
+                 (catch-up-projections! ds contexts)
+                 (catch-up-snapshots! ds contexts))
                (feed-subscriptions! ds subscriptions)
                (run-retention!)
                (run-collection!))

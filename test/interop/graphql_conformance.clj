@@ -169,9 +169,7 @@
      ;; Not asked of unscheduled types: skilj answers their null policy with an
      ;; "invalid item for enum" error (a bug in skilj), skilj-clj with null.
      ["scheduled event types" :admin (str "{ scheduledEventTypes(boundedContext: \"courses\") { name missedOccurrencePolicy systemTriggeredSchedule } }")]
-     ;; Without the consistency query: it is code, and WithdrawMoneyFast is only
-     ;; declared by the Rust demo.
-     ["command types" :admin (str "{ commandTypes(boundedContext: \"banking\") " (str/replace command-type "consistencyQuery { eventTypes tagMappings { key field blind } latest snapshot } " "") " }")]
+     ["command types" :admin (str "{ commandTypes(boundedContext: \"banking\") " command-type " }")]
      ["event types as a reader" :reader (str "{ eventTypes(boundedContext: \"banking\") { name } }")]
      ["create an event read token" :admin (str "mutation { createEventReadToken(boundedContext: \"banking\", eventTypeName: \"MoneyDeposited\", scope: \"s\", startFrom: AT_SEQUENCE, startAtSequence: 3) { id secret status createdAt revokedAt scope startFrom startAtSequence startAtTime eventType " event-type " } }")]
      ["create a command token" :admin (str "mutation { createCommandToken(boundedContext: \"banking\", commandTypeName: \"DepositMoney\") { id status scope commandType " command-type " } }")]
@@ -187,6 +185,11 @@
      ["count events by tag" :admin "{ countEvents(boundedContext: \"banking\", eventTypes: [], tags: [{key: \"account\", value: \"acc-1\"}]) }"]
      ["inspect an event" :admin "{ inspectEvent(boundedContext: \"banking\", sequence: 2) { event { createdAt correlationId causationId origin { kind sourceContent sourceContext triggeringCommandType { name } triggeringCommandPayload } } renderedPayload retractedBy doubtedBy } }"]
      ["inspect a missing event" :admin "{ inspectEvent(boundedContext: \"banking\", sequence: 999) { renderedPayload } }"]
+     ;; The row the Rust demo's catch-up folded, read by both.
+     ["inspect a snapshot" :admin "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"AccountBalanceSnapshot\", tagValue: \"acc-2\") { tagKey tagValue version asOfSequence state updatedAt } }"]
+     ["inspect a snapshot of an untouched value" :admin "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"AccountBalanceSnapshot\", tagValue: \"nobody\") { state } }"]
+     ["inspect an unknown snapshot" :admin "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"Nope\", tagValue: \"acc-2\") { state } }"]
+     ["inspect a snapshot as a reader" :reader "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"AccountBalanceSnapshot\", tagValue: \"acc-2\") { state } }"]
      ["search used tags" :admin "{ searchUsedTags(boundedContext: \"banking\", key: \"account\") { key value } }"]
      ["search used tags of a type, with a prefix" :admin "{ searchUsedTags(boundedContext: \"banking\", key: \"account\", prefix: \"acc-1\", eventTypeName: \"MoneyWithdrawn\", limit: 5) { key value } }"]
      ["search used tags of an unknown type" :admin "{ searchUsedTags(boundedContext: \"banking\", key: \"account\", eventTypeName: \"Nope\") { key } }"]
@@ -239,8 +242,6 @@
      ["archive a new context" :superadmin "mutation { archiveBoundedContext(name: \"ctx_%l\") { name status } }"]
      ["delete it" :superadmin (str "mutation { deleteBoundedContext(name: \"ctx_%l\") " context " }")]
      ["delete it again" :superadmin "mutation { deleteBoundedContext(name: \"ctx_%l\") { name } }"]
-     ["inspect a snapshot" :admin "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"Nope\", tagValue: \"x\") { version } }"]
-     ["inspect a snapshot as a reader" :reader "{ inspectSnapshot(boundedContext: \"banking\", snapshotName: \"Nope\", tagValue: \"x\") { version } }"]
      ["list private field grants, none" :admin "{ listPrivateFieldGrants(boundedContext: \"banking\") { id grantor { name } grantee { externalSubject } eventSequence commandId field status createdAt revokedAt } }"]
      ["grant private field access to every record" :admin (str "mutation { grantPrivateFieldAccessForEvent(boundedContext: \"banking\", granteeRoleId: \"" reader-id "\") { id grantor { name } grantee { externalSubject } eventSequence commandId field status createdAt revokedAt } }")]
      ["grant private field access to a command" :admin (str "mutation { grantPrivateFieldAccessForCommand(boundedContext: \"banking\", granteeRoleId: \"" reader-id "\", field: \"f\") { id grantor { name } grantee { externalSubject } eventSequence commandId field status createdAt revokedAt } }")]

@@ -3,7 +3,8 @@
   declared exactly as Rust registers it, for scripts/interop-with-rust.sh:
   run against a database the Rust demo server also serves.
 
-    clojure -M:test -m interop.banking <database-url> <account> <deposit> <withdraw>"
+    clojure -M:test -m interop.banking <database-url> <account> <deposit> <withdraw>
+    clojure -M:test -m interop.banking <database-url> token|snapshot <op> ..."
   (:require [skilj.core :as skilj]
             [skilj.tokens]))
 
@@ -22,8 +23,27 @@
               b))
           0 events))
 
+(def account-balance-snapshot
+  "The demo's AccountBalanceSnapshot: the account's balance, folded from
+  every event carrying the account tag."
+  {:name "AccountBalanceSnapshot" :tag-key "account" :version 1 :initial {:balance 0}
+   :fold (fn [state {:keys [event-type payload]}]
+           (case event-type
+             "MoneyDeposited" (update state :balance + (:amount payload))
+             "MoneyWithdrawn" (update state :balance - (:amount payload))
+             state))})
+
+(defn- withdraw-decision [{:keys [account_id amount]} balance]
+  (cond
+    (<= amount 0) (skilj/reject "invalid_amount" "withdrawal amount must be positive")
+    (> amount balance) (skilj/reject "insufficient_funds"
+                                     (str "account " account_id " has balance " balance
+                                          ", cannot withdraw " amount))
+    :else (skilj/accept (skilj/event "MoneyWithdrawn" {:account_id account_id :amount amount}))))
+
 (def context
-  {:event-types
+  {:snapshots [account-balance-snapshot]
+   :event-types
    [{:name "MoneyDeposited" :schema (payload-schema "MoneyDepositedPayload") :tag-mappings account-tag
      :external-creation-allowed true}
     {:name "MoneyWithdrawn" :schema (payload-schema "MoneyWithdrawnPayload") :tag-mappings account-tag}]
@@ -41,14 +61,13 @@
                    :else (skilj/accept (skilj/event "MoneyDeposited" {:account_id account_id :amount amount})))))}
     {:name "WithdrawMoney" :schema (payload-schema "WithdrawMoneyPayload") :tag-mappings account-tag
      :rest-trigger-allowed true
-     :decide (fn [{:keys [account_id amount]} events _]
-               (let [balance (balance-of events)]
-                 (cond
-                   (<= amount 0) (skilj/reject "invalid_amount" "withdrawal amount must be positive")
-                   (> amount balance) (skilj/reject "insufficient_funds"
-                                                    (str "account " account_id " has balance " balance
-                                                         ", cannot withdraw " amount))
-                   :else (skilj/accept (skilj/event "MoneyWithdrawn" {:account_id account_id :amount amount})))))}]
+     :decide (fn [p events _] (withdraw-decision p (balance-of events)))}
+    ;; The same rule, reading the account's balance through the snapshot.
+    {:name "WithdrawMoneyFast" :schema (payload-schema "WithdrawMoneyFastPayload") :tag-mappings account-tag
+     :rest-trigger-allowed true
+     :consistency-query [(skilj/snapshot-item account-balance-snapshot "account_id")]
+     :decide (fn [p _ ctx]
+               (withdraw-decision p (or (:balance (skilj/snapshot-state ctx "AccountBalanceSnapshot" (:account_id p))) 0)))}]
    :projections
    [{:name "AccountBalance"
      :sync true
@@ -89,11 +108,25 @@
                                                :dedupe {:partition-key partition :sequence (parse-long sequence)}})]
                  (println "clojure: external" sequence "->" (name outcome) (or (:sequence event) "")))))
 
+(defn- snapshot!
+  "`catch-up` folds the snapshot here, `row <account>` prints the account's
+  stored row, and `fast <account> <amount>` submits WithdrawMoneyFast."
+  [app [op account amount]]
+  (case op
+    "catch-up" (do (skilj/catch-up-snapshots! app) (println "clojure: snapshots caught up"))
+    "row" (let [{:keys [state as-of-sequence version]} (skilj/snapshot app "banking" "AccountBalanceSnapshot" account)]
+            (println "clojure: snapshot" account "balance" (:balance state) "as of" as-of-sequence "version" version))
+    "fast" (let [{:keys [outcome events kind reason]}
+                 (skilj/submit! app "banking" "WithdrawMoneyFast" {:account_id account :amount (parse-long amount)})]
+             (println "clojure: WithdrawMoneyFast" amount "->" (name outcome)
+                      (if (= :accepted outcome) (mapv :sequence events) (str kind ": " reason))))))
+
 (defn -main [url account & [deposit withdraw :as args]]
   (let [app (skilj/start! {:database-url url :client-id "interop-clojure" :background? false
                            :contexts {"banking" context}})]
     (try
       (when (= "token" account) (tokens! app args) (System/exit 0))
+      (when (= "snapshot" account) (snapshot! app args) (System/exit 0))
       (doseq [[cmd amount] [["DepositMoney" deposit] ["WithdrawMoney" withdraw]]]
         (let [{:keys [outcome events kind reason]}
               (skilj/submit! app "banking" cmd {:account_id account :amount (parse-long amount)})]
