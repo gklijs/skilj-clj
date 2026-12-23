@@ -107,6 +107,9 @@
                                 "tagMappings: [{key: \"account\", field: \"account\"}], sensitiveFields: [], privateFields: [], " extra
                                 " restTriggerAllowed: true) " (str/replace command-type "consistencyQuery { eventTypes tagMappings { key field blind } latest snapshot } " "")
                                 " }"))
+        proj-schema (json/write-str {"type" "object" "properties" {"total" {"type" "integer"}}})
+        proj-schema-2 (json/write-str {"type" "object" "properties" {"total" {"type" "integer"} "count" {"type" "integer"}}})
+        proj-schema-broken (json/write-str {"type" "object" "properties" {"total" {"type" "string"}}})
         reg-schema (json/write-str {"type" "object" "properties" {"amount" {"type" "integer"} "account" {"type" "string"}
                                                                    "note" {"type" "string"}}
                                     "required" ["amount" "account"]})
@@ -297,6 +300,31 @@
      ["retry a command trigger off the schema" :admin "mutation { retryParkedDelivery(boundedContext: \"banking\", id: \"tr-bad\") { identifier } }"]
      ["parked deliveries after retries" :admin "{ parkedDeliveries(boundedContext: \"banking\") { identifier attemptCount error } }"]
      ["a subscription over POST" :admin "subscription { allEvents(boundedContext: \"banking\") { sequence } }"]
+     ["register a projection" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false, ownerTagKey: \"account\") { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register it again" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register it with a capability" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false, requiresCapability: \"audit\") { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register it consuming a type with events" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\", \"MoneyWithdrawn\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register it with a new field" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema-2}]
+     ["register it with an incompatible schema" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Proj%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema-broken}]
+     ["register a projection consuming a type twice" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Dup%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\", \"MoneyDeposited\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register a projection of an unknown type" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Unk%u\", schema: $s, consumedEventTypes: [\"Nope\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register a projection with a bad capability" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Cap%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false, requiresCapability: \"Not Valid\") { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register a projection with an invalid schema" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Bad%u\", schema: $s, consumedEventTypes: [\"MoneyDeposited\"], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" "{\"type\": 5}"}]
+     ["register a sync projection of a type without events" :admin (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"Sync%u\", schema: $s, consumedEventTypes: [\"Reg%u\"], sync: true) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["register a projection as a reader" :reader (str "mutation($s: String!) { registerProjection(boundedContext: \"banking\", name: \"R%u\", schema: $s, consumedEventTypes: [], sync: false) { outcome projection { name schema schemaVersion consumedEventTypes { name } sync ownerTagKey requiresCapability caughtUpTo pendingRebuild { status } buildingRebuild { status } } rebuild { schema schemaVersion consumedEventTypes { name } sync caughtUpTo status } } }") {"s" proj-schema}]
+     ["discard the staged projection rebuild" :admin "mutation { discardProjectionRebuild(boundedContext: \"banking\", name: \"Proj%u\") { schemaVersion status } }"]
+     ["create a tenant" :superadmin (str "mutation { createBoundedContextFromTemplate(template: \"banking\", name: \"tn_%l\", roleId: \"" reader-id "\", level: WRITE, canReadSensitive: false) " context " }")]
+     ["create it again" :superadmin (str "mutation { createBoundedContextFromTemplate(template: \"banking\", name: \"tn_%l\", roleId: \"" reader-id "\", level: WRITE, canReadSensitive: false) { name } }")]
+     ["create a tenant of a tenant" :superadmin (str "mutation { createBoundedContextFromTemplate(template: \"tn_%l\", name: \"tt_%l\", roleId: \"" reader-id "\", level: READ, canReadSensitive: false) { name } }")]
+     ["create a tenant of an unknown template" :superadmin (str "mutation { createBoundedContextFromTemplate(template: \"nope\", name: \"tx_%l\", roleId: \"" reader-id "\", level: READ, canReadSensitive: false) { name } }")]
+     ["create a tenant for an unknown role" :superadmin "mutation { createBoundedContextFromTemplate(template: \"banking\", name: \"tx_%l\", roleId: \"nope\", level: READ, canReadSensitive: false) { name } }"]
+     ["create a tenant with an invalid name" :superadmin (str "mutation { createBoundedContextFromTemplate(template: \"banking\", name: \"Bad\", roleId: \"" reader-id "\", level: READ, canReadSensitive: false) { name } }")]
+     ["create a tenant as an admin" :admin (str "mutation { createBoundedContextFromTemplate(template: \"banking\", name: \"tx_%l\", roleId: \"" reader-id "\", level: READ, canReadSensitive: false) { name } }")]
+     ["resync the tenant" :superadmin (str "mutation { resyncBoundedContextFromTemplate(boundedContext: \"tn_%l\") " context " }")]
+     ["resync a context without a template" :superadmin "mutation { resyncBoundedContextFromTemplate(boundedContext: \"banking\") { name } }"]
+     ["resync an unknown context" :superadmin "mutation { resyncBoundedContextFromTemplate(boundedContext: \"nope\") { name } }"]
+     ["submit a command in the tenant" :reader "mutation($p: String!) { submitCommand(boundedContext: \"tn_%l\", commandTypeName: \"DepositMoney\", payload: $p) { accepted rejectionReason triggeredEventSequences } }" {"p" "{\"amount\":9,\"account_id\":\"t-1\"}"}]
+     ["read the tenant's projection" :reader "{ projection(boundedContext: \"tn_%l\", name: \"AccountBalance\", key: \"t-1\") { __typename ... on tn_%l_AccountBalance { balance asOfSequence } } }"]
      ["revoke an unknown token" :admin "mutation { revokeToken(tokenId: \"nope\") { __typename } }"]]))
 
 (defn- ws-scenarios
@@ -381,7 +409,7 @@
                         (-> (str/join " | " [(:event_type_name r) (:payload r) (:tags r) (:origin_kind r)])
                             (str/replace #"[0-9a-f]{32}" "<id>")
                             (str/replace #"ZR|ZC" "%u")
-                            (str/replace #"ctx_z[rc]" "ctx_%l")))
+                            (str/replace #"(ctx|tn|tt|tx)_z[rc]" "$1_%l")))
                       (db/query ds [(str "SELECT event_type_name, payload, tags::text AS tags, origin_kind FROM "
                                          (db/schema-ident context) ".events WHERE sequence > ? ORDER BY sequence")
                                     after]))]))
@@ -489,7 +517,7 @@
                                     (some-> vars json/write-str (str/replace "%u" unique) json/read-str))
                            ;; Both servers' values: they share the database, so either
                            ;; may list what the other wrote.
-                           json/write-str (str/replace #"ZR|ZC" "%u") (str/replace #"ctx_z[rc]" "ctx_%l")
+                           json/write-str (str/replace #"ZR|ZC" "%u") (str/replace #"(ctx|tn|tt|tx)_z[rc]" "$1_%l")
                            json/read-str mask))
               ds (:ds app)
               before (positions ds)
@@ -526,9 +554,21 @@
               rust (transcript rust-url "ZR")
               clj (transcript clj-url "ZC")]
           (report (str "websocket: " n) (= rust clj) rust clj)))
+      ;; What each server copied into its tenant.
+      (doseq [table ["event_types" "command_types" "projections" "projection_consumed_event_types"
+                     "command_approval_policies"]]
+        (let [rows (fn [unique]
+                     (vec (sort (map (fn [r] (-> (into (sorted-map) (map (fn [[k v]] [k (if (instance? org.postgresql.util.PGobject v)
+                                                                                           (.getValue ^org.postgresql.util.PGobject v) v)]))
+                                                     (dissoc r :schedule_position :caught_up_to))
+                                               pr-str (str/replace #"ZR|ZC" "%u")))
+                                     (db/query (:ds app) [(str "SELECT * FROM bc_tn_" (str/lower-case unique) "." table)])))))
+              rust (rows "ZR") clj (rows "ZC")]
+          (report (str "tenant rows in " table) (= rust clj) rust clj)))
       ;; The registrations each server stored, row by row.
       (doseq [[table column] [["event_types" "name"] ["command_types" "name"]
-                              ["command_approval_policies" "command_type_name"] ["command_proposals" "payload"]]]
+                              ["command_approval_policies" "command_type_name"] ["command_proposals" "payload"]
+                              ["projections" "name"]]]
         (let [rows (fn [unique]
                      (mapv (fn [r] (-> (into (sorted-map) (map (fn [[k v]] [k (if (instance? org.postgresql.util.PGobject v)
                                                                                          (.getValue ^org.postgresql.util.PGobject v)

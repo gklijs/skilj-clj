@@ -35,3 +35,6 @@ out/
 Thumbs.db
 *~
 *.swp
+
+# Lock files the Rust probes write when built
+scripts/*/Cargo.lock

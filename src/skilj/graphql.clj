@@ -434,7 +434,8 @@
       (seq errors) (assoc "errors" (mapv #(plain-error schema % subscription?) errors)))))
 
 (def ^:private load-resolvers (delay (require 'skilj.graphql.resolvers 'skilj.graphql.registration 'skilj.graphql.parked
-                                              'skilj.graphql.approvals 'skilj.graphql.subscriptions)))
+                                              'skilj.graphql.approvals 'skilj.graphql.subscriptions
+                                              'skilj.graphql.templates)))
 
 (defn- subscription-operation?
   "Whether the request's operation is a subscription (false when the

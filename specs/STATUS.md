@@ -77,8 +77,11 @@ listed here as a gap.
   - `ListBoundedContexts`, `AddBoundedContext`, `ArchiveBoundedContext`,
     `DeleteBoundedContext` (with the trail and the blob deletion queue), `SetPayloadLimits`;
   - the four token kinds and `RevokeToken`;
-  - `RegisterEventType` and `RegisterCommandType` with skilj's checks in skilj's order,
-    including approval policies and reserved type names;
+  - `RegisterEventType`, `RegisterCommandType` and `RegisterProjection` with skilj's checks
+    in skilj's order, including approval policies and reserved type names (a new sync
+    projection over existing events needs its fold, so this engine must declare it);
+  - `CreateBoundedContextFromTemplate` and `ResyncBoundedContextFromTemplate`, a tenant
+    dispatched to its template's declaration in process, over REST and over GraphQL;
   - `QueryEvents`, `CountEvents`, `SearchFetchedTags`, `InspectEvent`, `FetchCommands`, with
     sensitive fields decrypted and private fields redacted per grant;
   - `AuthoriseCommandSubmission`, `SubmitCommandBatch`, `DryRunCommand`;
@@ -88,7 +91,8 @@ listed here as a gap.
   - `ForgetSubject`; parked deliveries listed (scoped like skilj), discarded and retried
     (`RetryParkedDelivery`: an external event, a command trigger, a cross-context route's or a
     deadline's command sent again under its redrive identity, a failure recorded on the row);
-    `ListMasterKeys`;
+    `ListMasterKeys`, `RotateMasterKey` and `AssignEncryptionKey` (checked against
+    skilj-core's own rotation and assignment by `scripts/encryption-interop.sh`);
   - command approval: `ListCommandProposals`, `ApproveCommand`, `RejectCommand`;
   - subscriptions over a WebSocket on `GET /graphql` (served on http-kit), with
     async-graphql's `graphql-transport-ws` and `graphql-ws` protocols, skilj's
@@ -108,11 +112,10 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- **GraphQL root fields answering `unsupported`:** `registerProjection` (skilj-clj registers a
-  projection from its declaration, where its fold lives), `rotateMasterKey`,
-  `assignMasterKey` and the template mutations. `inspectSnapshot` knows no snapshots.
-- **Private fields and keys:** master key lifecycle (`RotateMasterKey` through
-  `DeleteMasterKey`, rewrap, retirement), the Vault transit key provider and the legacy
+- `inspectSnapshot` knows no snapshots.
+- **Private fields and keys:** the background master key lifecycle (recording a key in use,
+  scheduled rotation, rewrapping data keys, retiring versions, deleting unused keys) - a
+  skilj instance on the database does it; the Vault transit key provider and the legacy
   master key; blind tags. skilj-clj refuses to write a command or event of a type that
   declares private or blob fields or blind tags, and to register such a type.
 - **Blobs** (`UploadBlob` through `RemoveBlobBytes`, `BlobTransfer`, `TokenBlobTransfer`,
@@ -120,8 +123,7 @@ listed here as a gap.
 - **Summaries and snapshots** (`FoldSummaries`, `InspectSnapshot`), retraction and doubt,
   **deadlines** (`ScheduleDeadline` through `RetryDeadline`), cross-context routes (their
   parked deliveries can be retried), upcasting.
-- **Bounded context templating** (`CreateBoundedContextFromTemplate`,
-  `ResyncBoundedContextFromTemplate`).
+- Templates with blind tags are left to skilj (`unsupported`).
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 

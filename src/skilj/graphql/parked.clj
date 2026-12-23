@@ -210,9 +210,10 @@
                                    ["skilj-cross-context-route:" "skilj-deadline:" "skilj-parked-delivery:" "skilj-approval:"]))]
     (throw (ex-info "reserved" {:skilj/error :reserved-idempotency-key-prefix :prefix prefix}))))
 
-(defn- engine-opts [engine context]
-  {:instance-id (:instance-id engine) :key-service (:key-service engine) :payload-limits (:payload-limits engine)
-   :sync-projections (into {} (map (juxt :name identity)) (filter :sync (get-in engine [:contexts context :projections])))})
+(defn- engine-opts [ctx context]
+  (let [engine (:engine ctx)]
+    {:instance-id (:instance-id engine) :key-service (:key-service engine) :payload-limits (:payload-limits engine)
+     :sync-projections (into {} (map (juxt :name identity)) (filter :sync (:projections (r/declared-context ctx context))))}))
 
 (defn- definition! [ctx context command-type]
   (or (r/command-definition ctx context command-type)
@@ -245,7 +246,7 @@
                                   (str "skilj-parked-delivery:" id))])]
             ((requiring-resolve 'skilj.commands/submit!)
              ds target_bounded_context target_command_type nil (definition! ctx target_bounded_context target_command_type)
-             (merge (engine-opts engine target_bounded_context)
+             (merge (engine-opts ctx target_bounded_context)
                     {:raw-payload payload-json :client-id client :idempotency-key key})))))
 
       "external_event"
@@ -264,7 +265,7 @@
                     :correlation-id correlationId :causation-id causationId}
              idempotencyKey (assoc :idempotency-key idempotencyKey)
              (nil? idempotencyKey) (assoc :dedupe {:partition-key (str "skilj-parked-delivery:" id) :sequence 1}))
-           (engine-opts engine context))))
+           (engine-opts ctx context))))
 
       "command_trigger"
       (let [token (let [t (some->> access_token_id ((requiring-resolve 'skilj.tokens/token) ds))]
@@ -278,7 +279,7 @@
           (reserved-key! idempotencyKey)
           ((requiring-resolve 'skilj.commands/submit!)
            ds context (:command-type token) payload (definition! ctx context (:command-type token))
-           (merge (engine-opts engine context)
+           (merge (engine-opts ctx context)
                   {:client-id (:id token) :correlation-id correlationId :causation-id causationId
                    :idempotency-key (or idempotencyKey (str "skilj-parked-delivery:" id))
                    :authorise ((requiring-resolve 'skilj.adapters/owner-scope-check) token)})))))))

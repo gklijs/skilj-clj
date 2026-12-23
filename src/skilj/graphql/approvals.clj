@@ -61,7 +61,7 @@
                                    :instance-id (:instance-id engine) :key-service (:key-service engine)
                                    :payload-limits (:payload-limits engine)
                                    :sync-projections (into {} (map (juxt :name identity))
-                                                           (filter :sync (get-in engine [:contexts boundedContext :projections])))}))))
+                                                           (filter :sync (:projections (r/declared-context ctx boundedContext))))}))))
           {:keys [proposal outcome]} (approvals/approve! (ds ctx) boundedContext proposalId gr caller
                                                           (:key-service engine) submit)]
       {"accepted" (not= :rejected (:outcome outcome))

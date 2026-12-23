@@ -11,6 +11,10 @@
 //!   get_or_create_encryption_key and prints the plaintext encrypted under it.
 //! crypto-probe <key file> db-decrypt <database url> <context> <subject key> <subject value> <ciphertext>
 //!   the same, printing the ciphertext decrypted.
+//! crypto-probe <key file> db-rotate <database url>
+//!   rotates the default key with skilj's rotate_master_key and prints the new version.
+//! crypto-probe <key file> db-assign <database url> <context> <key>
+//!   assigns the bounded context its own key (created) with assign_encryption_key.
 //! crypto-probe reserved-schemas
 //!   prints the JSON Schemas skilj reserves event type names for
 //!   ({"EventRetracted": .., ..}), which resources/skilj/reserved_event_types.json holds.
@@ -37,6 +41,24 @@ async fn main() {
         return;
     }
     let ks = KeyService::new(KeyFileProvider::open(&args[1]).unwrap());
+    if args[2] == "db-rotate" {
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let provider = KeyFileProvider::open(&args[1]).unwrap();
+        let version = skilj_core::db::rotate_master_key(
+            &pool, &provider, None,
+            skilj_core::db::Rotation::Rotate(skilj_core::encryption::trail::RotationReason::Requested),
+            false, None, None,
+        ).await.unwrap();
+        println!("{}", version.unwrap());
+        return;
+    }
+    if args[2] == "db-assign" {
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let state = skilj_core::db::assign_encryption_key(&pool, &ks, &args[4], Some(&args[5]), true, None)
+            .await.unwrap();
+        println!("{}", state.provider);
+        return;
+    }
     if args[2].starts_with("db-") {
         let pool = skilj_core::db::connect(&args[3]).await.unwrap();
         let (_, _, data_key) = skilj_core::db::get_or_create_encryption_key(&pool, &args[4], &args[5], &args[6], &ks)

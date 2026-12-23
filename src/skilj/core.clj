@@ -118,8 +118,15 @@
     (stop-subscriptions engine))
   (when owns-datasource? (db/close-datasource ds)))
 
-(defn- context-def [engine context]
+(defn- context-def
+  "The declaration of `context`: its own, or for a tenant created from a
+  template (over GraphQL) its template's - skilj dispatches a tenant to its
+  template's code."
+  [engine context]
   (or (get-in engine [:contexts context])
+      (some->> (db/query-one (:ds engine) ["SELECT dispatch_template FROM bounded_contexts WHERE name = ?" context])
+               :dispatch_template
+               (get (:contexts engine)))
       (throw (ex-info (str "bounded context " context " isn't declared")
                       {:skilj/error :unknown-bounded-context :bounded-context context}))))
 

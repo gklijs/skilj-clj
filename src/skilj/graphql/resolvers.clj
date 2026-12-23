@@ -59,6 +59,17 @@
         (when (<= -377705116800 (.getEpochSecond i) 253402300799)
           [(java.time.OffsetDateTime/ofInstant i java.time.ZoneOffset/UTC) id])))))
 
+(defn declared-context
+  "The engine's declaration that dispatches `context`: its own, or - for a
+  tenant created from a template - its template's, as skilj dispatches a
+  tenant's commands and projections to its template's code."
+  [ctx context]
+  (let [contexts (get-in ctx [:engine :contexts])]
+    (or (get contexts context)
+        (some->> (db/query-one (get-in ctx [:engine :ds]) ["SELECT dispatch_template FROM bounded_contexts WHERE name = ?" context])
+                 :dispatch_template
+                 (get contexts)))))
+
 (defn role-object [r]
   {"id" (:id r) "externalSubject" (:external-subject r) "name" (:name r) "superadmin" (:superadmin r)
    "status" (str/upper-case (name (:status r))) "createdAt" (rfc3339 (:created-at r))
@@ -169,7 +180,7 @@
 
 (defn command-type-object [ctx context row]
   (when row
-    (let [definition (some #(when (= (:name row) (:name %)) %) (get-in ctx [:engine :contexts context :command-types]))
+    (let [definition (some #(when (= (:name row) (:name %)) %) (:command-types (declared-context ctx context)))
           policy (db/query-one (ds ctx) [(str "SELECT * FROM " (db/schema-ident context)
                                               ".command_approval_policies WHERE command_type_name = ?") (:name row)])]
       {"name" (:name row) "schema" (:schema row) "schemaVersion" (:schema_version row)
@@ -659,7 +670,7 @@
                                                        {"RESERVED_IDEMPOTENCY_KEY_PREFIX" "skilj-cross-context-route:"})})))))
 
 (defn command-definition [ctx context name]
-  (some #(when (= name (:name %)) %) (get-in ctx [:engine :contexts context :command-types])))
+  (some #(when (= name (:name %)) %) (:command-types (declared-context ctx context))))
 
 (defn- authorise-submission!
   "skilj's `authorise_command_submission`: a write or admin grant, an active
@@ -715,7 +726,7 @@
   (let [ct-row (or (command-type-row (ds ctx) context commandTypeName) (throw (not-found "CommandType" commandTypeName)))
         _ (authorise-submission! ctx gr context ct-row payload)
         definition (required-role! ctx caller context commandTypeName)
-        projs (get-in ctx [:engine :contexts context :projections])
+        projs (:projections (declared-context ctx context))
         result ((requiring-resolve 'skilj.commands/submit!)
                 (ds ctx) context commandTypeName nil definition
                 {:raw-payload payload :client-id (:id caller) :idempotency-key idempotencyKey
@@ -805,7 +816,7 @@
                               projection]
                        status (conj status)))))
 
-(defn- rebuild-object [ds context projection status]
+(defn rebuild-object [ds context projection status]
   (when-let [r (db/query-one ds [(str "SELECT * FROM " (db/schema-ident context)
                                       ".projection_rebuilds WHERE projection_name = ? AND status = ?") projection status])]
     {"schema" (:schema r) "schemaVersion" (:schema_version r)
@@ -832,7 +843,7 @@
             (mapv #(projection-object (ds ctx) boundedContext %) (projection-rows (ds ctx) boundedContext))))
 
 (defn declared-projection [ctx context name]
-  (some #(when (= name (:name %)) %) (get-in ctx [:engine :contexts context :projections])))
+  (some #(when (= name (:name %)) %) (:projections (declared-context ctx context))))
 
 (defn- requires-capability [ctx context name]
   ;; skilj asks the running process; a projection this instance doesn't
@@ -993,6 +1004,31 @@
 
 ;; --- bounded context administration -------------------------------------------------
 
+(defn hard-delete-context!
+  "skilj's `hard_delete_bounded_context_with_trail`: the bounded context
+  dropped, its grants and private field grants ended in the access trail by
+  `actor-id`, its blobs queued for deletion."
+  [ctx name actor-id]
+  (let [s (db/schema-ident name)]
+    (jdbc/with-transaction [tx (ds ctx)]
+      (db/query tx ["SELECT name FROM bounded_contexts WHERE name = ? FOR UPDATE" name])
+      (let [mapped (db/query tx ["SELECT role_id FROM role_access_mappings WHERE bounded_context = ?
+                                  AND status = 'active' ORDER BY role_id FOR UPDATE" name])
+            _ (db/execute! tx [(str "LOCK TABLE " s ".private_field_grants IN SHARE ROW EXCLUSIVE MODE")])
+            private (db/query tx [(str "SELECT id, grantee_role_id FROM " s ".private_field_grants"
+                                       " WHERE status = 'active' ORDER BY id")])]
+        (when (:present (db/query-one tx ["SELECT to_regclass(?) IS NOT NULL AS present" (str s ".blobs")]))
+          (db/execute! tx [(str "INSERT INTO blob_deletions (bounded_context, storage_key, requested_at)"
+                                " SELECT ?, storage_key, now() FROM " s ".blobs WHERE bytes_removed_at IS NULL"
+                                " ON CONFLICT DO NOTHING") name]))
+        (db/execute! tx [(str "DROP SCHEMA " s " CASCADE")])
+        (db/execute! tx ["DELETE FROM bounded_contexts WHERE name = ?" name])
+        (doseq [{:keys [role_id]} mapped]
+          (access/record! tx "AccessRevoked" role_id name actor-id {"reason" "bounded_context_deleted"}))
+        (doseq [{:keys [id grantee_role_id]} private]
+          (access/record! tx "PrivateFieldAccessRevoked" grantee_role_id name actor-id
+                          {"grant_id" id "reason" "bounded_context_deleted"}))))))
+
 (resolve! "deleteBoundedContext"
           (fn [ctx {:strs [name]} _]
             (let [caller (superadmin! ctx)
@@ -1003,25 +1039,7 @@
               (cond
                 (not= "archived" (:status bc)) (throw (ex-info "active" {:skilj/error :bounded-context-not-archived}))
                 (= access/admin-context name) (throw (ex-info "admin" {:skilj/error :cannot-delete-admin-context})))
-              ;; skilj's `hard_delete_bounded_context_with_trail`.
-              (jdbc/with-transaction [tx (ds ctx)]
-                (db/query tx ["SELECT name FROM bounded_contexts WHERE name = ? FOR UPDATE" name])
-                (let [mapped (db/query tx ["SELECT role_id FROM role_access_mappings WHERE bounded_context = ?
-                                            AND status = 'active' ORDER BY role_id FOR UPDATE" name])
-                      _ (db/execute! tx [(str "LOCK TABLE " s ".private_field_grants IN SHARE ROW EXCLUSIVE MODE")])
-                      private (db/query tx [(str "SELECT id, grantee_role_id FROM " s ".private_field_grants"
-                                                 " WHERE status = 'active' ORDER BY id")])]
-                  (when (:present (db/query-one tx ["SELECT to_regclass(?) IS NOT NULL AS present" (str s ".blobs")]))
-                    (db/execute! tx [(str "INSERT INTO blob_deletions (bounded_context, storage_key, requested_at)"
-                                          " SELECT ?, storage_key, now() FROM " s ".blobs WHERE bytes_removed_at IS NULL"
-                                          " ON CONFLICT DO NOTHING") name]))
-                  (db/execute! tx [(str "DROP SCHEMA " s " CASCADE")])
-                  (db/execute! tx ["DELETE FROM bounded_contexts WHERE name = ?" name])
-                  (doseq [{:keys [role_id]} mapped]
-                    (access/record! tx "AccessRevoked" role_id name (:id caller) {"reason" "bounded_context_deleted"}))
-                  (doseq [{:keys [id grantee_role_id]} private]
-                    (access/record! tx "PrivateFieldAccessRevoked" grantee_role_id name (:id caller)
-                                    {"grant_id" id "reason" "bounded_context_deleted"}))))
+              (hard-delete-context! ctx name (:id caller))
               (try (db/execute! (ds ctx) ["SELECT pg_notify('skilj_registration_changed', '')"]) (catch Exception _ nil))
               before)))
 
@@ -1244,15 +1262,35 @@
             (superadmin! ctx)
             (master-key-objects ctx (key-service! ctx))))
 
-;; Rotating, retiring and assigning master keys rewrap every data key under
-;; them; skilj-clj leaves that to skilj (Rust).
-(doseq [field ["rotateMasterKey" "assignMasterKey"]]
-  (resolve! field
-            (fn [ctx _ _]
-              (superadmin! ctx)
-              (key-service! ctx)
-              (throw (g/coded-error "unsupported" (str "skilj-clj doesn't " (if (= field "rotateMasterKey") "rotate" "assign")
-                                                       " master keys; use skilj (Rust) for " field))))))
+;; Rotation and assignment, as skilj's; rewrapping and retiring are skilj's
+;; background lifecycle (see skilj.master-keys).
+(defn- master-key-object [ctx ks provider-name]
+  (or (some #(when (= provider-name (get % "provider")) %) (master-key-objects ctx ks))
+      (throw (g/uncoded-error "the key's state was not recorded"))))
+
+(resolve! "rotateMasterKey"
+          (fn [ctx {:strs [boundedContext retireImmediately]} _]
+            (let [caller (superadmin! ctx)
+                  ks (key-service! ctx)
+                  rotate! (requiring-resolve 'skilj.master-keys/rotate!)
+                  key (cond (nil? boundedContext) nil
+                            (= "" boundedContext) (throw (g/coded-error "database_error" "a record this request needed no longer exists"))
+                            :else ((requiring-resolve 'skilj.master-keys/context-key) (ds ctx) boundedContext))
+                  provider ((requiring-resolve 'skilj.encryption/provider-for) ks key)]
+              (when (and retireImmediately key
+                         (not (:created_by_skilj ((requiring-resolve 'skilj.master-keys/state) (ds ctx) (:name provider)))))
+                (throw (ex-info "refused" {:skilj/error :encryption-key-provider-refused :provider (:name provider)
+                                           :message "skilj didn't create this key, so it doesn't retire its versions; retire them where the key is managed"})))
+              (rotate! (ds ctx) provider key {:retire-immediately (boolean retireImmediately) :actor-role-id (:id caller)
+                                              :bounded-context boundedContext})
+              (master-key-object ctx ks (:name provider)))))
+
+(resolve! "assignMasterKey"
+          (fn [ctx {:strs [boundedContext key create]} _]
+            (let [caller (superadmin! ctx)
+                  ks (key-service! ctx)
+                  st ((requiring-resolve 'skilj.master-keys/assign!) (ds ctx) ks boundedContext key (boolean create) (:id caller))]
+              (master-key-object ctx ks (:provider st)))))
 
 ;; --- subject erasure ----------------------------------------------------------------
 

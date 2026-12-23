@@ -107,6 +107,19 @@
 
 (defn- keyring-latest [keyring] (get (last (get keyring "versions")) "version" 0))
 
+(defn- keyring-versions
+  "skilj's `KeyVersions`: the latest version and the oldest one still
+  readable."
+  [keyring]
+  {:latest (keyring-latest keyring) :min-decryption (get keyring "min_decryption_version" 1)})
+
+(defn- keyring-rotate
+  "skilj's `Keyring::rotate`: a new random version after the latest."
+  [keyring]
+  (update keyring "versions" (fnil conj []) {"version" (inc (keyring-latest keyring)) "key" (hex (random-bytes 32))}))
+
+(defonce ^:private key-file-lock (Object.))
+
 (defn- keyring-key [provider keyring version]
   (when (< version (get keyring "min_decryption_version" 0))
     (fail :encryption-key-version-retired
@@ -149,7 +162,11 @@
                  :wrap (fn [data-key] (keyring-wrap name (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) data-key))
                  :unwrap (fn [wrapped] (keyring-unwrap name (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) wrapped))
                  :key (fn [k] (valid-key-name! k) (make k (str "in-memory:" k)))
-                 :create (fn [] (when-not (@rings key) (swap! rings assoc key (new-keyring (random-bytes 32)))))})]
+                 :create (fn [] (if (@rings key)
+                                  false
+                                  (do (swap! rings assoc key (new-keyring (random-bytes 32))) true)))
+                 :versions (fn [] (keyring-versions (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist")))))
+                 :rotate (fn [] (keyring-latest (get (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-rotate r))) key)))})]
      (make "" "in-memory"))))
 
 (defn- read-keyring [name ^java.io.File file]
@@ -192,7 +209,16 @@
                        (let [stem (str/replace (.getName file) #"\.[^.]*$" "")]
                          (make (io/file (.getParentFile (.getAbsoluteFile file)) (str stem "-" k ".json"))
                                (str "file:" k))))
-                :create (fn [] (when-not (.exists file) (write-keyring! file (new-keyring (random-bytes 32)))))})
+                :create (fn [] (if (.exists file)
+                                 false
+                                 (do (write-keyring! file (new-keyring (random-bytes 32))) true)))
+                :versions (fn [] (keyring-versions (read-keyring name file)))
+                ;; Read, add a version and write back atomically, under a lock
+                ;; file beside the ring, as skilj's KeyFileProvider changes it.
+                :rotate (fn [] (locking key-file-lock
+                                 (let [ring (keyring-rotate (read-keyring name file))]
+                                   (write-keyring! file ring)
+                                   (keyring-latest ring))))})
         root (make (io/file path) "file")]
     ((:create root))
     root))
@@ -208,7 +234,7 @@
    :providers (atom {(:name provider) provider})
    :cache (atom {})})
 
-(defn- provider-for [{:keys [provider providers]} key-name]
+(defn provider-for [{:keys [provider providers]} key-name]
   (if key-name
     (let [p ((:key provider) key-name)]
       (get (swap! providers #(if (contains? % (:name p)) % (assoc % (:name p) p))) (:name p)))

@@ -277,13 +277,16 @@ schemas, the answers, the events each side writes and the registrations it store
 ```
 
 Served: roles, grants, capabilities and their delegation, and the access trail; bounded
-contexts (list, add, archive, delete) and payload limits; access tokens; registering event
-and command types; event and command queries (`queryEvents`, `countEvents`,
+contexts (list, add, archive, delete, and tenants created from a template and resynced
+from it) and payload limits; access tokens; registering event and command types and
+projections; event and command queries (`queryEvents`, `countEvents`,
 `searchUsedTags`, `inspectEvent`, `fetchCommands`); submitting, batching and dry-running
 commands; projections, their schemas and rebuilds; private field grants; forgetting a
 subject; listing, discarding and retrying parked deliveries; command approvals (a command
-of a type with an approval policy becomes a proposal, in process and over REST too); the
-master key overview.
+of a type with an approval policy becomes a proposal, in process and over REST too); master
+keys (the overview, rotation and assigning a bounded context its own key - rewrapping
+older data keys and retiring old versions are left to skilj instances' background
+lifecycle; skilj-clj never destroys key material).
 
 Subscriptions (`allEvents`, `eventsByType`, `projectionUpdates`) are served over a
 WebSocket on `GET /graphql`, with skilj's protocols (`graphql-transport-ws`, and the older
@@ -293,9 +296,9 @@ without `connection_init` within 10 seconds, 4403 when the credential expires, 4
 Role is revoked. Events arrive in sequence order, each once, resumed from `fromSequence`
 when given; a revoked grant ends the subscription with `grant_not_active`.
 
-Not yet: templates, rotating or assigning master keys, and registering a projection
-(skilj-clj registers a projection from its declaration, where its fold lives); these answer
-`unsupported`. Types with blob fields or blind tag mappings are left to skilj to register.
+A tenant's commands and projections run on its template's declaration, in process, over
+REST and over GraphQL alike. A new sync projection registered over GraphQL is folded over
+existing events only when this engine declares it (its fold lives in code). Types with blob fields or blind tag mappings are left to skilj to register.
 
 ## Running Rust and Clojure side by side
 
@@ -322,10 +325,11 @@ Not yet: templates, rotating or assigning master keys, and registering a project
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; blind tags; writing private fields; blobs; snapshots; retractions and doubts;
-deadlines; cross-context routes;
-upcasting; master key rotation; broker bridges. The tables for all of these exist, since
-the schema is skilj's, and Rust instances keep using them. `specs/STATUS.md` has the
+The Rust library is much larger than this port. Not here: the MCP endpoint; blind tags;
+writing private fields; blobs; snapshots; retractions and doubts; deadlines; cross-context
+routes; upcasting; rewrapping data keys and retiring master key versions; broker bridges.
+The tables for all of these exist, since the schema is skilj's, and Rust instances keep
+using them. `specs/STATUS.md` has the
 details, by the specification's rule names.
 
 ## Building and testing

@@ -74,7 +74,8 @@
         (check (str "payload " i ": Clojure reveals what Rust protected") (expected (nth payloads i)) revealed)))
     (when url
       (let [app (skilj/start! {:database-url url :background? false :key-provider provider
-                               :contexts {"vault" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}})
+                               :contexts {"vault" {:event-types [{:name "Noted" :schema {"type" "object"}}]}
+                                          "safe" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}})
             ks (:key-service app)
             ds (:ds app)]
         (try
@@ -91,6 +92,53 @@
                    [1 1]
                    (mapv :n (skilj.db/query ds ["SELECT count(*) AS n FROM bc_vault.encryption_keys GROUP BY subject_value
                                                  ORDER BY subject_value"]))))
+          ;; Master key rotation and assignment, each side after the other.
+          ((requiring-resolve 'skilj.access/ensure-admin!) ds)
+          (let [row (fn [ctx subject] (first (skilj.db/query ds [(str "SELECT key_provider, master_key_version FROM bc_" ctx
+                                                                       ".encryption_keys WHERE subject_value = ?") subject])))
+                trail (fn [kind] (mapv #(dissoc (json/read-str (:payload %)) "actor_role_id")
+                                       (skilj.db/query ds ["SELECT payload FROM bc_admin.events WHERE event_type_name = ? ORDER BY sequence" kind])))
+                rust-rotated (probe binary key-file "db-rotate" url)
+                _ (enc/provision! ks ds "vault" "customer" "after-rust-rotation")
+                clj-rotated ((requiring-resolve 'skilj.master-keys/rotate!) ds provider nil {})
+                rust-key (probe binary key-file "db-encrypt" url "vault" "customer" "after-clojure-rotation" "secret 3")]
+            (check "Rust rotates the default key" "2" rust-rotated)
+            (check "Clojure wraps new keys under Rust's version" {:key_provider "file" :master_key_version 2}
+                   (row "vault" "after-rust-rotation"))
+            (check "Rust reads a key Clojure wrapped under the new version" "secret 4"
+                   (probe binary key-file "db-decrypt" url "vault" "customer" "after-rust-rotation"
+                          (enc/encrypt-leaf (enc/active-data-key ks ds "vault" "customer" "after-rust-rotation") "secret 4")))
+            (check "Clojure rotates after it" 3 clj-rotated)
+            (check "Rust wraps new keys under Clojure's version" {:key_provider "file" :master_key_version 3}
+                   (row "vault" "after-clojure-rotation"))
+            (check "Clojure reads it" "secret 3"
+                   (enc/decrypt-leaf (enc/active-data-key ks ds "vault" "customer" "after-clojure-rotation") rust-key))
+            (check "both rotations recorded alike"
+                   [{"provider" "file" "version" 2 "previous_version" nil "reason" "requested" "retire_immediately" false}
+                    {"provider" "file" "version" 3 "previous_version" 2 "reason" "requested" "retire_immediately" false}]
+                   (trail "EncryptionMasterKeyRotated"))
+            (check "the key's state" {:provider "file" :version 3 :rewrapped_at nil :retired_below 1}
+                   (select-keys (first (skilj.db/query ds ["SELECT * FROM encryption_master_keys WHERE provider = 'file'"]))
+                                [:provider :version :rewrapped_at :retired_below]))
+            (let [st ((requiring-resolve 'skilj.master-keys/assign!) ds ks "vault" "tenant" true nil)
+                  rust-ct (probe binary key-file "db-encrypt" url "vault" "customer" "in-tenant" "secret 5")
+                  rust-assigned (probe binary key-file "db-assign" url "safe" "other")
+                  _ (enc/provision! ks ds "safe" "customer" "in-other")]
+              (check "Clojure assigns a context its own key" "file:tenant" (:provider st))
+              (check "Rust wraps that context's keys with it" {:key_provider "file:tenant" :master_key_version 1}
+                     (row "vault" "in-tenant"))
+              (check "Clojure reads them" "secret 5"
+                     (enc/decrypt-leaf (enc/active-data-key ks ds "vault" "customer" "in-tenant") rust-ct))
+              (check "Rust assigns another context its own key" "file:other" rust-assigned)
+              (check "Clojure wraps that context's keys with it" {:key_provider "file:other" :master_key_version 1}
+                     (row "safe" "in-other"))
+              (check "Rust reads them" "secret 6"
+                     (probe binary key-file "db-decrypt" url "safe" "customer" "in-other"
+                            (enc/encrypt-leaf (enc/active-data-key ks ds "safe" "customer" "in-other") "secret 6")))
+              (check "both assignments recorded alike"
+                     [{"provider" "file:tenant" "bounded_context" "vault" "previous_provider" "file" "created" true}
+                      {"provider" "file:other" "bounded_context" "safe" "previous_provider" "file" "created" true}]
+                     (trail "EncryptionKeyAssigned"))))
           (finally (skilj/stop! app)))))
     (println @failures "differ")
     (System/exit (if (zero? @failures) 0 1))))

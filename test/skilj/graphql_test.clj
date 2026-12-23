@@ -83,13 +83,15 @@
       :body json/read-str))
 
 (defmacro ^:private with-app
-  "Starts an engine with the wallet context and the identity provider, a
-  superadmin (subject \"super\") claimed and an admin of wallet (\"admin\")."
-  [[app handler] & body]
+  "Starts an engine with the wallet context and the identity provider (and
+  `opts`), a superadmin (subject \"super\") claimed and an admin of wallet
+  (\"admin\")."
+  [[app handler & [opts]] & body]
   `(when *url*
      (let [jwks# (serve-jwks)
-           ~app (skilj/start! {:database-url *url* :contexts {"wallet" wallet/context} :background? false
-                               :identity-provider {:jwks-url (:url jwks#) :issuer "test-issuer" :audiences ["skilj"]}})
+           ~app (skilj/start! (merge {:database-url *url* :contexts {"wallet" wallet/context} :background? false
+                                      :identity-provider {:jwks-url (:url jwks#) :issuer "test-issuer" :audiences ["skilj"]}}
+                                     ~opts))
            ~handler (skilj/rest-handler ~app)]
        (try
          (let [secret# @(:bootstrap ~app)
@@ -272,3 +274,42 @@
         (is (= {"data" nil "errors" [{"message" "Subscriptions are not supported on this transport."}]}
                (gql h "admin" "subscription { allEvents(boundedContext: \"wallet\") { sequence } }")))
         (finally ((:stop server)))))))
+
+(deftest tenants-of-a-template
+  (with-app [app h]
+    (let [admin-id (:id (first (q app "SELECT id FROM roles WHERE external_subject = 'admin'")))
+          created (gql h "super" (str "mutation { createBoundedContextFromTemplate(template: \"wallet\", name: \"acme\", roleId: \""
+                                      admin-id "\", level: ADMIN, canReadSensitive: false) { name accessMappings { level } } }"))]
+      (is (= {"name" "acme" "accessMappings" [{"level" "ADMIN"}]} (get-in created ["data" "createBoundedContextFromTemplate"])))
+      (is (= ["Deposited" "Withdrawn"] (mapv :name (q app "SELECT name FROM bc_acme.event_types ORDER BY name"))))
+      (is (= ["Balance"] (mapv :name (q app "SELECT name FROM bc_acme.projections"))))
+      (testing "a tenant's commands are decided by its template's code, in process and over GraphQL"
+        (is (= :accepted (:outcome (skilj/submit! app "acme" "Deposit" {:wallet_id "t1" :amount 4}))))
+        (is (= true (get-in (gql h "admin" "mutation { submitCommand(boundedContext: \"acme\", commandTypeName: \"Withdraw\", payload: \"{\\\"wallet_id\\\":\\\"t1\\\",\\\"amount\\\":1}\") { accepted } }")
+                            ["data" "submitCommand" "accepted"])))
+        (is (= {:balance 3} (:state (skilj/projection app "acme" "Balance" "t1")))))
+      (is (= "template_itself_templated"
+             (get-in (gql h "super" (str "mutation { createBoundedContextFromTemplate(template: \"acme\", name: \"sub\", roleId: \""
+                                         admin-id "\", level: READ, canReadSensitive: false) { name } }"))
+                     ["errors" 0 "extensions" "code"])))
+      (is (= "acme" (get-in (gql h "super" "mutation { resyncBoundedContextFromTemplate(boundedContext: \"acme\") { name } }")
+                            ["data" "resyncBoundedContextFromTemplate" "name"]))))))
+
+(deftest master-keys
+  (with-app [app h {:key-provider (skilj.encryption/in-memory-provider)}]
+    (let [rotated (get-in (gql h "super" "mutation { rotateMasterKey { provider key version rewrapPending retiredBelow boundedContexts } }")
+                          ["data" "rotateMasterKey"])]
+      (is (= {"provider" "in-memory" "key" nil "version" 2 "rewrapPending" true "retiredBelow" 1
+              "boundedContexts" ["admin" "wallet"]}
+             rotated)))
+    (let [assigned (get-in (gql h "super" "mutation { assignMasterKey(boundedContext: \"wallet\", key: \"tenant\", create: true) { provider key version createdBySkilj boundedContexts } }")
+                           ["data" "assignMasterKey"])]
+      (is (= {"provider" "in-memory:tenant" "key" "tenant" "version" 1 "createdBySkilj" true "boundedContexts" ["wallet"]}
+             assigned)))
+    (is (= ["in-memory" "in-memory:tenant"]
+           (mapv #(get % "provider") (get-in (gql h "super" "{ masterKeys { provider } }") ["data" "masterKeys"]))))
+    (is (= "encryption_key_provider_refused"
+           (get-in (gql h "super" "mutation { assignMasterKey(boundedContext: \"wallet\", key: \"bad name!\") { provider } }")
+                   ["errors" 0 "extensions" "code"])))
+    (is (= ["EncryptionMasterKeyRotated" "EncryptionMasterKeyRotated" "EncryptionKeyAssigned"]
+           (mapv :event_type_name (q app "SELECT event_type_name FROM bc_admin.events WHERE event_type_name LIKE 'Encryption%' ORDER BY sequence"))))))

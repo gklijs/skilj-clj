@@ -3,8 +3,9 @@
   `registerCommandType`, with skilj's checks in skilj's order
   (`register_event_type`/`register_command_type`) and its upserts. Blob
   fields and blind tag mappings, which skilj-clj doesn't maintain, are
-  refused (`unsupported`); a projection, whose fold lives in code, is
-  registered by declaring it (`registerProjection` is refused likewise)."
+  refused (`unsupported`). `registerProjection` writes a projection's
+  registration as skilj does; folding a new sync projection over existing
+  events needs its fold, so such a projection must be declared."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [next.jdbc :as jdbc]
@@ -184,10 +185,11 @@
 
 (def ^:private policies {"SKIP" "skip" "FIRE_ONCE" "fire_once" "REPLAY_BACKLOG" "replay_backlog"})
 
-(r/resolve! "registerEventType"
-  (fn [ctx {:strs [boundedContext name externalCreationAllowed directCreationAllowed systemTriggeredAllowed
-                   eventReadAllowed systemTriggeredSchedule missedOccurrencePolicy] :as args} _]
-    (registrar! ctx boundedContext)
+(defn register-event-type!
+  "skilj's RegisterEventType for an unscoped admin of `boundedContext`, from
+  registerEventType's arguments. Returns the EventType object."
+  [ctx {:strs [boundedContext name externalCreationAllowed directCreationAllowed systemTriggeredAllowed
+               eventReadAllowed systemTriggeredSchedule missedOccurrencePolicy] :as args}]
     (let [d (declaration args)
           bc (active-context! ctx boundedContext)
           s (db/schema-ident boundedContext)
@@ -236,14 +238,21 @@
             (registry/rederive-tags! tx boundedContext "event_types" name (some-> previous json/read-str)
                                      (json/read-str tag-mappings) tag-mappings))))
       (notify-registration-changed! ctx)
-      (r/event-type-object (r/event-type-row (ds ctx) boundedContext name)))))
+      (r/event-type-object (r/event-type-row (ds ctx) boundedContext name))))
+
+(r/resolve! "registerEventType"
+  (fn [ctx {:strs [boundedContext] :as args} _]
+    (registrar! ctx boundedContext)
+    (register-event-type! ctx args)))
 
 ;; --- registerCommandType --------------------------------------------------------------
 
-(r/resolve! "registerCommandType"
-  (fn [ctx {:strs [boundedContext name restTriggerAllowed requiresApproval approvalRole approvalDeadlineSeconds
-                   approvalAllowsSelfApproval] :as args} _]
-    (registrar! ctx boundedContext)
+(defn register-command-type!
+  "skilj's RegisterCommandType (and the approval policy registerCommandType
+  sets) for an unscoped admin of `boundedContext`. Returns the CommandType
+  object."
+  [ctx {:strs [boundedContext name restTriggerAllowed requiresApproval approvalRole approvalDeadlineSeconds
+               approvalAllowsSelfApproval] :as args}]
     (let [d (declaration args)
           bc (active-context! ctx boundedContext)
           s (db/schema-ident boundedContext)
@@ -286,11 +295,106 @@
                                           name approvalRole approvalDeadlineSeconds (boolean approvalAllowsSelfApproval)]))
           false (db/execute! (ds ctx) [(str "DELETE FROM " s ".command_approval_policies WHERE command_type_name = ?") name])
           nil))
-      (r/command-type-object ctx boundedContext (r/command-type-row (ds ctx) boundedContext name)))))
+      (r/command-type-object ctx boundedContext (r/command-type-row (ds ctx) boundedContext name))))
+
+(r/resolve! "registerCommandType"
+  (fn [ctx {:strs [boundedContext] :as args} _]
+    (registrar! ctx boundedContext)
+    (register-command-type! ctx args)))
+
+(defn- write-projection!
+  "skilj's `upsert_projection_in_tx`: the live row and its consumed types."
+  [tx context {:keys [name schema schema-version sync caught-up-to requires-capability owner-tag-key consumes]}]
+  (let [s (db/schema-ident context)]
+    (db/execute! tx [(str "INSERT INTO " s ".projections (name, schema, schema_version, sync, caught_up_to,"
+                          " requires_capability, owner_tag_key) VALUES (?,?,?,?,?,?,?) ON CONFLICT (name) DO UPDATE SET"
+                          " schema = EXCLUDED.schema, schema_version = EXCLUDED.schema_version, sync = EXCLUDED.sync,"
+                          " caught_up_to = EXCLUDED.caught_up_to, requires_capability = EXCLUDED.requires_capability,"
+                          " owner_tag_key = EXCLUDED.owner_tag_key")
+                     name schema schema-version sync caught-up-to requires-capability owner-tag-key])
+    (db/execute! tx [(str "DELETE FROM " s ".projection_consumed_event_types WHERE projection_name = ?") name])
+    (doseq [t consumes]
+      (db/execute! tx [(str "INSERT INTO " s ".projection_consumed_event_types (projection_name, event_type_name)"
+                            " VALUES (?, ?)") name t]))))
+
+(defn- has-events? [ds context t]
+  (some? (db/query-one ds [(str "SELECT 1 FROM " (db/schema-ident context) ".events WHERE event_type_name = ? LIMIT 1") t])))
+
+(defn register-projection!
+  "skilj's RegisterProjection over GraphQL - its checks, its three outcomes
+  and their writes. A new sync projection whose consumed types have events
+  is folded over them, which needs the projection's fold: it must be
+  declared in this engine. Returns the ProjectionRegistrationResult."
+  [ctx context {:strs [name schema consumedEventTypes sync ownerTagKey requiresCapability] :as args}]
+  (let [_ (when-let [d (first (filter #(> (get (frequencies consumedEventTypes) %) 1) consumedEventTypes))]
+            (throw (ex-info "duplicate" {:skilj/error :duplicate-consumed-event-type "0" d})))
+        _ (doseq [t consumedEventTypes]
+            (when-not (r/event-type-row (ds ctx) context t) (throw (r/not-found "EventType" t))))
+        bc (active-context! ctx context)
+        s (db/schema-ident context)
+        existing (r/projection-row (ds ctx) context name)
+        existing-consumes (set (map :event_type_name (db/query (ds ctx) [(str "SELECT event_type_name FROM " s
+                                                                               ".projection_consumed_event_types WHERE projection_name = ?") name])))
+        consumes (vec consumedEventTypes)
+        sync (boolean sync)]
+    (when (not= "active" (:status bc)) (fail :bounded-context-archived))
+    (when-not (schema/valid-schema? schema) (fail :invalid-schema))
+    (when (and requiresCapability (not (valid-capability-name? requiresCapability)))
+      (fail :invalid-capability-name))
+    (let [result
+          (if (nil? existing)
+            (let [history? (and sync (some #(has-events? (ds ctx) context %) consumes))
+                  declared (r/declared-projection ctx context name)]
+              (when (and history? (not declared))
+                (throw (g/coded-error "unsupported"
+                                      (str "a new sync projection over events needs its fold; declare " name
+                                           " in the application's bounded context"))))
+              (jdbc/with-transaction [tx (ds ctx)]
+                (let [hi (:next_value (db/query-one tx [(str "SELECT next_value FROM " s ".sequence FOR UPDATE")]))
+                      folded? (and sync history?)]
+                  (write-projection! tx context {:name name :schema schema :schema-version 1 :sync sync
+                                                 :caught-up-to (when folded? hi) :requires-capability requiresCapability
+                                                 :owner-tag-key ownerTagKey :consumes consumes})
+                  (when folded?
+                    ((requiring-resolve 'skilj.projections/fold-history!) tx context
+                     (assoc declared :consumes (set consumes)) -1 hi))))
+              {"outcome" "CREATED"})
+            (do
+              (when-not (schema/backwards-compatible? (:schema existing) schema) (fail :schema-incompatible))
+              (let [schema-changed (not= schema (:schema existing))
+                    changed (into (remove existing-consumes consumes) (remove (set consumes) existing-consumes))
+                    rebuild? (or schema-changed (some #(has-events? (ds ctx) context %) changed)
+                                 (and (not (:sync existing)) sync))
+                    version (cond-> (:schema_version existing) schema-changed inc)]
+                (if-not rebuild?
+                  (do (jdbc/with-transaction [tx (ds ctx)]
+                        (write-projection! tx context {:name name :schema (:schema existing) :schema-version version
+                                                       :sync sync :caught-up-to (:caught_up_to existing)
+                                                       :requires-capability requiresCapability
+                                                       :owner-tag-key (if (::keep-owner args)
+                                                                        (:owner_tag_key existing)
+                                                                        ownerTagKey)
+                                                       :consumes consumes}))
+                      {"outcome" "RECONCILED_TRIVIALLY"})
+                  (do (db/execute! (ds ctx) [(str "UPDATE " s ".projections SET requires_capability = ? WHERE name = ?")
+                                             requiresCapability name])
+                      (jdbc/with-transaction [tx (ds ctx)]
+                        (db/query-one tx [(str "SELECT 1 FROM " s ".sequence FOR UPDATE")])
+                        ((requiring-resolve 'skilj.projections/upsert-rebuild!)
+                         tx context name "pending" {:schema schema :schema-version version :sync sync :consumes consumes}))
+                      {"outcome" "REBUILD_STAGED"})))))]
+      ;; registerProjection sets the owner tag key; a template's copy leaves
+      ;; an existing projection's as it is.
+      (when-not (::keep-owner args)
+        (db/execute! (ds ctx) [(str "UPDATE " s ".projections SET owner_tag_key = ? WHERE name = ?") ownerTagKey name]))
+      (notify-registration-changed! ctx)
+      (case (get result "outcome")
+        "REBUILD_STAGED" {"outcome" "REBUILD_STAGED" "projection" nil
+                          "rebuild" (r/rebuild-object (ds ctx) context name "pending")}
+        (assoc result "projection" (r/projection-object (ds ctx) context (r/projection-row (ds ctx) context name))
+                      "rebuild" nil)))))
 
 (r/resolve! "registerProjection"
-  (fn [ctx {:strs [boundedContext]} _]
+  (fn [ctx {:strs [boundedContext] :as args} _]
     (registrar! ctx boundedContext)
-    (throw (g/coded-error "unsupported"
-                          (str "skilj-clj registers a projection from its declaration, where its fold lives;"
-                               " declare it in the application's bounded context")))))
+    (register-projection! ctx boundedContext args)))

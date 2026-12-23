@@ -5,6 +5,7 @@
   caught-up rebuilds, and feeds subscriptions. Notifications are only a wake-up -
   the thread also polls, so a lost notification delays nothing for long."
   (:require [clojure.tools.logging :as log]
+            [skilj.db :as db]
             [skilj.events :as events]
             [skilj.json :as json]
             [skilj.projections :as projections]
@@ -37,6 +38,20 @@
       (catch Exception e
         (log/warnf e "skilj: catching up projection %s/%s failed" context (:name p))))))
 
+(defn- with-tenants
+  "The declared contexts and every tenant created from one of them, each
+  tenant with its template's declaration."
+  [ds contexts]
+  (into contexts
+        (keep (fn [{:keys [name dispatch_template]}]
+                (when-let [d (and (not (contains? contexts name)) (get contexts dispatch_template))]
+                  [name d])))
+        (when (seq contexts)
+          (try (db/query ds ["SELECT name, dispatch_template FROM bounded_contexts
+                              WHERE dispatch_template = ANY(?::text[]) AND status = 'active'"
+                             (into-array String (keys contexts))])
+               (catch Exception _ nil)))))
+
 (defn- feed-subscriptions! [ds subscriptions]
   (doseq [[_ {:keys [context handler position]}] @subscriptions]
     (try
@@ -68,7 +83,7 @@
                                                                          :payload-limits payload-limits}))))
         tick (fn []
                (run-scheduler!)
-               (catch-up-projections! ds contexts)
+               (catch-up-projections! ds (with-tenants ds contexts))
                (feed-subscriptions! ds subscriptions))
         thread
         (Thread.
