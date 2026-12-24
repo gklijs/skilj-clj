@@ -684,7 +684,10 @@
 
 ;; --- commands ------------------------------------------------------------------------
 
-(defn- reserved-key! [key]
+(defn reserved-key!
+  "Refuses an idempotency key over 255 characters, or under a prefix skilj
+  keeps for its own keys."
+  [key]
   (when key
     (when (> (.codePointCount ^String key 0 (count key)) 255)
       (throw (ex-info "too long" {:skilj/error :idempotency-key-too-long})))
@@ -744,22 +747,29 @@
            visible)
      (> (count in-scope) max)]))
 
-(defn- submit-one
-  "One command submitted for the caller - skilj-graphql's submitCommand
-  after the grant is known. The SubmitCommandPayload."
+(defn submit-for-role!
+  "Submits one command for the Role `caller` under its grant `gr`, with
+  skilj's `prepare_role_command` checks - for submitCommand and the agent
+  endpoint alike. What `skilj.commands/submit!` returns."
   [ctx caller gr context {:strs [commandTypeName payload idempotencyKey correlationId causationId]}]
   (reserved-key! idempotencyKey)
   (let [ct-row (or (command-type-row (ds ctx) context commandTypeName) (throw (not-found "CommandType" commandTypeName)))
         _ (authorise-submission! ctx gr context ct-row payload)
         definition (required-role! ctx caller context commandTypeName)
-        projs (:projections (declared-context ctx context))
-        result ((requiring-resolve 'skilj.commands/submit!)
-                (ds ctx) context commandTypeName nil definition
-                {:raw-payload payload :client-id (:id caller) :idempotency-key idempotencyKey
-                 :correlation-id correlationId :causation-id causationId
-                 :instance-id (get-in ctx [:engine :instance-id]) :key-service (get-in ctx [:engine :key-service]) :blind-index (get-in ctx [:engine :blind-index])
-                 :payload-limits (get-in ctx [:engine :payload-limits])
-                 :sync-projections (into {} (map (juxt :name identity)) (filter :sync projs))})
+        projs (:projections (declared-context ctx context))]
+    ((requiring-resolve 'skilj.commands/submit!)
+     (ds ctx) context commandTypeName nil definition
+     {:raw-payload payload :client-id (:id caller) :idempotency-key idempotencyKey
+      :correlation-id correlationId :causation-id causationId
+      :instance-id (get-in ctx [:engine :instance-id]) :key-service (get-in ctx [:engine :key-service]) :blind-index (get-in ctx [:engine :blind-index])
+      :payload-limits (get-in ctx [:engine :payload-limits])
+      :sync-projections (into {} (map (juxt :name identity)) (filter :sync projs))})))
+
+(defn- submit-one
+  "One command submitted for the caller - skilj-graphql's submitCommand
+  after the grant is known. The SubmitCommandPayload."
+  [ctx caller gr context args]
+  (let [result (submit-for-role! ctx caller gr context args)
         base {"pendingApproval" false "proposalId" nil "matchingEvents" nil "matchingEventsTruncated" nil
               "correlationId" nil "rejectionReason" nil "rejectionKind" nil}]
     (case (:outcome result)

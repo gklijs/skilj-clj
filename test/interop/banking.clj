@@ -50,6 +50,9 @@
    :command-types
    [{:name "DepositMoney" :schema (payload-schema "DepositMoneyPayload") :tag-mappings account-tag
      :rest-trigger-allowed true
+     :agent-callable true
+     :description "Deposits an amount into an account. The amount must be positive and must not overflow the account's balance."
+     :rejection-kinds ["invalid_amount"]
      ;; Reads the account's history, to refuse a deposit its balance can't hold.
      :decide (fn [{:keys [account_id amount]} events _]
                (let [balance (balance-of events)]
@@ -61,6 +64,9 @@
                    :else (skilj/accept (skilj/event "MoneyDeposited" {:account_id account_id :amount amount})))))}
     {:name "WithdrawMoney" :schema (payload-schema "WithdrawMoneyPayload") :tag-mappings account-tag
      :rest-trigger-allowed true
+     :agent-callable true
+     :description "Withdraws an amount from an account, when its balance covers it. The amount must be positive."
+     :rejection-kinds ["invalid_amount" "insufficient_funds"]
      :decide (fn [p events _] (withdraw-decision p (balance-of events)))}
     ;; The same rule, reading the account's balance through the snapshot.
     {:name "WithdrawMoneyFast" :schema (payload-schema "WithdrawMoneyFastPayload") :tag-mappings account-tag

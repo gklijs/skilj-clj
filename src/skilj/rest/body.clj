@@ -196,6 +196,17 @@
       (syntax-error c "trailing characters"))
     {:value v :ends @ends}))
 
+(defn read-json
+  "`s` as skilj.json reads it; throws ex-info with `::syntax`, serde_json's
+  message, for anything that isn't JSON."
+  [^String s]
+  (try (parse s)
+       (catch clojure.lang.ExceptionInfo e
+         (if-let [{:keys [message line col]} (::syntax-at (ex-data e))]
+           (throw (ex-info message {::syntax (str message " at line " line " column " col)}))
+           (throw e))))
+  (json/read-str s))
+
 ;; --- decoding
 
 (defn- display-path

@@ -18,6 +18,7 @@
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [skilj.adapters :as adapters]
+            [skilj.agent :as agent]
             [skilj.json :as json]
             [skilj.rest.body :as body]
             [skilj.timestamp :as ts]
@@ -914,30 +915,34 @@
         (assoc-in [:headers "content-type"] "application/json"))))
 
 (defn handler
-  "The REST surface for `engine` (what `skilj.core/start!` returns), as a
+  "The REST surface for `engine` (what `skilj.core/start!` returns), with
+  GraphQL and the agent endpoint (`skilj.agent`) when it has them, as a
   function from a request map to a response map."
   [engine]
   (fn [{:keys [method path] :as request}]
-    (if (and (= "/graphql" path) (:identity-provider engine))
+    (cond
+      (and (= "/graphql" path) (:identity-provider engine))
       (((requiring-resolve 'skilj.graphql/handler) engine) request)
-    (render
-     (if-let [methods (or (routes path) (blob-route path))]
-       (if-let [route (methods (str/upper-case (or method "")))]
-         (try
-           (route engine request)
-           (catch clojure.lang.ExceptionInfo e
-             (let [{::keys [status code message plain] :as data} (ex-data e)]
-               (cond
-                 plain {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body plain}
-                 code (error-response status code message)
-                 (:skilj/error data) (let [[status code message] (core-error e)]
-                                       (error-response status code message))
-                 :else (throw e))))
-           (catch Exception e
-             (log/error e "skilj: answering a REST request failed")
-             (error-response 500 "database_error" "an internal database error occurred")))
-         {:status 405 :headers {"allow" (str/join "," (sort (keys methods)))} :body ""})
-       {:status 404 :headers {} :body ""})))))
+      (agent/serves? engine path) (agent/handle engine request)
+      :else
+      (render
+       (if-let [methods (or (routes path) (blob-route path))]
+         (if-let [route (methods (str/upper-case (or method "")))]
+           (try
+             (route engine request)
+             (catch clojure.lang.ExceptionInfo e
+               (let [{::keys [status code message plain] :as data} (ex-data e)]
+                 (cond
+                   plain {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body plain}
+                   code (error-response status code message)
+                   (:skilj/error data) (let [[status code message] (core-error e)]
+                                         (error-response status code message))
+                   :else (throw e))))
+             (catch Exception e
+               (log/error e "skilj: answering a REST request failed")
+               (error-response 500 "database_error" "an internal database error occurred")))
+           {:status 405 :headers {"allow" (str/join "," (sort (keys methods)))} :body ""})
+         {:status 404 :headers {} :body ""})))))
 
 ;; --- serving -----------------------------------------------------------------
 
@@ -959,7 +964,8 @@
 
 (defn start-server!
   "Serves the REST surface - and, with an identity provider, GraphQL on
-  `/graphql`, subscriptions included - on http-kit. `opts`: `:port` (0 for
+  `/graphql`, subscriptions included, and with `:agent-endpoint` the agent
+  endpoint on `/v1/mcp` - on http-kit. `opts`: `:port` (0 for
   any free one, the default), `:host` (default \"0.0.0.0\"), `:threads`
   (default 16). Returns `{:port .. :stop (fn [])}`."
   [engine {:keys [port host threads] :or {port 0 host "0.0.0.0" threads 16}}]

@@ -24,7 +24,7 @@
 (def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
 (def ^:dynamic *url* nil)
 
-(defn- fresh-database [f]
+(defn fresh-database [f]
   (if-not admin-url
     (println "SKILJ_TEST_DATABASE_URL not set; skipping GraphQL tests")
     (let [name (str "skilj_clj_gql_" (subs (ids/token-id) 0 12))
@@ -50,7 +50,7 @@
 (defn- unsigned-bytes [^BigInteger i]
   (let [b (.toByteArray i)] (if (zero? (aget b 0)) (java.util.Arrays/copyOfRange b 1 (alength b)) b)))
 
-(defn- serve-jwks []
+(defn serve-jwks []
   (let [^RSAPublicKey pub (.getPublic @key-pair)
         body (json/write-str {"keys" [{"kty" "RSA" "alg" "RS256" "use" "sig" "kid" "k1"
                                        "n" (b64 (unsigned-bytes (.getModulus pub)))
@@ -65,16 +65,16 @@
     (.start server)
     {:url (str "http://127.0.0.1:" (.getPort (.getAddress server)) "/jwks.json") :stop #(.stop server 0)}))
 
-(defn- jwt [sub]
+(defn jwt [sub & [audience]]
   (let [input (str (b64 (.getBytes (json/write-str {"typ" "JWT" "alg" "RS256" "kid" "k1"}) "UTF-8")) "."
-                   (b64 (.getBytes (json/write-str {"aud" "skilj" "iss" "test-issuer" "sub" sub
+                   (b64 (.getBytes (json/write-str {"aud" (or audience "skilj") "iss" "test-issuer" "sub" sub
                                                     "exp" (+ 3600 (quot (System/currentTimeMillis) 1000))})
                                    "UTF-8")))
         sig (doto (Signature/getInstance "SHA256withRSA") (.initSign (.getPrivate @key-pair))
               (.update (.getBytes input "UTF-8")))]
     (str input "." (b64 (.sign sig)))))
 
-(defn- gql
+(defn gql
   "Posts a GraphQL request as the caller `sub` (nil for anonymous); the
   decoded answer."
   [handler sub query & [variables]]
@@ -84,7 +84,7 @@
                 :body (json/write-str (cond-> {"query" query} variables (assoc "variables" variables)))})
       :body json/read-str))
 
-(defmacro ^:private with-app
+(defmacro with-app
   "Starts an engine with the wallet context and the identity provider (and
   `opts`), a superadmin (subject \"super\") claimed and an admin of wallet
   (\"admin\")."

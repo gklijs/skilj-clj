@@ -260,6 +260,16 @@ listed here as a gap.
   (`:requires-capability`): stored on registration, applied to the live projection at once
   when it changes, also when a rebuild is staged, and refused when it isn't a valid name
   (`invalid_capability_name`).
+- `AgentToolCall` (docs/architecture.md §263): command types marked `:agent-callable`
+  (`agent_callable`, with `:description` and `:rejection-kinds`) served as MCP tools at
+  `POST /v1/mcp` with `start!`'s `:agent-endpoint`, to a Role's JWT or a `CommandToken`,
+  submitted through the same checks as `submitCommand` and `POST /v1/commands/trigger`:
+  `OnlyMarkedCommandTypesAreTools`, a tenant's under its own name, and
+  `SameAuthorisationAsDirectSubmission`. Startup refuses a marked type that can't be a tool
+  (`agent_tool_refused`). With the endpoint's `:url` (`agent_endpoint_url`, refused as skilj
+  refuses it) it serves the OAuth protected-resource metadata and accepts only JWTs issued
+  for that URL. Checked against the Rust demo server's endpoint, status, headers and body
+  text (`scripts/agent-conformance.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -268,7 +278,7 @@ listed here as a gap.
 
 ## Not yet
 
-- MCP (`AgentToolCall`). In-process, events are read and subscribed to without access checks.
+- In-process, events are read and subscribed to without access checks.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 

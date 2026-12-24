@@ -15,6 +15,8 @@
   See README.md for defining a bounded context."
   (:require [skilj.access :as access]
             [skilj.adapters :as adapters]
+            [skilj.agent :as agent]
+            [skilj.agent-tools :as agent-tools]
             [skilj.blind :as blind]
             [skilj.blobs :as blobs]
             [skilj.commands :as commands]
@@ -156,7 +158,14 @@
                                   FederationOptions: {:prefix \"ledger\" :publish [\"banking\"]}. The
                                   prefix (ASCII letters and digits, starting with a letter) goes in
                                   front of every type and root field; :publish names the bounded
-                                  contexts in the description a router composes (see federation-sdl)"
+                                  contexts in the description a router composes (see federation-sdl)
+    :agent-endpoint               serves the command types marked :agent-callable to AI agents, as MCP
+                                  tools at POST /v1/mcp (skilj's agent_router; see skilj.agent): true,
+                                  or {:url \"https://api.example.com/v1/mcp\"}, the endpoint's public
+                                  URL (skilj's agent_endpoint_url), which turns on OAuth discovery and
+                                  accepts only JWTs whose audience is that URL. Needs the
+                                  :identity-provider for that, and for JWTs at all; command tokens
+                                  work without. Off by default"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
            read-cursor-checkout-lease key-provider identity-provider blind-index-key
@@ -167,6 +176,8 @@
   (federation/options (:graphql-federation options))
   (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
   (snapshots/check-config! contexts)
+  (agent/options (:agent-endpoint options) identity-provider)
+  (agent-tools/marked-commands contexts)
   (let [rotation (master-keys/rotation-config (:master-key-rotation options))
         contexts (snapshots/attach contexts)
         ds (db/datasource (or datasource database-url
@@ -221,6 +232,8 @@
                     :blob-orphan-grace (or (:blob-orphan-grace options) blobs/default-orphan-grace)
                     :graphql-limits (:graphql-limits options)
                     :graphql-federation (federation/options (:graphql-federation options))
+                    :agent-endpoint (agent/options (:agent-endpoint options) identity-provider)
+                    :agent-tools (agent-tools/marked-commands contexts)
                     :subscriptions subscriptions}]
         (when (:graphql-federation engine) ((requiring-resolve 'skilj.graphql/warn-unpublishable!) engine))
         (assoc engine :stop-worker
@@ -249,6 +262,16 @@
   schema:publish`. Nil when `/graphql` isn't a subgraph."
   [engine]
   ((requiring-resolve 'skilj.graphql/published-sdl) engine))
+
+(defn agent-tool-definitions
+  "The tool definitions of the command types marked `:agent-callable` in
+  `contexts` (as `start!` takes them), sorted by name - skilj's
+  `agent_tool_definitions`: `[{\"name\" \"description\" \"inputSchema\"}]`, the
+  `tools` the agent endpoint lists, for an agent framework's own function
+  calling. Connects to nothing. Throws `:agent-tool-refused` for a marked
+  command type that can't be a tool, as `start!` does."
+  [contexts]
+  (agent-tools/definitions contexts))
 
 (defn stop!
   "Stops the worker and closes the pool start! opened."
@@ -696,8 +719,8 @@
 (defn start-rest-server!
   "Serves the REST surface on http-kit - and, with an identity provider,
   GraphQL on `/graphql`: queries and mutations over `POST`, subscriptions
-  over a WebSocket. `opts`: `:port` (0, the default, picks a free one),
-  `:host`, `:threads`. Returns `{:port .. :stop (fn [])}`."
+  over a WebSocket; with `:agent-endpoint`, the agent endpoint on `/v1/mcp`.
+  `opts`: `:port` (0, the default, picks a free one), `:host`, `:threads`. Returns `{:port .. :stop (fn [])}`."
   ([engine] (start-rest-server! engine {}))
   ([engine opts] (rest/start-server! engine opts)))
 

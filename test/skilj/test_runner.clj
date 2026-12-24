@@ -16,6 +16,8 @@
     skilj.graphql-test
     skilj.graphql-limits-test
     skilj.federation-test
+    skilj.agent-tools-test
+    skilj.agent-test
     skilj.blobs-test
     skilj.snapshots-test
     skilj.upcast-test

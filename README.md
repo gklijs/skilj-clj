@@ -439,7 +439,7 @@ stored or registered, and the steps run in the order given.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`), and `:graphql-federation` (`{:prefix :publish}`, see [Federation](#federation)). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`), `:graphql-federation` (`{:prefix :publish}`, see [Federation](#federation)) and `:agent-endpoint` (`true` or `{:url}`, see [Commands as AI-agent tools](#commands-as-ai-agent-tools)). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
@@ -565,6 +565,45 @@ The description is byte for byte the one skilj publishes for the same registrati
 and router notes (skilj's docs/architecture.md §194) hold here as well. A new projection
 is in the supergraph once the description is published again.
 
+## Commands as AI-agent tools
+
+An AI agent can submit commands as MCP tools, at `POST /v1/mcp` on the same server or
+handler, as with skilj's `agent_router`. Turn the endpoint on, and mark the command types to
+offer; nothing else is a tool:
+
+```clojure
+{:name "Withdraw" ...
+ :agent-callable true
+ :description "Withdraws an amount from a wallet, when its balance covers it."
+ :rejection-kinds ["insufficient_funds"]}       ; told to the agent, not checked
+
+(def app (skilj/start! {... :agent-endpoint true}))
+```
+
+```sh
+claude mcp add --transport http wallet https://api.example.com/v1/mcp \
+  --header "Authorization: Bearer <credential>"
+```
+
+- The tool is named `<context>-<Command>`, a tenant's `<tenant>-<Command>`. Without a
+  `:description` it uses the payload schema's. `start!` refuses a marked type that can't be a
+  tool (`:agent-tool-refused`): a name over 64 characters, or a recursive payload schema.
+- The credential is a JWT or a command token. A JWT's Role sees and calls the marked
+  commands it may submit, authorized as `submitCommand` is, approval policies included. A
+  command token sees its own command, when that is also `:rest-trigger-allowed`. Give an
+  agent a Role or token of its own, with only the grants it needs.
+- A rejection answers its kind and reason, so the agent can recover. A retry with the same
+  `idempotency_key` isn't applied twice.
+- `:agent-endpoint {:url "https://api.example.com/v1/mcp"}`, the endpoint's public URL, turns
+  on OAuth discovery: clients find the identity provider by themselves. The endpoint then
+  accepts only JWTs whose `aud` includes exactly that URL, so not the ones GraphQL accepts.
+- Requests with an `Origin` header are refused, so browser clients don't work.
+- `(skilj/agent-tool-definitions contexts)` gives the definitions as data, for an agent
+  framework's own function calling.
+
+`scripts/agent-conformance.sh` compares the answers with the Rust demo server's. skilj's
+docs/ai-agents.md says more about running one behind an agent.
+
 ## Running Rust and Clojure side by side
 
 - **Declare a shared projection in both, with the same fold, keys and initial state.** A sync
@@ -593,8 +632,8 @@ is in the supergraph once the description is published again.
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; broker
-bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
+The Rust library is much larger than this port. Not here: broker
+bridges, and the read-only MCP server for debugging. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.
 
@@ -622,6 +661,9 @@ scripts/encryption-interop.sh $SKILJ_TEST_DATABASE_URL
 # the GraphQL surface, caller by caller against the Rust demo server's, on its own and as
 # a federation subgraph (CONFORMANCE_PART=direct or federated for one of them)
 scripts/graphql-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# the agent endpoint, request by request against the Rust demo server's
+scripts/agent-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 ```
 
 Some behaviour is checked against recorded Rust output: `test/skilj/serde_numbers.tsv`
