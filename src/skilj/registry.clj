@@ -9,8 +9,11 @@
   (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
+            [skilj.approvals :as approvals]
             [skilj.cron :as cron]
             [skilj.db :as db]
+            [skilj.declarations :as decl]
+            [skilj.errors :as errors]
             [skilj.fields :as fields]
             [skilj.ids :as ids]
             [skilj.json :as json]
@@ -29,51 +32,6 @@
    tag_mappings::text AS tag_mappings, sensitive_fields::text AS sensitive_fields,
    private_fields::text AS private_fields, blob_fields::text AS blob_fields")
 
-(defn- check-sensitive-fields!
-  "skilj's checks on a declaration's sensitive fields: each a string field
-  of the schema with a subject field it declares too (`valid_sensitive_fields`),
-  none under the reserved subject key, and none also mapped as a plain tag."
-  [kind {:keys [name schema tag-mappings sensitive-fields]}]
-  (let [refuse (fn [error msg] (throw (ex-info (str kind " " name " " msg) {:skilj/error error :name name})))
-        parsed (json/read-str (schema/schema-text schema))
-        properties (get parsed "properties")
-        definitions (get parsed "definitions")
-        resolve (fn [field]
-                  (if-let [[_ outer inner] (re-matches #"([^.]*)\.(.*)" field)]
-                    (let [ref (get-in properties [outer "$ref"])]
-                      (when (string? ref) (get-in definitions [(last (str/split ref #"/")) "properties" inner])))
-                    (get properties field)))
-        scalar-type (fn [field-schema]
-                      (loop [sch field-schema depth 0]
-                        (when (and (map? sch) (< depth 8))
-                          (if-let [ref (get sch "$ref")]
-                            (recur (get definitions (last (str/split ref #"/"))) (inc depth))
-                            (let [t (get sch "type")
-                                  t (if (sequential? t) (first (remove #{"null"} t)) t)]
-                              (cond (#{"string" "integer" "number" "boolean"} t) t
-                                    (and (= "array" t)
-                                         (#{"string" "integer" "number" "boolean"}
-                                          (let [it (get-in sch ["items" "type"])] (if (sequential? it) (first (remove #{"null"} it)) it))))
-                                    "list"))))))]
-    (doseq [{:keys [field subject-key subject-field] :as f} sensitive-fields]
-      (when-not (and (string? field) (string? subject-key) (string? subject-field))
-        (refuse :invalid-sensitive-field (str "has a sensitive field without :field, :subject-key and :subject-field: " (pr-str f))))
-      (when-not (and (map? properties)
-                     (= "string" (some-> (resolve field) scalar-type))
-                     (some-> (resolve subject-field) scalar-type))
-        (refuse :invalid-sensitive-field
-                (str "declares sensitive field " field " (subject " subject-field
-                     "), which isn't a string field of its schema with a subject field the schema declares")))
-      (when (= "secret" subject-key)
-        (refuse :reserved-subject-key "uses the reserved subject key \"secret\""))
-      ;; A blind mapping may name a sensitive field: its tag is a hash.
-      (when (some #(and (not (:blind %)) (= field (:field %))) tag-mappings)
-        (refuse :sensitive-field-tag-overlap (str "maps sensitive field " field " as a tag, which would store it in the clear"))))
-    (when (fields/sensitive-field-conflict? sensitive-fields)
-      (refuse :sensitive-field-subject-alias
-              (str "declares a sensitive field whose :subject-field is a sensitive field, or one field twice;"
-                   " use a field that isn't sensitive as the subject")))))
-
 (defn private-fields-json
   "A declaration's private fields as skilj stores them."
   [private-fields]
@@ -81,62 +39,28 @@
           {"field" field "kind" (some-> kind clojure.core/name) "capability" capability "addressee_field" addressee-field})
         private-fields))
 
-(defn- check-private-fields!
-  "skilj's checks on a declaration's private fields: each a field of the
-  schema, with a capability for `:capability` and an addressee field for
-  `:addressed` (`valid_private_fields`), and none also a tag mapping or a
-  sensitive field."
-  [kind {:keys [name schema tag-mappings sensitive-fields private-fields blob-fields]}]
-  (when (seq private-fields)
-    (let [parsed (fields/schema-map (schema/schema-text schema))
-          as-strings (mapv #(update % :kind (fn [k] (some-> k clojure.core/name))) private-fields)]
-      (when-not (and (every? #(#{:own :capability :addressed} (:kind %)) private-fields)
-                     (fields/valid-private-fields? parsed as-strings blob-fields))
-        (throw (ex-info (str kind " " name " declares a private field that names a field the schema doesn't declare,"
-                             " or whose :capability/:addressee-field doesn't match its :kind (:own, :capability or"
-                             " :addressed)")
-                        {:skilj/error :invalid-private-field :name name})))
-      (when (some (fn [{:keys [field]}] (or (some #(and (not (:blind %)) (= field (:field %))) tag-mappings)
-                                            (some #(= field (:field %)) sensitive-fields)))
-                  private-fields)
-        (throw (ex-info (str kind " " name ": a private field may not also be a tag mapping or a sensitive field")
-                        {:skilj/error :private-field-overlap :name name}))))))
-
-(defn- check-definition! [kind {:keys [name schema tag-mappings]}]
+(defn- check-definition!
+  "What skilj-clj needs of a declaration's shape before skilj's checks can
+  read it: a name, and tag mappings with a string key and field."
+  [kind {:keys [name tag-mappings]}]
   (when-not (and (string? name) (seq name))
     (throw (ex-info (str kind " needs a :name") {:skilj/error :invalid-registration})))
-  (when-not (schema/valid-schema? schema)
-    (throw (ex-info (str kind " " name " has no valid JSON Schema")
-                    {:skilj/error :invalid-schema :name name})))
   (doseq [m tag-mappings]
     (when-not (and (string? (:key m)) (string? (:field m)))
       (throw (ex-info (str kind " " name ": a tag mapping needs a string :key and :field")
                       {:skilj/error :invalid-registration :name name :mapping m})))))
 
-(defn check-blind-mappings!
-  "skilj's blind tag checks on a type's tag mappings (§205): a blind mapping
-  is never the owner tag key nor on a scheduled type, and every mapping of
-  one key is blind or none is (`valid_blind_tag_mappings`); and each mapping
-  is blind exactly when the bounded context stores a blind tag for its key
-  (`check_blind_tag_mappings`), so a type can't store in the clear what
-  another hashes. `existing` is the stored mappings (parsed JSON), whose
-  keys keep their blindness."
-  [connectable context tag-mappings owner-tag-key scheduled? existing]
-  (let [fail (fn [code msg] (throw (ex-info msg {:skilj/error code})))]
-    (when-not (every? (fn [m] (and (not scheduled?) (not= owner-tag-key (:key m))
-                                   (every? #(or (not= (:key %) (:key m)) (:blind %)) tag-mappings)))
-                      (filter :blind tag-mappings))
-      (fail :invalid-blind-tag-mapping "a blind tag mapping may not be the owner_tag_key, nor belong to a scheduled type"))
-    (let [mismatch (str "a tag key is blind in one registration of this bounded context and plain in another, "
-                        "or has no BlindTag declared")]
-      (when-not (every? (fn [m] (every? #(= (boolean (get m "blind")) (boolean (:blind %)))
-                                        (filter #(= (get m "key") (:key %)) tag-mappings)))
-                        existing)
-        (fail :blind-tag-mismatch mismatch))
-      (when (seq tag-mappings)
-        (let [stored (blind/stored-keys connectable context)]
-          (when-not (every? #(= (boolean (:blind %)) (contains? stored (:key %))) tag-mappings)
-            (fail :blind-tag-mismatch mismatch)))))))
+(defn- check-stored-blind!
+  "skilj's `check_blind_tag_mappings`, at the upsert: each mapping is blind
+  exactly when the bounded context stores a blind tag for its key, so a type
+  can't store in the clear what another hashes (§205)."
+  [connectable context kind name tag-mappings]
+  (when (seq tag-mappings)
+    (let [stored (blind/stored-keys connectable context)]
+      (when-not (every? #(= (boolean (:blind %)) (contains? stored (:key %))) tag-mappings)
+        (throw (ex-info (str (decl/label kind) " " name " in bounded context " context ": "
+                             (errors/message "blind_tag_mismatch"))
+                        {:skilj/error :blind-tag-mismatch :bounded-context context :name name}))))))
 
 (defn- skip-for-version?
   "Whether a newer application version registered the row, which an older
@@ -147,49 +71,30 @@
                table name (:registered_by_version row) version)
     true))
 
-(defn- check-blob-fields!
-  "skilj's checks on a declaration's blob fields (`validate_blob_fields`),
-  and that re-registration keeps each stored subject (`stored` the stored
-  blob fields)."
-  [kind {:keys [name schema blob-fields sensitive-fields]} stored]
-  (let [named (fn [e] (ex-info (str kind " " name ": " (ex-message e)) (assoc (ex-data e) :name name)))]
-    (when-let [[e] (first (blobs/problems (schema/schema-text schema) blob-fields sensitive-fields))]
-      (throw (named e)))
-    (when-not (blobs/subjects-unchanged? stored blob-fields)
-      (throw (named @blobs/subject-changed-error)))))
+(defn- stored-declaration
+  "A stored row as a declaration, for §101's check whether it is a newer
+  shape of this instance's."
+  [kind row]
+  (cond-> {:name (:name row) :schema (:schema row)
+           :tag-mappings (decl/tag-mappings-of (:tag_mappings row))
+           :owner-tag-key (:owner_tag_key row)
+           :sensitive-fields (decl/sensitive-fields-of (:sensitive_fields row))
+           :private-fields (decl/private-fields-of (:private_fields row))
+           :blob-fields (blobs/fields-of (:blob_fields row))}
+    (and (= :event-type kind) (:system_triggered_allowed row))
+    (assoc :schedule (:system_triggered_schedule row)
+           :missed-occurrence-policy (:missed_occurrence_policy row))))
 
-(defn- refusal [kind name msg data]
-  (ex-info (str kind " " name " " msg) (assoc data :name name)))
-
-(defn- evolution-problem
-  "Why re-registering `row` with `schema-text` and `mappings` (parsed JSON)
-  isn't allowed: the schema must stay backwards compatible, and tag mapping
-  keys are additive-only (skilj's RegisterEventType/RegisterCommandType).
-  nil when it is allowed."
-  [kind name row schema-text mappings]
-  (let [incompatible (schema/incompatibilities (:schema row) schema-text)
-        new-keys (set (map #(get % "key") mappings))
-        dropped (remove new-keys (distinct (map #(get % "key") (json-array (:tag_mappings row)))))]
-    (cond
-      (seq incompatible)
-      (refusal kind name (str "has a schema that isn't backwards compatible with the stored one: "
-                              (str/join ", " (map (fn [{:keys [field reason]}]
-                                                    (str (when field (str "field " field ": "))
-                                                         (clojure.core/name reason)))
-                                                  incompatible)))
-               {:skilj/error :schema-incompatible :incompatibilities incompatible})
-      (seq dropped)
-      (refusal kind name (str "drops tag mapping keys " (vec dropped)
-                              ", which its stored events carry; keys are additive-only")
-               {:skilj/error :tag-mapping-key-dropped :dropped (vec dropped)}))))
-
-(defn- older-than-stored?
-  "Whether `row` is a compatible evolution of what this instance declares, so
-  the declaration is only older: a newer instance registered the row."
-  [row schema-text mappings]
-  (and (schema/backwards-compatible? schema-text (:schema row))
-       (let [stored-keys (set (map #(get % "key") (json-array (:tag_mappings row))))]
-         (every? stored-keys (map #(get % "key") mappings)))))
+(defn older-than-stored?
+  "skilj's §101, for a declaration refused as a narrowing of `row`: whether
+  the stored registration is itself a valid evolution of this instance's,
+  so a newer instance registered it and this one is only older."
+  [kind problem row effective]
+  (and (#{"schema_incompatible" "tag_mapping_key_dropped"} (:code problem))
+       (empty? (decl/problems kind (stored-declaration kind row)
+                              {:schema (schema/schema-text (:schema effective))
+                               :tag-mappings (:tag-mappings effective)
+                               :blob-fields (:blob-fields effective)}))))
 
 (defn rederive-tags!
   "After a registration of an event or command type wrote its tag mappings
@@ -201,86 +106,99 @@
       (scoping/rederive-event-type! tx context name mappings-text)
       (scoping/rederive-command-type! tx context name mappings-text))))
 
+(defn effective-declaration
+  "What startup registers for `definition` over the stored `row` (nil for a
+  new type): the declaration with the stored protections it lacks kept
+  (§102) and every stored blob field with a subject it doesn't declare
+  (`keep_stored_blob_subjects`). `[declaration kept-protections?]`."
+  [definition row]
+  (let [[effective kept?] (decl/keep-stored-protections definition row)]
+    [(update effective :blob-fields #(blobs/keep-stored-subjects % (blobs/fields-of (:blob_fields row)))) kept?]))
+
 (defn- register-type!
-  "Upserts an event or command type. Its schema version is 1 when it is
+  "Upserts an event or command type, as skilj's startup reconciles one
+  (`decide_event_type`, `decide_command_type`): a row a newer application
+  version wrote is left alone (§104); otherwise the declaration, with the
+  stored protections it lacks kept (§102), is checked as skilj checks it and
+  refused with the first problem, unless the refusal only says the stored
+  row is a newer shape of it (§101). Its schema version is 1 when it is
   created and goes up by one whenever its schema changes, as skilj keeps it.
-  `extra` holds the table's own columns (`{column value}`). Returns true when
-  it wrote anything."
-  [tx context table kind {:keys [name schema tag-mappings owner-tag-key] :as definition}
-   extra app-version]
-  (check-definition! kind definition)
-  (check-sensitive-fields! kind definition)
-  (check-private-fields! kind definition)
-  (let [stored-row (db/query-one tx [(str "SELECT tag_mappings::text AS m, blob_fields::text AS b FROM "
-                                          (db/schema-ident context) "." table " WHERE name = ?") name])
-        stored-mappings (some-> stored-row :m json-array)]
-    (check-blob-fields! kind definition (blobs/fields-of (:b stored-row)))
-    (try (check-blind-mappings! tx context tag-mappings owner-tag-key (some? (get extra "system_triggered_schedule"))
-                                stored-mappings)
-         (catch clojure.lang.ExceptionInfo e
-           (throw (ex-info (str kind " " name ": " (ex-message e)) (assoc (ex-data e) :name name))))))
-  (let [table-name (str (db/schema-ident context) "." table)
-        schema-text (schema/schema-text schema)
-        mappings-text (json/write-str (mapv q/mapping->json tag-mappings))
-        mappings (json/read-str mappings-text)
-        sensitive-text (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
-                                               {"field" field "subject_key" subject-key "subject_field" subject-field})
-                                             (:sensitive-fields definition)))
-        private-text (json/write-str (private-fields-json (:private-fields definition)))
+  `extra` holds the table's own columns (`{column value}`). Returns
+  :written when it wrote anything, :unchanged when the stored row is the
+  declaration already, and :kept when it kept a newer one."
+  [tx context table kind-label {:keys [name] :as definition} extra app-version]
+  (check-definition! kind-label definition)
+  (let [kind (if (= "event_types" table) :event-type :command-type)
+        table-name (str (db/schema-ident context) "." table)
         extra (sort-by key extra)
         row (db/query-one tx [(str "SELECT " type-columns
                                    (apply str (map #(str ", " (key %)) extra))
-                                   " FROM " table-name " WHERE name = ? FOR UPDATE") name])
-        ;; Startup never drops a stored blob field's subject: new bytes would
-        ;; be stored in plaintext (skilj's `keep_stored_blob_subjects`).
-        blob-text (json/write-str (blobs/->json (blobs/keep-stored-subjects (:blob-fields definition)
-                                                                            (blobs/fields-of (:blob_fields row)))))]
-    (cond
-      (nil? row)
-      (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
-                                      " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields, private_fields,"
-                                      " blob_fields"
-                                      (apply str (map #(str ", " (key %)) extra))
-                                      ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb"
-                                      (apply str (repeat (count extra) ", ?")) ")")
-                                 name schema-text mappings-text owner-tag-key app-version sensitive-text private-text
-                                 blob-text]
-                                (map val extra)))
-          (rederive-tags! tx context table name nil mappings mappings-text)
-          true)
-
-      (skip-for-version? row app-version table name) false
-
-      (and (= schema-text (:schema row))
-           (= mappings (json/read-str (:tag_mappings row)))
-           (= owner-tag-key (:owner_tag_key row))
-           (= (json/read-str sensitive-text) (json-array (:sensitive_fields row)))
-           (= (json/read-str private-text) (json-array (:private_fields row)))
-           (= (json/read-str blob-text) (json-array (:blob_fields row)))
-           (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
-           (or (nil? app-version) (= app-version (:registered_by_version row))))
-      false
-
-      :else
-      (if-let [problem (evolution-problem kind name row schema-text mappings)]
-        (if (older-than-stored? row schema-text mappings)
+                                   " FROM " table-name " WHERE name = ? FOR UPDATE") name])]
+    (if (and row (skip-for-version? row app-version table name))
+      :kept
+      (let [[effective kept?] (effective-declaration definition row)
+            problem (first (decl/problems kind effective (decl/stored-shape row)))]
+        (cond
+          (and problem row (older-than-stored? kind problem row effective))
           (do (log/warnf "skilj: %s %s is registered with a newer definition than this instance declares; keeping it"
-                         kind name)
-              false)
-          (throw problem))
-        (do (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
-                                      " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
-                                      " tag_mappings = ?::jsonb, owner_tag_key = ?,"
-                                      " registered_by_version = COALESCE(?, registered_by_version),"
-                                      " sensitive_fields = ?::jsonb, private_fields = ?::jsonb, blob_fields = ?::jsonb"
-                                      (apply str (map #(str ", " (key %) " = ?") extra))
-                                      " WHERE name = ?")
-                                 schema-text schema-text mappings-text owner-tag-key app-version sensitive-text
-                                 private-text blob-text]
-                                (into (map val extra))
-                                (conj name)))
-            (rederive-tags! tx context table name (json-array (:tag_mappings row)) mappings mappings-text)
-            true)))))
+                         kind-label name)
+              :kept)
+
+          problem (throw (decl/refusal problem context kind name))
+
+          :else
+          (let [{:keys [tag-mappings owner-tag-key sensitive-fields private-fields blob-fields]} effective
+                _ (check-stored-blind! tx context kind name tag-mappings)
+                _ (when kept?
+                    (log/warnf (str "skilj: %s %s/%s declares fewer protections (sensitive or private fields, owner"
+                                    " tag key) than the stored registration; keeping the stored ones")
+                               kind-label context name))
+                schema-text (schema/schema-text (:schema effective))
+                mappings-text (json/write-str (mapv q/mapping->json tag-mappings))
+                mappings (json/read-str mappings-text)
+                sensitive-text (json/write-str (mapv (fn [{:keys [field subject-key subject-field]}]
+                                                       {"field" field "subject_key" subject-key "subject_field" subject-field})
+                                                     sensitive-fields))
+                private-text (json/write-str (private-fields-json private-fields))
+                blob-text (json/write-str (blobs/->json blob-fields))]
+            (cond
+              (nil? row)
+              (do (db/execute! tx (into [(str "INSERT INTO " table-name " (name, schema, schema_version,"
+                                              " tag_mappings, owner_tag_key, registered_by_version, sensitive_fields, private_fields,"
+                                              " blob_fields"
+                                              (apply str (map #(str ", " (key %)) extra))
+                                              ") VALUES (?, ?, 1, ?::jsonb, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb"
+                                              (apply str (repeat (count extra) ", ?")) ")")
+                                         name schema-text mappings-text owner-tag-key app-version sensitive-text private-text
+                                         blob-text]
+                                        (map val extra)))
+                  (rederive-tags! tx context table name nil mappings mappings-text)
+                  :written)
+
+              (and (= schema-text (:schema row))
+                   (= mappings (json/read-str (:tag_mappings row)))
+                   (= owner-tag-key (:owner_tag_key row))
+                   (= (json/read-str sensitive-text) (json-array (:sensitive_fields row)))
+                   (= (json/read-str private-text) (json-array (:private_fields row)))
+                   (= (json/read-str blob-text) (json-array (:blob_fields row)))
+                   (every? (fn [[column v]] (= v (get row (keyword column)))) extra)
+                   (or (nil? app-version) (= app-version (:registered_by_version row))))
+              :unchanged
+
+              :else
+              (do (db/execute! tx (-> [(str "UPDATE " table-name " SET schema = ?,"
+                                            " schema_version = schema_version + CASE WHEN schema = ? THEN 0 ELSE 1 END,"
+                                            " tag_mappings = ?::jsonb, owner_tag_key = ?,"
+                                            " registered_by_version = COALESCE(?, registered_by_version),"
+                                            " sensitive_fields = ?::jsonb, private_fields = ?::jsonb, blob_fields = ?::jsonb"
+                                            (apply str (map #(str ", " (key %) " = ?") extra))
+                                            " WHERE name = ?")
+                                       schema-text schema-text mappings-text owner-tag-key app-version sensitive-text
+                                       private-text blob-text]
+                                      (into (map val extra))
+                                      (conj name)))
+                  (rederive-tags! tx context table name (json-array (:tag_mappings row)) mappings mappings-text)
+                  :written))))))))
 
 (def missed-occurrence-policies
   "A scheduled event type's missed occurrence policy, as skilj stores it."
@@ -290,11 +208,13 @@
   (let [refuse (fn [msg] (throw (ex-info (str "event type " name " " msg)
                                          {:skilj/error :invalid-registration :name name})))]
     (cond
+      ;; A schedule without a policy is skilj's missing_schedule_or_policy,
+      ;; which skilj.declarations reports in skilj's order.
       (some? schedule)
       (do (when-not (cron/valid? schedule)
             (refuse (str "has a :schedule that isn't a valid cron expression: " (pr-str schedule))))
-          (when-not (missed-occurrence-policies missed-occurrence-policy)
-            (refuse (str "is scheduled, so it needs a :missed-occurrence-policy, one of "
+          (when-not (or (nil? missed-occurrence-policy) (missed-occurrence-policies missed-occurrence-policy))
+            (refuse (str "has a :missed-occurrence-policy that isn't one of "
                          (vec (keys missed-occurrence-policies)))))
           (when-not (fn? scheduled-payload)
             (refuse "is scheduled, so it needs a :scheduled-payload function")))
@@ -329,20 +249,104 @@
                   "system_triggered_allowed" (some? schedule)
                   "system_triggered_schedule" schedule
                   "missed_occurrence_policy" (missed-occurrence-policies missed-occurrence-policy)}
-        wrote (register-type! tx context "event_types" "event type" definition declared app-version)]
+        wrote (= :written (register-type! tx context "event_types" "event type" definition declared app-version))]
     (when (and wrote schedule (not (:system_triggered_allowed existing)))
       (db/execute! tx [(str "UPDATE " s ".event_types SET schedule_position = ? WHERE name = ?")
                        (ids/now) (:name definition)]))
     wrote))
 
+(defn approval-policy
+  "The approval policy a command type declares, as skilj's
+  `CommandType::requires_approval`, `approval_role`,
+  `approval_deadline_seconds` and `approval_allows_self_approval` give it:
+  `{:approver-role :deadline-seconds :allow-self-approval}`, or nil when it
+  doesn't require approval."
+  [{:keys [requires-approval approval-role approval-deadline-seconds approval-allows-self-approval]}]
+  (when requires-approval
+    {:approver-role approval-role :deadline-seconds approval-deadline-seconds
+     :allow-self-approval (boolean approval-allows-self-approval)}))
+
+(defn- check-approval-declaration!
+  "What skilj-clj needs of an approval declaration's shape."
+  [{:keys [name requires-approval approval-role approval-deadline-seconds approval-allows-self-approval]}]
+  (when-not (and (or (nil? requires-approval) (boolean? requires-approval))
+                 (or (nil? approval-role) (string? approval-role))
+                 (or (nil? approval-deadline-seconds) (int? approval-deadline-seconds))
+                 (or (nil? approval-allows-self-approval) (boolean? approval-allows-self-approval)))
+    (throw (ex-info (str "command type " name ": :requires-approval and :approval-allows-self-approval are booleans,"
+                         " :approval-role a string and :approval-deadline-seconds an integer")
+                    {:skilj/error :invalid-registration :name name}))))
+
+(defn- set-approval-policy!
+  "skilj's `set_command_approval_policy` for a policy declared in code:
+  upserted at every startup that registers the type, never removed when a
+  later one stops declaring it (the spec's CommandApprovalPolicy), and
+  refused with invalid_approval_policy when its deadline is out of range.
+  Returns true when it wrote anything."
+  [tx context name {:keys [approver-role deadline-seconds allow-self-approval]}]
+  (when-not (approvals/deadline-in-range? deadline-seconds)
+    (throw (ex-info (str "command type " name " in bounded context " context ": "
+                         (errors/message "invalid_approval_policy"))
+                    {:skilj/error :invalid-approval-policy :bounded-context context :name name})))
+  (let [s (db/schema-ident context)]
+    (some? (db/query-one tx [(str "INSERT INTO " s ".command_approval_policies (command_type_name, approver_role,"
+                                  " deadline_seconds, allow_self_approval) VALUES (?, ?, ?, ?)"
+                                  " ON CONFLICT (command_type_name) DO UPDATE SET"
+                                  " approver_role = EXCLUDED.approver_role,"
+                                  " deadline_seconds = EXCLUDED.deadline_seconds,"
+                                  " allow_self_approval = EXCLUDED.allow_self_approval"
+                                  " WHERE (" s ".command_approval_policies.approver_role,"
+                                  " " s ".command_approval_policies.deadline_seconds,"
+                                  " " s ".command_approval_policies.allow_self_approval)"
+                                  " IS DISTINCT FROM (EXCLUDED.approver_role, EXCLUDED.deadline_seconds,"
+                                  " EXCLUDED.allow_self_approval)"
+                                  " RETURNING command_type_name")
+                             name approver-role deadline-seconds allow-self-approval]))))
+
 (defn register-command-type!
   "Upserts a command type. `{:name :schema :tag-mappings [] :owner-tag-key
-  nil :rest-trigger-allowed false}`. The decide function and consistency
-  query live in code, as in skilj (Rust). Returns true when it wrote
-  anything."
-  [tx context {:keys [rest-trigger-allowed] :as definition} app-version]
-  (register-type! tx context "command_types" "command type" definition
-                  {"rest_trigger_allowed" (boolean rest-trigger-allowed)} app-version))
+  nil :rest-trigger-allowed false}`, and to require approval
+  `:requires-approval true` with `:approval-role` (the Role name an
+  approver needs, default any admin), `:approval-deadline-seconds` (default
+  none) and `:approval-allows-self-approval` (default false). The decide
+  function and consistency query live in code, as in skilj (Rust). Returns
+  true when it wrote anything."
+  [tx context {:keys [name rest-trigger-allowed] :as definition} app-version]
+  (check-approval-declaration! definition)
+  (let [outcome (register-type! tx context "command_types" "command type" definition
+                                {"rest_trigger_allowed" (boolean rest-trigger-allowed)} app-version)
+        policy (approval-policy definition)
+        policy-written (and policy (not= :kept outcome) (set-approval-policy! tx context name policy))]
+    (boolean (or (= :written outcome) policy-written))))
+
+(defn- check-projection-shape!
+  "What skilj-clj needs of a projection declaration's shape."
+  [{:keys [name consumes project] :as p}]
+  (when-not (and (string? name) (fn? project) (seq consumes))
+    (throw (ex-info "a projection needs a :name, a :project function and :consumes"
+                    {:skilj/error :invalid-registration :projection name})))
+  (when-not (or (nil? (:partition-count p)) (pos-int? (:partition-count p)))
+    (throw (ex-info (str "projection " name "'s :partition-count must be a positive integer")
+                    {:skilj/error :invalid-registration :projection name})))
+  (when-not (or (nil? (:subject-key p)) (string? (:subject-key p)))
+    (throw (ex-info (str "projection " name "'s :subject-key must be a string")
+                    {:skilj/error :invalid-registration :projection name}))))
+
+(defn shape-problem
+  "The first thing skilj-clj needs of a declaration's shape before skilj's
+  checks can read it, as the ex-info `start!` throws for it, or nil: a name
+  and well-formed tag mappings, a complete schedule (a valid cron
+  expression and a payload function), approval keys of the right types, a
+  projection's `:project` and `:consumes`. `kind` is :event-type,
+  :command-type or :projection."
+  [kind definition]
+  (try
+    (case kind
+      :event-type (do (check-definition! "event type" definition) (check-schedule! definition))
+      :command-type (do (check-definition! "command type" definition) (check-approval-declaration! definition))
+      :projection (check-projection-shape! definition))
+    nil
+    (catch clojure.lang.ExceptionInfo e e)))
 
 (defn- update-live-projection!
   "Writes what a registration changes on the live row: always who may read
@@ -395,15 +399,7 @@
   instance registered it. Returns true when it wrote anything."
   [tx context {:keys [name schema sync consumes owner-tag-key requires-capability project] :as p}
    app-version]
-  (when-not (and (string? name) (fn? project) (seq consumes))
-    (throw (ex-info "a projection needs a :name, a :project function and :consumes"
-                    {:skilj/error :invalid-registration :projection name})))
-  (when-not (or (nil? (:partition-count p)) (pos-int? (:partition-count p)))
-    (throw (ex-info (str "projection " name "'s :partition-count must be a positive integer")
-                    {:skilj/error :invalid-registration :projection name})))
-  (when-not (or (nil? (:subject-key p)) (string? (:subject-key p)))
-    (throw (ex-info (str "projection " name "'s :subject-key must be a string")
-                    {:skilj/error :invalid-registration :projection name})))
+  (check-projection-shape! p)
   (when-not (or (nil? requires-capability)
                 (and (string? requires-capability) (fields/valid-capability-name? requires-capability)))
     (throw (ex-info (str "projection " name "'s :requires-capability must be 1 to 64 lowercase ASCII letters,"
@@ -484,6 +480,31 @@
                                        (when trivial? {:sync sync :consumes consumes})))
             (boolean (or trivial? readers-or-version-changed))))))))
 
+(defn unregistered-event-types
+  "Which of `names` the bounded context has no event type of, in order.
+  skilj's startup skips a projection consuming one (`skipped_no_access`):
+  nothing declares it, so nothing it folds can be written yet."
+  [connectable context names]
+  (let [stored (into #{} (map :name)
+                     (db/query connectable [(str "SELECT name FROM " (db/schema-ident context)
+                                                 ".event_types WHERE name = ANY(?::text[])")
+                                            (into-array String names)]))]
+    (vec (remove stored (sort names)))))
+
+(defn- check-active!
+  "Startup registers into an active bounded context only, as skilj's
+  reconciliation does (`require_active_bounded_context`): an archived one
+  refuses its first declaration, unchanged ones too."
+  [connectable context event-types command-types projections]
+  (when-let [[kind name] (first (concat (map #(vector :event-type (:name %)) event-types)
+                                        (map #(vector :command-type (:name %)) command-types)
+                                        (map #(vector :projection (:name %)) projections)))]
+    (let [{:keys [status]} (db/query-one connectable ["SELECT status FROM bounded_contexts WHERE name = ?" context])]
+      (when (and status (not= "active" status))
+        (throw (ex-info (str (decl/label kind) " " name " in bounded context " context ": "
+                             (errors/message "bounded_context_archived"))
+                        {:skilj/error :bounded-context-archived :bounded-context context :name name}))))))
+
 (defn register-context!
   "Registers everything a bounded context definition declares, in one
   transaction. Returns true when anything changed."
@@ -507,11 +528,19 @@
                       {:skilj/error :reserved-event-type-name :bounded-context context}))))
   (let [event-types (concat event-types (stances/declarations definition))
         changed (jdbc/with-transaction [tx ds]
+                  (check-active! tx context event-types command-types projections)
                   (let [results (doall
                                  (concat
                                   (for [d event-types] (register-event-type! tx context d app-version))
                                   (for [d command-types] (register-command-type! tx context d app-version))
-                                  (for [d projections] (register-projection! tx context d app-version))))]
+                                  (for [d projections]
+                                    (if-let [missing (seq (unregistered-event-types tx context (:consumes d)))]
+                                      (do (log/warnf (str "skilj: projection %s/%s consumes event types %s, which are"
+                                                          " neither declared nor registered in its bounded context;"
+                                                          " skipping it")
+                                                     context (:name d) (vec missing))
+                                          false)
+                                      (register-projection! tx context d app-version)))))]
                     (boolean (some true? results))))]
     (when changed (db/notify-registration-changed! ds))
     changed))

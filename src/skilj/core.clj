@@ -36,6 +36,7 @@
             [skilj.migrate :as migrate]
             [skilj.projections :as projections]
             [skilj.query :as q]
+            [skilj.refusals :as refusals]
             [skilj.registry :as registry]
             [skilj.rest :as rest]
             [skilj.retention :as retention]
@@ -173,11 +174,9 @@
     :or {client-id "skilj-clj" background? true poll-interval-ms 1000
          scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}
     :as options}]
-  (federation/options (:graphql-federation options))
-  (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
-  (snapshots/check-config! contexts)
-  (agent/options (:agent-endpoint options) identity-provider)
-  (agent-tools/marked-commands contexts)
+  ;; Everything skilj refuses before connecting, the first refusal thrown
+  ;; (skilj.doctor reports them all).
+  (refusals/check! options)
   (let [rotation (master-keys/rotation-config (:master-key-rotation options))
         contexts (snapshots/attach contexts)
         ds (db/datasource (or datasource database-url

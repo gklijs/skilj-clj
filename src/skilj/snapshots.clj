@@ -124,78 +124,100 @@
 
 (defn- mapping-form [m] (q/mapping->json m))
 
-(defn check-config!
+(defn- query-item-refusals
+  "skilj's `consistency_query_refusals` for one item of command type `name`
+  in `bc`, as the reasons it gives."
+  [declared type-names own query {:keys [event-types latest snapshot] item-mappings :tag-mappings}]
+  (cond
+    snapshot
+    (if-let [s (get declared snapshot)]
+      (if-not (= 1 (count item-mappings))
+        [(str "a consistency_query() item for snapshot " snapshot
+              " needs exactly one tag mapping, the value whose state it reads")]
+        (let [m (first item-mappings)]
+          (cond-> []
+            (not= (:key m) (:tag-key s))
+            (conj (str "a consistency_query() item for snapshot " snapshot " maps tag " (:key m)
+                       ", but the snapshot is keyed by " (:tag-key s)))
+            (or (seq event-types) (some? latest))
+            (conj (str "a consistency_query() item for snapshot " snapshot " folds every event"
+                       " carrying its tag, so it takes neither event types nor latest"))
+            (not (own (mapping-form m)))
+            (conj (str "consistency_query() tag " (:key m) " (field " (:field m)
+                       ") isn't one of its tag_mappings()")))))
+      [(str "consistency_query() names snapshot " snapshot ", which isn't registered in this bounded context")])
+
+    (and (empty? event-types) (empty? item-mappings))
+    (cond-> []
+      (> (count query) 1)
+      (conj (str "a consistency_query() item names neither event types nor tags, so it"
+                 " matches nothing; QueryItemMapping::nothing() stands alone"))
+      (some? latest)
+      (conj "QueryItemMapping::nothing() reads no events, so it can't keep the latest of them"))
+
+    :else
+    (concat
+     (when (= 0 latest)
+       [(str "a consistency_query() item keeps the last 0 matching events;"
+             " leave latest unset for every match")])
+     (for [t event-types :when (not (type-names t))]
+       (str "consistency_query() names event type " t ", which isn't registered in this bounded context"))
+     (for [m item-mappings :when (not (own (mapping-form m)))]
+       (str "consistency_query() tag " (:key m) " (field " (:field m) ") isn't one of its tag_mappings()")))))
+
+(defn config-refusals
   "skilj's startup refusals of `contexts`' snapshots and consistency queries
-  (`config_refusals`' `validate_consistency_queries` and
-  `blind_snapshot_conflict`): each snapshot well declared and uniquely named;
-  each query naming only event types its bounded context declares and tag
-  mappings of its command type, its nothing item alone and without latest,
-  no latest of 0, and each snapshot item naming a declared snapshot, with
-  exactly one tag mapping of the snapshot's key and neither types nor
-  latest; and no snapshot keyed by a blind tag erased with its subject."
+  (`config_refusals`' `validate_consistency_queries`), every one in skilj's
+  order: each snapshot well declared and uniquely named; each query naming
+  only event types its bounded context declares and tag mappings of its
+  command type, its nothing item alone and without latest, no latest of 0,
+  and each snapshot item naming a declared snapshot, with exactly one tag
+  mapping of the snapshot's key and neither types nor latest. Each is
+  `{:code :message :bounded-context :kind :name :fields}`. A snapshot keyed
+  by a blind tag erased with its subject is skilj.blind's refusal."
   [contexts]
-  (doseq [[bc {:keys [snapshots event-types command-types blind-tags] :as definition}] (sort-by key contexts)]
-    (doseq [{:keys [name tag-key version fold fold-for owner-tag-key partition-count] :as s} snapshots]
-      (when-not (and (string? name) (seq name) (string? tag-key) (seq tag-key)
-                     (integer? version) (<= 0 version) (< version every-value-fold)
-                     (contains? s :initial) (or (fn? fold) (fn? fold-for))
-                     (or (nil? owner-tag-key) (string? owner-tag-key))
-                     (or (nil? partition-count) (pos-int? partition-count)))
-        (throw (config-error :invalid-config
-                             (str "snapshot " name " in bounded context " bc " needs :name, :tag-key, :version"
-                                  " (an integer from 0 below 2^40), :initial and :fold or :fold-for")))))
-    (when-let [twice (some (fn [[n c]] (when (> c 1) n)) (frequencies (map :name snapshots)))]
-      (throw (config-error :invalid-config (str "bounded context " bc " declares snapshot " twice " twice"))))
-    (let [declared (into {} (map (juxt :name identity)) snapshots)
-          type-names (into #{} (map :name) (concat event-types (stances/declarations definition)))]
-      (doseq [{:keys [name consistency-query tag-mappings]} (sort-by :name command-types)
-              :when (seq consistency-query)
-              :let [refuse #(throw (config-error :invalid-consistency-query
-                                                 (str "command type " name " in bounded context " bc ": " %)))
-                    own (set (map mapping-form tag-mappings))]
-              {:keys [event-types latest snapshot] item-mappings :tag-mappings} consistency-query]
-        (cond
-          snapshot
-          (let [s (or (get declared snapshot)
-                      (refuse (str "consistency_query() names snapshot " snapshot
-                                   ", which isn't registered in this bounded context")))
-                _ (when-not (= 1 (count item-mappings))
-                    (refuse (str "a consistency_query() item for snapshot " snapshot
-                                 " needs exactly one tag mapping, the value whose state it reads")))
-                m (first item-mappings)]
-            (when (not= (:key m) (:tag-key s))
-              (refuse (str "a consistency_query() item for snapshot " snapshot " maps tag " (:key m)
-                           ", but the snapshot is keyed by " (:tag-key s))))
-            (when (or (seq event-types) (some? latest))
-              (refuse (str "a consistency_query() item for snapshot " snapshot " folds every event"
-                           " carrying its tag, so it takes neither event types nor latest")))
-            (when-not (own (mapping-form m))
-              (refuse (str "consistency_query() tag " (:key m) " (field " (:field m)
-                           ") isn't one of its tag_mappings()"))))
+  (concat
+   (for [[bc {:keys [snapshots]}] (sort-by key contexts)
+         r (concat
+            (for [{:keys [name tag-key version fold fold-for owner-tag-key partition-count] :as s} snapshots
+                  :when (not (and (string? name) (seq name) (string? tag-key) (seq tag-key)
+                                  (integer? version) (<= 0 version) (< version every-value-fold)
+                                  (contains? s :initial) (or (fn? fold) (fn? fold-for))
+                                  (or (nil? owner-tag-key) (string? owner-tag-key))
+                                  (or (nil? partition-count) (pos-int? partition-count))))]
+              {:code :invalid-config :bounded-context bc :kind "snapshot" :name name :fields []
+               :message (str "snapshot " name " in bounded context " bc " needs :name, :tag-key, :version"
+                             " (an integer from 0 below 2^40), :initial and :fold or :fold-for")})
+            (for [[n c] (sort-by key (frequencies (map :name snapshots))) :when (> c 1)]
+              {:code :invalid-config :bounded-context bc :kind "snapshot" :name n :fields []
+               :message (str "bounded context " bc " declares snapshot " n " twice")}))]
+     r)
+   (for [[bc {:keys [snapshots event-types command-types] :as definition}] (sort-by key contexts)
+         :let [declared (into {} (map (juxt :name identity)) snapshots)
+               type-names (into #{} (map :name) (concat event-types (stances/declarations definition)))]
+         {:keys [name consistency-query tag-mappings]} (sort-by :name command-types)
+         :when (seq consistency-query)
+         :let [own (set (map mapping-form tag-mappings))]
+         item consistency-query
+         why (query-item-refusals declared type-names own consistency-query item)]
+     {:code :invalid-consistency-query :bounded-context bc :kind "command_type" :name name :fields []
+      :message (str "command type " name " in bounded context " bc ": " why)})))
 
-          (and (empty? event-types) (empty? item-mappings))
-          (do (when (> (count consistency-query) 1)
-                (refuse (str "a consistency_query() item names neither event types nor tags, so it"
-                             " matches nothing; QueryItemMapping::nothing() stands alone")))
-              (when (some? latest)
-                (refuse "QueryItemMapping::nothing() reads no events, so it can't keep the latest of them")))
-
-          :else
-          (do (when (= 0 latest)
-                (refuse (str "a consistency_query() item keeps the last 0 matching events;"
-                             " leave latest unset for every match")))
-              (doseq [t event-types :when (not (type-names t))]
-                (refuse (str "consistency_query() names event type " t
-                             ", which isn't registered in this bounded context")))
-              (doseq [m item-mappings :when (not (own (mapping-form m)))]
-                (refuse (str "consistency_query() tag " (:key m) " (field " (:field m)
-                             ") isn't one of its tag_mappings()")))))))
-    (doseq [{:keys [tag-key erasure]} (sort-by :tag-key blind-tags)
-            :when (map? erasure)
-            s (sort (keep #(when (= tag-key (:tag-key %)) (:name %)) snapshots))]
-      (throw (config-error :blind-snapshot-conflict
-                           (str "snapshot " s " in bounded context " bc " is keyed by blind tag " tag-key
-                                ", which is erased with its subject: the snapshot's rows would keep the hash"))))))
+(defn check-config!
+  "Throws the first of skilj's startup refusals of `contexts`' snapshots and
+  consistency queries (`config-refusals`), and of a snapshot keyed by a
+  blind tag erased with its subject (`blind_snapshot_conflict`)."
+  [contexts]
+  (when-let [{:keys [code message]}
+             (first (concat (config-refusals contexts)
+                            (for [[bc {:keys [snapshots blind-tags]}] (sort-by key contexts)
+                                  {:keys [tag-key erasure]} (sort-by :tag-key blind-tags)
+                                  :when (map? erasure)
+                                  s (sort (keep #(when (= tag-key (:tag-key %)) (:name %)) snapshots))]
+                              {:code :blind-snapshot-conflict
+                               :message (str "snapshot " s " in bounded context " bc " is keyed by blind tag " tag-key
+                                             ", which is erased with its subject: the snapshot's rows would keep the hash")})))]
+    (throw (config-error code message))))
 
 ;; --- a command's read ----------------------------------------------------------------
 

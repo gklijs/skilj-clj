@@ -289,7 +289,7 @@
                                 (= "" subject-key)
                                 (push (invalid (str "blob field " show " has an empty subject")))
                                 (and (not= "" subject-key) (= enc/reserved-subject-key subject-key))
-                                (push (ex-info "the subject key \"secret\" is reserved"
+                                (push (ex-info "the subject key \"secret\" is reserved for secrets"
                                                {:skilj/error :subject-key-reserved}))
                                 (not (has? subject-field))
                                 (push (invalid (str "the schema has no subject field " (json/write-ordered subject-field)))))

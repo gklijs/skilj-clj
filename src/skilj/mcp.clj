@@ -73,9 +73,9 @@
 
 (def ^:private instructions
   (str "Read-only debugging tools for a skilj application's database. Nothing is written. " redaction-note
-       " This is the application's own server: command_history uses the registered consistency_query(), and"
-       " replay_command replays decide() without writing. For local and development databases only, never"
-       " production."))
+       " This is the application's own server: command_history uses the registered consistency_query(),"
+       " replay_command replays decide() without writing, and reconciliation_state previews what startup would"
+       " register or skip. For local and development databases only, never production."))
 
 (def ^:private history-limit-note
   (str "It shows the newest limit of the matching events (default " default-history-limit ", at most "
@@ -800,8 +800,8 @@
   (let [context (string-argument arguments "bounded_context")
         name (string-argument arguments "command_type")
         payload-json (payload-argument arguments)
-        hint {"hint" (str "a type this application declares but the database doesn't have hasn't been registered yet:"
-                          " start the application once, which registers it or says why it can't")}
+        hint {"hint" (str "a type this application registers but the database doesn't have was skipped or refused at"
+                          " startup: see reconciliation_state")}
         _ (try (require-context! ds context)
                (catch clojure.lang.ExceptionInfo e (throw (with-details e hint))))
         rows (command-type-rows ds context)
@@ -991,18 +991,53 @@
                     "kind" (:kind result)
                     "matching_events" (events-json ds context (:all-matching-events result))})))))})
 
+(def ^:private preview-note
+  "what startup would do now, not a record of what the running instance did")
+
+(defn- reconciliation-state
+  "skilj's `reconciliation_state`: the doctor's errors and warnings for the
+  application, read only, and the preflight's verdict."
+  [{:keys [ds config]}]
+  {:name "reconciliation_state"
+   :description (str "Previews what startup would do with this application's registrations now, computed read-only"
+                     " with the doctor's checks: every error and warning finding - a registration skipped for lack of"
+                     " access (skipped_no_access), a schema startup refuses (schema_incompatible), a stored blind tag"
+                     " or key that differs, and the like - each with its code, message, hint and guide, and the"
+                     " preflight's verdict. It is " preview-note ".")
+   :input-schema {"type" "object" "properties" {}}
+   :call (fn [_]
+           (let [report ((requiring-resolve 'skilj.doctor/doctor)
+                         (-> config (dissoc :database-url) (assoc :datasource ds)))]
+             {"preview" preview-note
+              "has_errors" ((requiring-resolve 'skilj.doctor/has-errors?) report)
+              "findings" (vec (for [{:keys [severity] :as f} (:findings report)
+                                    :when (not= :info severity)]
+                                {"severity" (name severity) "code" (:code f) "bounded_context" (:bounded-context f)
+                                 "kind" (:kind f) "name" (:name f) "fields" (:fields f) "message" (:message f)
+                                 "hint" (:hint f) "guide" (:guide f)}))
+              "preflight" (when-let [{:keys [verdict summary]} (:preflight report)]
+                            {"verdict" (str/replace (name verdict) "-" "_") "summary" summary})}))})
+
 ;; --- the server ----------------------------------------------------------------------
+
+(def ^:private config-keys
+  "What the debugging server reads of `start!`'s config: the declarations,
+  and what the doctor checks them with."
+  [:contexts :blind-index-key :previous-blind-index-keys :key-provider :legacy-encryption-master-key
+   :master-key-rotation :application-version :graphql-federation :agent-endpoint :identity-provider])
 
 (defn server
   "The debugging server for the application `config` declares - the config
-  `start!` takes; `:contexts`, `:blind-index-key` and
-  `:previous-blind-index-keys` are read - on `ds`, which should be read only
+  `start!` takes; its declarations and keys are read, and what
+  reconciliation_state's doctor checks them with - on `ds`, which should be read only
   (see `skilj.db/datasource`'s `:read-only?`). `:scrub` is applied to every
   string the server sends."
   ([ds config] (server ds config {}))
-  ([ds {:keys [contexts blind-index-key previous-blind-index-keys]} {:keys [scrub]}]
-   (let [contexts (snapshots/attach contexts)
+  ([ds {:keys [contexts blind-index-key previous-blind-index-keys] :as config*} {:keys [scrub]}]
+   (let [config (select-keys config* config-keys)
+         contexts (snapshots/attach contexts)
          app {:ds ds
+              :config config
               :contexts contexts
               :key-configured? (some? blind-index-key)
               :blind-index (blind/index (cond-> (vec previous-blind-index-keys) blind-index-key (conj blind-index-key))
@@ -1017,7 +1052,7 @@
       :instructions instructions
       :scrub (or scrub identity)
       :tools (mapv #(% app) [list-bounded-contexts describe-bounded-context read-events command-history
-                             replay-command])})))
+                             replay-command reconciliation-state])})))
 
 ;; --- the command line ----------------------------------------------------------------
 

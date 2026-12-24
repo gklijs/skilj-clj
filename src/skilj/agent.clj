@@ -110,6 +110,24 @@
                      " names the identity provider's issuer as the authorization server"))))
       {:url url})))
 
+(defn endpoint-refusals
+  "Every refusal of `start!`'s `:agent-endpoint` (skilj's
+  `agent_endpoint_url_refusals`): a url agents can't be sent to, and a url
+  without an identity provider to name as its authorization server, each
+  `{:code :message :fields}`."
+  [agent-endpoint identity-provider]
+  (let [needs-identity-provider
+        {:code :agent-endpoint-needs-identity-provider :fields []
+         :message (str "the :agent-endpoint has a :url but there is no :identity-provider: the protected-resource"
+                       " metadata names the identity provider's issuer as the authorization server")}]
+    (try
+      (let [{:keys [url]} (options agent-endpoint true)]
+        (when (and (some? url) (not identity-provider)) [needs-identity-provider]))
+      (catch clojure.lang.ExceptionInfo e
+        (let [code (:skilj/error (ex-data e))]
+          (cond-> [{:code code :fields [] :message (ex-message e)}]
+            (and (= :agent-endpoint-url-invalid code) (not identity-provider)) (conj needs-identity-provider)))))))
+
 ;; --- the protocol --------------------------------------------------------------------
 
 (def ^:private protocol-versions

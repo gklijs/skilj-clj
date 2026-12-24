@@ -18,4 +18,7 @@
             :main-opts ["-m" "wallet.main"]}
   ;; clojure -M:example-mcp   the wallet's read-only MCP server for debugging
   :example-mcp {:extra-paths ["examples"]
-                :main-opts ["-m" "wallet.mcp"]}}}
+                :main-opts ["-m" "wallet.mcp"]}
+  ;; clojure -M:example-doctor   the wallet's doctor: will its declarations work?
+  :example-doctor {:extra-paths ["examples"]
+                   :main-opts ["-m" "wallet.doctor"]}}}

@@ -395,3 +395,27 @@
               (is (= "replay_command threw java.lang.ArithmeticException: Divide by zero" (get r "error")))))
           (is (= before (counts (:ds app))) "nothing was written"))
         (finally (skilj/stop! app))))))
+
+(deftest reconciliation-state-previews-what-startup-would-do
+  (with-database
+    (skilj/stop! (start! key-1))
+    (let [config {:contexts {"shop" shop} :blind-index-key key-1}]
+      (testing "an application whose declarations match what is stored"
+        (let [r (tool config "reconciliation_state" {})]
+          (is (= "what startup would do now, not a record of what the running instance did" (get r "preview")))
+          (is (false? (get r "has_errors")))
+          (is (= {"verdict" "up_to_date" "summary" "nothing"} (get r "preflight")))
+          (is (= #{"encryption_master_key_not_configured"} (set (map #(get % "code") (get r "findings"))))
+              "errors and warnings only: no key provider for the sensitive fields")))
+      (testing "one whose declaration startup would refuse"
+        (let [narrowed (update-in shop [:event-types 1] assoc :schema {"type" "object"
+                                                                       "properties" {"customer_id" {"type" "integer"}}})
+              r (tool (assoc-in config [:contexts "shop"] narrowed) "reconciliation_state" {})
+              f (first (filter #(= "schema_incompatible" (get % "code")) (get r "findings")))]
+          (is (true? (get r "has_errors")))
+          (is (= {"severity" "error" "code" "schema_incompatible" "bounded_context" "shop" "kind" "event_type"
+                  "name" "Noted" "fields" ["customer_id"]
+                  "message" (str "event type Noted in bounded context shop: this schema change is not backwards"
+                                 " compatible: field customer_id: type changed")}
+                 (dissoc f "hint" "guide"))
+              (pr-str (get r "findings"))))))))

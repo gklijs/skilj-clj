@@ -140,7 +140,13 @@ is refolded. `:owner-tag-key` names the owner dimension `inspectSnapshot` scopes
 **Changing definitions.** A type's or projection's schema may only change backwards
 compatibly, as in skilj: a field stays, keeps its `type`, may only become optional, and a new
 one is optional. Tag mapping keys are additive-only. A type's schema version counts its schema
-changes. A projection change that its content can follow is applied at once: turning async, or
+changes. `start!` checks a declaration as skilj's startup does and refuses it with skilj's code
+and message for the first problem (`skilj.doctor` lists them all). A restart never removes a
+protection: a stored sensitive or private field the declaration has nothing for at that path,
+and a stored owner tag key it doesn't name, are kept, so an older instance restarting after a
+newer one can't store a field in plaintext that the newer one encrypts. An archived bounded
+context refuses the start, and a projection consuming an event type nothing registers is
+skipped with a warning, as in skilj. A projection change that its content can follow is applied at once: turning async, or
 consuming a type that has no events yet. Any other change is staged as a rebuild, and the
 live projection keeps its definition and content until you start the rebuild:
 
@@ -191,6 +197,20 @@ AMQP). Both use skilj's tables, so Rust and Clojure instances recognise each oth
 `submit-external-events!` takes up to 100 at once, each answered as if sent alone;
 `create-direct-event!` takes a `:payload` and optional correlation and causation ids. The
 events carry the token's id as their client id.
+
+**Approval.** A command type can require approval, as skilj's `requires_approval()` does: a
+submission becomes a pending proposal, which an admin approves or rejects over GraphQL.
+
+```clojure
+{:name "Payout" :schema payout-schema :tag-mappings [...] :decide ...
+ :requires-approval true
+ :approval-role "treasurer"              ; the Role name an approver needs (default: any admin)
+ :approval-deadline-seconds 86400        ; when a proposal expires (default: never)
+ :approval-allows-self-approval false}   ; may the proposer approve it (default: no)
+```
+
+Every start sets the policy, and one a later deploy stops declaring stays, as skilj keeps it:
+remove it with GraphQL's `registerCommandType(requiresApproval: false)`.
 
 **Sensitive fields.** A type can declare fields to store encrypted, each under the key of
 its subject, so forgetting the subject makes them unreadable everywhere at once:
@@ -620,7 +640,7 @@ application gives `start!`, as `examples/wallet/mcp.clj` does:
 claude mcp add wallet -- clojure -M:example-mcp
 ```
 
-It speaks MCP over standard input and output, and offers five tools:
+It speaks MCP over standard input and output, and offers six tools:
 
 - `list_bounded_contexts` and `describe_bounded_context`: what the database stores, type by
   type, with schemas, tag mappings and protected fields.
@@ -630,6 +650,8 @@ It speaks MCP over standard input and output, and offers five tools:
   declared consistency query (or the default one), its snapshot items and its blind tags.
 - `replay_command`: decide replayed on that history, writing nothing: the events it would
   append, or the rejection.
+- `reconciliation_state`: what startup would do with the application's declarations now, the
+  doctor's errors and warnings (see below) and its preflight's verdict.
 
 It writes nothing: every connection has `default_transaction_read_only` on. It decrypts
 nothing: sensitive fields show as `[redacted: sensitive]` and private ones as
@@ -644,11 +666,46 @@ development databases, never in production.
   mixes with the protocol.
 - `mcp agent-tools` (`(skilj.mcp/run ["agent-tools"] config)`) prints the tool definitions of
   the command types marked `:agent-callable`, connecting to nothing.
-- skilj's sixth tool, `reconciliation_state`, previews startup with skilj's doctor, which
-  skilj-clj doesn't have. Nor is there skilj's `--local`: set `DATABASE_URL`.
+- There is no skilj's `--local`: set `DATABASE_URL`.
 
-`scripts/mcp-conformance.sh` sends 120 cases to the Rust demo's server and to skilj-clj's,
-on one database, and compares what each writes back, byte for byte.
+`scripts/mcp-conformance.sh` sends 123 cases to the Rust demo's server and to skilj-clj's,
+on one database, and compares what each writes back, byte for byte: `reconciliation_state`
+too, before and after the stored types are changed to disagree with the declarations.
+
+## Checking declarations before starting: the doctor
+
+`start!` stops at the first thing it refuses. The doctor lists everything instead, without
+starting anything or writing: skilj's `SkiljBuilder::doctor`. It reports what `start!` would
+refuse about the config and the declarations, and with a database, every declared type
+against the one stored, the stored blind tags and data keys, and what startup would change or
+refuse in the database.
+
+```clojure
+(require '[skilj.doctor :as doctor])
+(def report (doctor/doctor config))            ; the config start! takes; never throws
+(doctor/has-errors? report)
+(println (doctor/report-text report))          ; or (doctor/report-json report), laid out as skilj's
+;; error[schema_incompatible] wallet: event_type Deposited (amount): event type Deposited in
+;; bounded context wallet: this schema change is not backwards compatible: field amount: type changed
+;;   hint: ...
+;; preflight: UpToDate: nothing
+;; doctor: 1 error(s), 0 warning(s), 0 note(s); database checked
+```
+
+Each finding has skilj's severity, stable code, place (`:bounded-context`, `:kind`, `:name`),
+the `:fields` it names, a message, and skilj's hint and guide. Errors are what `start!` would
+refuse or skip. Warnings start fine but are likely not meant: `command_reads_nothing`,
+`command_tag_unmatched`, and `encryption_master_key_not_configured` for sensitive fields
+without a `:key-provider`. `{:check-database? false}` runs only the checks that need no
+database. For an entry point, `skilj.doctor/run` reads `DATABASE_URL` (or the config's
+`:database-url`), takes `--format text|json`, and exits 1 with an error, 0 otherwise and 2 for
+a usage error; `examples/wallet/doctor.clj` (`clojure -M:example-doctor`) is one.
+
+It differs from skilj's where skilj-clj's startup does. skilj-clj registers as the system, with
+no reconciliation role, so no grant is checked. Its preflight is skilj-clj's own: the global
+migrations and schema level `start!` applies, and the declared bounded contexts it refuses as
+outdated, with skilj's codes and wording, but not skilj's full inventory of its own upgrade
+steps.
 
 ## Running Rust and Clojure side by side
 
@@ -678,9 +735,9 @@ on one database, and compares what each writes back, byte for byte.
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: broker bridges, skilj's doctor
-and upgrade preflight (and with them the debugging server's `reconciliation_state`), and
-local mode's embedded Postgres. The tables for all of these exist, since the schema is
+The Rust library is much larger than this port. Not here: broker bridges, skilj's upgrade
+preflight with its explicit migration step (the doctor's preflight is skilj-clj's own, smaller
+one), and local mode's embedded Postgres. The tables for all of these exist, since the schema is
 skilj's, and Rust instances keep using them. `specs/STATUS.md` has the details, by the
 specification's rule names.
 
@@ -695,6 +752,9 @@ clojure -M:test        # or: mvn test
 
 # the wallet example
 SKILJ_DATABASE_URL=postgres://postgres:postgres@localhost:5432/wallet clojure -M:example
+
+# the wallet's doctor: will its declarations work? (no database checked without the URL)
+SKILJ_DATABASE_URL=postgres://postgres:postgres@localhost:5432/wallet clojure -M:example-doctor
 
 # both ways against the Rust demo server (needs a skilj checkout with it built)
 scripts/interop-with-rust.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL

@@ -298,6 +298,20 @@
                    context)))
     nil))
 
+(defn data-key-problems
+  "skilj's `data_key_problems`: startup's check of the stored data keys
+  (`check-data-key-wraps!`), reading only, every bounded context's first
+  problem rather than the start's first: `[[context ex-info] ..]`, by name."
+  [ds ks]
+  (enc/register-known-keys! ks ds)
+  (let [settled (atom #{})]
+    (into []
+          (keep (fn [{:keys [name]}]
+                  (try (check-data-key-wraps! ds ks name settled) nil
+                       (catch clojure.lang.ExceptionInfo e [name e])
+                       (catch SQLException e (when-not (missing-schema? e) (throw e))))))
+          (db/query ds ["SELECT name FROM bounded_contexts ORDER BY name COLLATE \"C\""]))))
+
 (defn check-encryption-keys!
   "skilj's `check_encryption_keys` (docs/architecture.md §230), at every
   start with a key provider: the recorded keys made known to the key

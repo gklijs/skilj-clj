@@ -6,7 +6,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [next.jdbc :as jdbc]
-            [skilj.db :as db])
+            [skilj.db :as db]
+            [skilj.errors :as errors])
   (:import (java.security MessageDigest)
            (java.sql Connection)
            (java.util.zip CRC32)))
@@ -55,28 +56,67 @@
 (defn- relation-exists? [conn name]
   (:e (db/query-one conn ["SELECT to_regclass(?) IS NOT NULL AS e" name])))
 
+(defn- recorded-level [conn]
+  (when (relation-exists? conn "skilj_schema_compatibility")
+    (db/query-one conn ["SELECT level, min_compatible_level, upgraded_by
+                         FROM skilj_schema_compatibility WHERE id = 1"])))
+
+(defn- compatibility-refusal
+  "skilj's `compatibility_refusal`: the schema_too_new a database a newer
+  skilj declared this level too old for gets, or nil."
+  [recorded unknown-versions]
+  (let [too-new (fn [min-level upgraded-by]
+                  (ex-info (errors/message "schema_too_new" {"upgraded_by" upgraded-by
+                                                             "min_compatible_level" min-level
+                                                             "level" schema-level})
+                           {:skilj/error :schema-too-new :recorded recorded :unknown unknown-versions}))]
+    (cond
+      recorded (when (> (:min_compatible_level recorded) schema-level)
+                 (too-new (:min_compatible_level recorded) (:upgraded_by recorded)))
+      (seq unknown-versions) (too-new Long/MAX_VALUE
+                                      (str "a release that applied migration " (first unknown-versions)
+                                           " and recorded no compatibility level")))))
+
+(defn- applied-migrations [conn]
+  (when (relation-exists? conn "_sqlx_migrations")
+    (db/query conn ["SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version"])))
+
 (defn- check-compatibility!
   "Refuses a database a newer skilj declared this level too old for, as skilj
   itself does (`schema_too_new`)."
   [conn known-versions]
-  (let [recorded (when (relation-exists? conn "skilj_schema_compatibility")
-                   (db/query-one conn ["SELECT level, min_compatible_level, upgraded_by
-                                        FROM skilj_schema_compatibility WHERE id = 1"]))
-        unknown (when (relation-exists? conn "_sqlx_migrations")
-                  (->> (db/query conn ["SELECT version FROM _sqlx_migrations ORDER BY version"])
-                       (map :version)
-                       (remove (set known-versions))))]
-    (cond
-      (and recorded (> (:min_compatible_level recorded) schema-level))
-      (throw (ex-info (str "the database was upgraded by " (:upgraded_by recorded)
-                           ", which requires schema level " (:min_compatible_level recorded)
-                           "; this release is at level " schema-level)
-                      {:skilj/error :schema-too-new :recorded recorded}))
+  (when-let [e (compatibility-refusal (recorded-level conn)
+                                      (remove (set known-versions) (map :version (applied-migrations conn))))]
+    (throw e)))
 
-      (and (nil? recorded) (seq unknown))
-      (throw (ex-info (str "the database has migration " (first unknown)
-                           " this release doesn't know, and no compatibility level")
-                      {:skilj/error :schema-too-new :unknown unknown})))))
+(defn inspect
+  "What `migrate!` and `record-schema-level!` would do to the database, found
+  reading only - the global half of skilj's preflight (§249): `{:refusals
+  [{:code :detail}] :pending [{:version :description}] :level-recorded?
+  :min-level-recorded?}`, the refusals with skilj's preflight codes
+  (`migration_failed`, `migration_checksum_mismatch`, `schema_too_new`)."
+  [ds]
+  (with-open [^Connection conn (jdbc/get-connection ds)]
+    (let [all (migrations)
+          applied (applied-migrations conn)
+          by-version (into {} (map (juxt :version identity)) applied)
+          recorded (recorded-level conn)
+          too-new (compatibility-refusal recorded (remove (set (map :version all)) (map :version applied)))]
+      {:refusals (vec (concat
+                       (for [{:keys [version success]} applied :when (not success)]
+                         {:code "migration_failed"
+                          :detail (str "global migration " version " is recorded as failed; inspect it before rerunning")})
+                       (for [{:keys [version checksum]} all
+                             :let [done (by-version version)]
+                             :when (and done (:success done)
+                                        (not (java.util.Arrays/equals ^bytes checksum ^bytes (:checksum done))))]
+                         {:code "migration_checksum_mismatch"
+                          :detail (str "global migration " version " differs from the one that was applied")})
+                       (when too-new [{:code "schema_too_new" :detail (ex-message too-new)}])))
+       :pending (vec (for [{:keys [version description]} all :when (not (by-version version))]
+                       {:version version :description description}))
+       :level-recorded? (boolean (and recorded (>= (:level recorded) schema-level)))
+       :min-level-recorded? (boolean (or (nil? recorded) (>= (:min_compatible_level recorded) schema-level)))})))
 
 (defn- apply-migration! [^Connection conn {:keys [version description sql checksum]}]
   (let [started (System/nanoTime)]

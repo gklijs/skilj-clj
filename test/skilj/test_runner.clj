@@ -24,7 +24,8 @@
     skilj.upcast-test
     skilj.master-keys-test
     skilj.vault-test
-    skilj.s3-test])
+    skilj.s3-test
+    skilj.doctor-test])
 
 (defn run [& _]
   (apply require test-namespaces)

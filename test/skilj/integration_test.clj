@@ -154,18 +154,21 @@
 
 (def ^:private open-schema "{\"type\":\"object\"}")
 
+(def ^:private course-schema
+  "{\"type\":\"object\",\"properties\":{\"course_id\":{\"type\":\"string\"},\"student_id\":{\"type\":\"string\"},\"capacity\":{\"type\":\"integer\"}}}")
+
 (def courses
-  {:event-types [{:name "CourseOpened" :schema open-schema :tag-mappings [{:key "course" :field "course_id"}]}
-                 {:name "StudentEnrolled" :schema open-schema
+  {:event-types [{:name "CourseOpened" :schema course-schema :tag-mappings [{:key "course" :field "course_id"}]}
+                 {:name "StudentEnrolled" :schema course-schema
                   :tag-mappings [{:key "student" :field "student_id"} {:key "course" :field "course_id"}]}]
-   :command-types [{:name "OpenCourse" :schema open-schema :tag-mappings [{:key "course" :field "course_id"}]
+   :command-types [{:name "OpenCourse" :schema course-schema :tag-mappings [{:key "course" :field "course_id"}]
                     :consistency-query [{:event-types ["CourseOpened"]
                                          :tag-mappings [{:key "course" :field "course_id"}] :latest 1}]
                     :decide (fn [{:keys [course_id capacity]} events _]
                               (if (seq events)
                                 (skilj/reject "course_exists" "already open")
                                 (skilj/accept (skilj/event "CourseOpened" {:course_id course_id :capacity capacity}))))}
-                   {:name "Enroll" :schema open-schema
+                   {:name "Enroll" :schema course-schema
                     :tag-mappings [{:key "student" :field "student_id"} {:key "course" :field "course_id"}]
                     :decide (fn [{:keys [course_id student_id]} events _]
                               (let [capacity (some #(when (= "CourseOpened" (:event-type %)) (-> % :payload :capacity)) events)
@@ -176,7 +179,7 @@
                                   (>= enrolled capacity) (skilj/reject "course_full" "full")
                                   :else (skilj/accept (skilj/event "StudentEnrolled"
                                                                    {:course_id course_id :student_id student_id})))))}
-                   {:name "Note" :schema open-schema :tag-mappings [{:key "course" :field "course_id"}]
+                   {:name "Note" :schema course-schema :tag-mappings [{:key "course" :field "course_id"}]
                     :consistency-query [(skilj/nothing)]
                     :decide (fn [_ events _] (if (seq events) (skilj/reject "saw_events" "") (skilj/accept)))}]
    :projections [{:name "Enrollments" :sync false :schema open-schema
@@ -868,7 +871,7 @@
 
 (deftest a-schedule-must-be-complete-and-valid
   (when-db
-    (is (= :invalid-registration
+    (is (= :missing-schedule-or-policy
            (error-of #(start {"clock" (update-in (clock :skip) [:event-types 0] dissoc :missed-occurrence-policy)}))))
     (is (= :invalid-registration
            (error-of #(start {"clock" (update-in (clock :skip) [:event-types 0] dissoc :scheduled-payload)}))))
@@ -1448,6 +1451,98 @@
 (defn- key-file [] (str (java.nio.file.Files/createTempDirectory "skilj-keys" (make-array java.nio.file.attribute.FileAttribute 0))
                         "/master.json"))
 
+;; --- what startup keeps -----------------------------------------------------------
+
+(def ^:private customer-schema
+  (json/write-str {"type" "object"
+                   "properties" {"customer_id" {"type" "string"} "email" {"type" "string"}
+                                 "note" {"type" "string"} "company" {"type" "string"}}
+                   "required" ["customer_id"]}))
+
+(defn- customers
+  "v1 of a customers context, or with `protected?` v2, which adds a sensitive
+  field, a private field and an owner tag key to both types."
+  [protected?]
+  (let [protect #(cond-> %
+                   protected? (assoc :sensitive-fields [{:field "email" :subject-key "customer" :subject-field "customer_id"}]
+                                     :private-fields [{:field "note" :kind :own}]
+                                     :owner-tag-key "company"))
+        mappings [{:key "customer" :field "customer_id"} {:key "company" :field "company"}]]
+    {:event-types [(protect {:name "Signed" :schema customer-schema :tag-mappings mappings})]
+     :command-types [(protect {:name "Sign" :schema customer-schema :tag-mappings mappings
+                               :decide (fn [p _ _] (skilj/accept (skilj/event "Signed" p)))})]}))
+
+(deftest an-older-version-never-removes-a-newer-versions-protections
+  (when-db
+    (let [provider (skilj.encryption/key-file-provider (key-file))
+          protections #(first (q % (str "SELECT sensitive_fields::text AS s, private_fields::text AS p, owner_tag_key"
+                                        " FROM bc_crm." %2 " WHERE name = ?") %3))]
+      (skilj/stop! (start {"crm" (customers true)} :background? false :key-provider provider))
+      (let [b (start {"crm" (customers false)} :background? false :key-provider provider)]
+        (try
+          (doseq [[table name] [["event_types" "Signed"] ["command_types" "Sign"]]]
+            (let [row (protections b table name)]
+              (is (= [{"field" "email" "subject_key" "customer" "subject_field" "customer_id"}] (json/read-str (:s row)))
+                  (str table ": the sensitive field is kept"))
+              (is (= [{"field" "note" "kind" "own" "capability" nil "addressee_field" nil}] (json/read-str (:p row)))
+                  (str table ": the private field is kept"))
+              (is (= "company" (:owner_tag_key row)) (str table ": the owner tag key is kept"))))
+          (testing "and the older instance's writes keep honouring them"
+            (skilj/submit! b "crm" "Sign" {:customer_id "c1" :email "ada@example.com" :note "vip" :company "acme"})
+            (let [[ev] (q b "SELECT payload FROM bc_crm.events")]
+              (is (not (str/includes? (str (:payload ev)) "ada@example.com")) "the email is stored encrypted")))
+          (finally (skilj/stop! b))))
+      (testing "a path declared differently is a change, registered as declared"
+        (let [changed (assoc-in (customers true) [:event-types 0 :sensitive-fields]
+                                [{:field "email" :subject-key "company" :subject-field "company"}])
+              c (start {"crm" changed} :background? false :key-provider provider)]
+          (try
+            (is (= [{"field" "email" "subject_key" "company" "subject_field" "company"}]
+                   (json/read-str (:s (protections c "event_types" "Signed")))))
+            (finally (skilj/stop! c))))))))
+
+(deftest startup-registers-into-an-active-context-only
+  (when-db
+    (testing "a projection consuming an event type nothing registers is skipped, as skilj skips it"
+      (let [app (start {"wallet" (with-projections [(activity (state-schema "count") #{"Haunted"} :name "Ghost")])}
+                       :background? false)]
+        (try
+          (is (empty? (q app "SELECT 1 FROM bc_wallet.projections WHERE name = 'Ghost'")))
+          (is (seq (q app "SELECT 1 FROM bc_wallet.projections WHERE name = 'Balance'")) "the others are registered")
+          (db/execute! (:ds app) ["UPDATE bounded_contexts SET status = 'archived' WHERE name = 'wallet'"])
+          (finally (skilj/stop! app)))))
+    (testing "an archived bounded context refuses the start, unchanged declarations too"
+      (is (= :bounded-context-archived (error-of #(start {"wallet" wallet/context} :background? false)))))))
+
+(deftest an-approval-policy-declared-in-code
+  (when-db
+    (let [policy-of #(first (q % "SELECT approver_role, deadline_seconds, allow_self_approval
+                                  FROM bc_wallet.command_approval_policies WHERE command_type_name = 'Deposit'"))
+          requiring (fn [& {:as policy}]
+                      (update wallet/context :command-types
+                              (fn [cts] (mapv #(if (= "Deposit" (:name %)) (merge % policy) %) cts))))
+          a (start {"wallet" (requiring :requires-approval true :approval-role "treasurer"
+                                        :approval-deadline-seconds 3600)}
+                   :background? false)]
+      (try
+        (is (= {:approver_role "treasurer" :deadline_seconds 3600 :allow_self_approval false} (policy-of a))
+            "stored as skilj stores it")
+        (is (= :pending-approval (:outcome (skilj/submit! a "wallet" "Deposit" {:wallet_id "w1" :amount 10}))))
+        (finally (skilj/stop! a)))
+      (let [b (start {"wallet" (requiring :requires-approval true :approval-allows-self-approval true)}
+                     :background? false)]
+        (try
+          (is (= {:approver_role nil :deadline_seconds nil :allow_self_approval true} (policy-of b))
+              "a changed declaration updates the policy")
+          (finally (skilj/stop! b))))
+      (let [c (start {"wallet" wallet/context} :background? false)]
+        (try
+          (is (some? (policy-of c)) "a deploy that stops declaring it doesn't remove it")
+          (finally (skilj/stop! c))))
+      (is (= :invalid-approval-policy
+             (error-of #(start {"wallet" (requiring :requires-approval true :approval-deadline-seconds 0)}
+                               :background? false)))))))
+
 (deftest sensitive-fields-are-encrypted-as-skilj-encrypts-them
   (when-db
     (let [path (key-file)
@@ -1563,7 +1658,7 @@
              (error-of #(start {"clinic" (with-fields [{:field "nope" :subject-key "patient" :subject-field "patient_id"}])}))))
       (is (= :invalid-sensitive-field
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "nope"}])}))))
-      (is (= :reserved-subject-key
+      (is (= :subject-key-reserved
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "secret" :subject-field "patient_id"}])}))))
       (is (= :sensitive-field-tag-overlap
              (error-of #(start {"clinic" (with-fields [{:field "name" :subject-key "patient" :subject-field "patient_id"}]
@@ -1813,7 +1908,7 @@
      :event-types [{:name "CustomerRegistered" :schema schema :tag-mappings mappings}]
      :command-types [{:name "Register" :schema schema :tag-mappings mappings
                       :consistency-query [{:event-types ["CustomerRegistered"]
-                                           :tag-mappings [{:key "email" :field "email" :blind true}]}]
+                                           :tag-mappings [{:key "email" :field "email" :blind (not plain-email)}]}]
                       :decide (fn [p matching _]
                                 (if (seq matching)
                                   (skilj/reject "email_taken" "that address is in use")

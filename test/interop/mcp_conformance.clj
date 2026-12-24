@@ -194,6 +194,8 @@
       ["tools/call without params" [(rpc 1 "tools/call")]]
       ["tools/call with a name that isn't a string" [(rpc 1 "tools/call" {"name" 5})]]
       ["an unknown tool" [(call "reconcile" {})]]
+      ["reconciliation state" [(call "reconciliation_state" {})]]
+      ["reconciliation state, with arguments it ignores" [(call "reconciliation_state" {"bounded_context" "banking"})]]
       ["arguments that aren't an object" [(rpc 1 "tools/call" {"name" "list_bounded_contexts" "arguments" [1]})]]
       ["null arguments" [(rpc 1 "tools/call" {"name" "list_bounded_contexts" "arguments" nil})]]
       ;; The test database's password is "postgres": eight bytes, so it is
@@ -328,8 +330,14 @@
       out)))
 
 (def ^:private config
-  "What skilj-clj's server is given: the Rust demo's two bounded contexts."
-  (delay {:contexts {"banking" banking/context "courses" (courses/context (constantly nil))}}))
+  "What skilj-clj's server is given: the Rust demo's two bounded contexts,
+  with the schemas the demo stored (set by -main)."
+  (atom nil))
+
+(defn- demo-config [url]
+  (let [ds (db/datasource url)]
+    (try {:contexts {"banking" banking/context "courses" (courses/context (courses/stored-schemas ds "courses"))}}
+         (finally (db/close-datasource ds)))))
 
 (defn- clojure! [url ^bytes input]
   (let [out (ByteArrayOutputStream.)
@@ -337,24 +345,34 @@
     (mcp/run [] @config {:env {"DATABASE_URL" url} :in (ByteArrayInputStream. input) :out out :err err})
     (String. (.toByteArray out) StandardCharsets/UTF_8)))
 
-(def ^:private reconciliation-tool
-  "What only skilj lists: its doctor's tool."
-  #",?\{\"description\":\"Previews what startup would do(?:[^\"\\]|\\.)*\",\"inputSchema\":\{\"properties\":\{\},\"type\":\"object\"\},\"name\":\"reconciliation_state\"\}")
-
 (defn- mask
-  "What differs on purpose: the version, the instructions and the tool only
-  skilj has, and the hint skilj-clj gives for a type the database lacks."
+  "What differs on purpose: the version."
   [text]
-  (-> text
-      (str/replace #"(\"serverInfo\":\{\"name\":\"skilj\",\"version\":)\"[^\"]*\"" "$1\"<v>\"")
-      (str/replace #"\"instructions\":\"(?:[^\"\\]|\\.)*\"" "\"instructions\":\"<instructions>\"")
-      (str/replace reconciliation-tool "")
-      (str/replace ", reconciliation_state" "")
-      (str/replace #"a type this application (?:registers|declares) but the database doesn't have [^\"\\]*" "<hint>")))
+  (str/replace text #"(\"serverInfo\":\{\"name\":\"skilj\",\"version\":)\"[^\"]*\"" "$1\"<v>\""))
+
+(defn- change-stored-types!
+  "Makes what the demo stores disagree with what it declares, so neither is
+  an evolution of the other: MoneyDeposited stored with its amount a
+  string, and OpenCourse with its course tag under another key."
+  [url]
+  (let [ds (db/datasource url)]
+    (try
+      (db/execute! ds ["UPDATE bc_banking.event_types SET schema = jsonb_set(schema::jsonb, '{properties,amount,type}',
+                        '\"string\"')::text WHERE name = 'MoneyDeposited'"])
+      (db/execute! ds ["UPDATE bc_courses.command_types SET tag_mappings = (SELECT jsonb_agg(CASE WHEN m->>'key' = 'course'
+                        THEN jsonb_set(m, '{key}', '\"kurs\"') ELSE m END) FROM jsonb_array_elements(tag_mappings) m)
+                        WHERE name = 'OpenCourse'"])
+      (finally (db/close-datasource ds)))))
+
+(def ^:private after-the-change
+  "Compared once the stored types disagree with the declarations."
+  [["reconciliation state, the stored types changed" [(call "reconciliation_state" {})]]])
 
 (defn -main [url binary]
+  (reset! config (demo-config url))
   (setup! url)
-  (let [results (for [[n lines] (cases)
+  (let [results (for [[n lines] (concat (cases) [[::change nil]] after-the-change)
+                      :when (or (not= ::change n) (do (change-stored-types! url) false))
                       :let [input (input-bytes lines)
                             rust (rust! binary url input)
                             clojure (clojure! url input)]]

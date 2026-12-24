@@ -14,11 +14,11 @@
     response {:status 200 :headers {\"content-type\" \"application/json\"} :body \"{..}\"}
 
   Header names are matched case-insensitively."
-  (:require [clojure.java.io :as io]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [clojure.tools.logging :as log]
             [skilj.adapters :as adapters]
             [skilj.agent :as agent]
+            [skilj.errors :as errors]
             [skilj.json :as json]
             [skilj.rest.body :as body]
             [skilj.timestamp :as ts]
@@ -27,36 +27,19 @@
 
 ;; --- errors ------------------------------------------------------------------
 
-(defn- tsv-resource [name]
-  (->> (slurp (io/resource name) :encoding "UTF-8")
-       str/split-lines
-       (remove #(or (str/blank? %) (str/starts-with? % "#")))
-       (map #(str/split % #"\t" -1))))
-
-(def ^:private messages
-  "skilj's message template per error code."
-  (delay (into {} (map (fn [[code msg]] [code msg])) (tsv-resource "skilj/error_messages.tsv"))))
-
 (def guidance
-  "skilj's hint and guide per error code (a delay)."
-  (delay (into {} (map (fn [[code hint guide]] [code {:hint hint :guide guide}]))
-               (tsv-resource "skilj/error_guidance.tsv"))))
+  "skilj's hint and guide per error code (a delay); see skilj.errors."
+  errors/guidance)
+
+(def message-for
+  "skilj's message for `code`, its placeholders filled from `args`; see
+  skilj.errors."
+  errors/message-for)
 
 (defn- debug-str
   "A string as Rust's `{:?}` shows it."
   [s]
   (json/write-ordered (str s)))
-
-(defn message-for
-  "skilj's message for `code`, its placeholders filled from `args`."
-  [code args]
-  (when-let [template (@messages code)]
-    (str/replace template #"\{([A-Za-z0-9_]*)(:\?)?\}"
-                 (fn [[_ k debug?]]
-                   (let [v (get args k (get args (keyword k)))]
-                     (cond (nil? v) (str "{" k "}")
-                           debug? (debug-str v)
-                           :else (str v)))))))
 
 (defn- error-response
   "skilj's error body for `code`, with its hint and guide when skilj has

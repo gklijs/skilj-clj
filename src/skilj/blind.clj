@@ -243,48 +243,80 @@
 
 (defn- refusal [code message] (error code message {}))
 
-(defn check-config!
+(defn config-refusals
   "skilj's startup refusals of the blind tag declarations of `contexts`
-  (`config_refusals`'s `validate_blind_tags`): a key is needed, a subject tag
-  may not be blind itself, and each type maps a declared key blind, an
-  undeclared one plainly, and the subject tag of one erased with its subject
-  plainly too."
-  [contexts has-key? previous-keys?]
+  (`config_refusals`'s `validate_blind_tags`), every one in skilj's order: a
+  key is needed; each type maps a declared key blind, an undeclared one
+  plainly, and the subject tag of one erased with its subject plainly too;
+  and a subject tag may not be blind itself, nor a snapshot keyed by a tag
+  erased with its subject. Each is `{:code :message :bounded-context :kind
+  :name :fields}`. The previous keys without a current one are refused by
+  `previous-keys-refusal`, earlier in skilj's order."
+  [contexts has-key?]
+  (let [refuse (fn [code message & {:as place}] (merge {:code code :message message :fields []} place))]
+    (concat
+     (when (and (not has-key?) (some (comp seq :blind-tags) (vals contexts)))
+       [(refuse :blind-index-key-missing
+                "a BlindTag is declared, but no blind_index_key is configured (:blind-index-key)")])
+     (for [[bc {:keys [blind-tags]}] (sort-by key contexts)
+           {:keys [tag-key normalize normalizer-version]} blind-tags
+           :when (not (and (string? tag-key) (fn? normalize) (integer? normalizer-version)))]
+       (refuse :invalid-config (str "blind tag " tag-key " in bounded context " bc
+                                    " needs :tag-key, :normalize (a function) and :normalizer-version")
+               :bounded-context bc :kind "blind_tag" :name tag-key))
+     (for [[bc {:keys [blind-tags event-types command-types]}] (sort-by key contexts)
+           :let [declared (into {} (map (juxt :tag-key identity)) blind-tags)]
+           [kind {:keys [name tag-mappings]}] (sort-by (fn [[kind t]] [(:name t) kind])
+                                                       (concat (map #(vector "event_type" %) event-types)
+                                                               (map #(vector "command_type" %) command-types)))
+           {:keys [key blind]} tag-mappings
+           :let [d (get declared key)
+                 why #(str "type " name " in bounded context " bc ": " %)
+                 at {:bounded-context bc :kind kind :name name :fields [key]}
+                 r (cond
+                     (and blind (nil? d))
+                     (refuse :blind-tag-not-declared (why (str "tag key " key " is mapped blind, but no BlindTag declares it")))
+                     (and (not blind) d)
+                     (refuse :blind-tag-mismatch (why (str "tag key " key " is a BlindTag; map it with :blind true")))
+                     (and blind (map? (:erasure d))
+                          (not (some #(and (= (:key %) (:subject-tag (:erasure d))) (not (:blind %))) tag-mappings)))
+                     (refuse :blind-subject-tag-missing
+                             (why (str "tag key " key " is erased with its subject, so the type must also map "
+                                       "its subject_tag " (:subject-tag (:erasure d)) " plainly"))))]
+           :when r]
+       (merge r at))
+     (for [[bc {:keys [blind-tags snapshots]}] (sort-by key contexts)
+           :let [declared (into #{} (map :tag-key) blind-tags)]
+           {:keys [tag-key erasure]} (sort-by :tag-key blind-tags)
+           :when (map? erasure)
+           r (concat
+              (when (contains? declared (:subject-tag erasure))
+                [(refuse :blind-subject-tag-is-blind
+                         (str "blind tag " tag-key " in bounded context " bc ": its subject_tag "
+                              (:subject-tag erasure) " is itself blind")
+                         :bounded-context bc :kind "blind_tag" :name tag-key)])
+              (for [s (sort (keep #(when (= tag-key (:tag-key %)) (:name %)) snapshots))]
+                (refuse :blind-snapshot-conflict
+                        (str "snapshot " s " in bounded context " bc " is keyed by blind tag " tag-key
+                             ", which is erased with its subject: the snapshot's rows would keep the hash")
+                        :bounded-context bc :kind "snapshot" :name s)))]
+       r))))
+
+(defn previous-keys-refusal
+  "skilj's refusal of previous blind-index keys without a current one to
+  rotate to, or nil."
+  [has-key? previous-keys?]
   (when (and previous-keys? (not has-key?))
-    (throw (refusal :blind-index-key-missing
-                    "previous_blind_index_keys is configured without a blind_index_key to rotate to")))
-  (when (and (not has-key?) (some (comp seq :blind-tags) (vals contexts)))
-    (throw (refusal :blind-index-key-missing
-                    "a BlindTag is declared, but no blind_index_key is configured (:blind-index-key)")))
-  (doseq [[bc {:keys [blind-tags event-types command-types]}] (sort-by key contexts)
-          :let [declared (into {} (map (juxt :tag-key identity)) blind-tags)]]
-    (doseq [{:keys [tag-key normalize normalizer-version]} blind-tags]
-      (when-not (and (string? tag-key) (fn? normalize) (integer? normalizer-version))
-        (throw (refusal :invalid-config
-                        (str "blind tag " tag-key " in bounded context " bc
-                             " needs :tag-key, :normalize (a function) and :normalizer-version")))))
-    (doseq [[kind types] [["event_type" event-types] ["command_type" command-types]]
-            {:keys [name tag-mappings]} (sort-by :name types)
-            {:keys [key blind]} tag-mappings
-            :let [d (get declared key)
-                  why #(str "type " name " in bounded context " bc ": " %)]]
-      (cond
-        (and blind (nil? d))
-        (throw (refusal :blind-tag-not-declared
-                        (why (str "tag key " key " is mapped blind, but no BlindTag declares it"))))
-        (and (not blind) d)
-        (throw (refusal :blind-tag-mismatch
-                        (why (str "tag key " key " is a BlindTag; map it with :blind true"))))
-        (and blind (map? (:erasure d))
-             (not (some #(and (= (:key %) (:subject-tag (:erasure d))) (not (:blind %))) tag-mappings)))
-        (throw (refusal :blind-subject-tag-missing
-                        (why (str "tag key " key " is erased with its subject, so the type must also map "
-                                  "its subject_tag " (:subject-tag (:erasure d)) " plainly"))))))
-    (doseq [{:keys [tag-key erasure]} (sort-by :tag-key blind-tags)
-            :when (and (map? erasure) (contains? declared (:subject-tag erasure)))]
-      (throw (refusal :blind-subject-tag-is-blind
-                      (str "blind tag " tag-key " in bounded context " bc ": its subject_tag "
-                           (:subject-tag erasure) " is itself blind"))))))
+    {:code :blind-index-key-missing :fields []
+     :message "previous_blind_index_keys is configured without a blind_index_key to rotate to"}))
+
+(defn check-config!
+  "Throws the first of skilj's startup refusals of the blind tag declarations
+  of `contexts` (see `config-refusals`)."
+  [contexts has-key? previous-keys?]
+  (when-let [{:keys [code message]} (or (previous-keys-refusal has-key? previous-keys?)
+                                        (first (config-refusals contexts has-key?)))]
+    (throw (refusal code message))))
 
 ;; --- what's stored ----------------------------------------------------------
 

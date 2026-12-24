@@ -19,6 +19,19 @@ listed here as a gap.
 - Schema evolution on re-registration: `schema_is_backwards_compatible` and additive-only
   tag mapping keys, a type's `schema_version` counting its schema changes, and keeping a
   newer stored registration when the instance's own declaration is older.
+- `ReconcileEventTypeAtStartup` and `ReconcileCommandTypeAtStartup` in full: a stored
+  sensitive or private field the declaration has nothing for at that path, and a stored owner
+  tag key it doesn't name, kept (the merged protections, docs/architecture.md §102); the merged
+  declaration checked as skilj's registration checks it, refused with the first problem in
+  skilj's code and message; `RegistrationKeptNewer` for a newer application version or a
+  stored shape that is an evolution of the declared one (§101); and an archived bounded
+  context refusing the start (`bounded_context_archived`). A projection consuming an event type
+  nothing registers is skipped, as skilj skips it.
+- A `CommandApprovalPolicy` declared in code (`:requires-approval`, `:approval-role`,
+  `:approval-deadline-seconds`, `:approval-allows-self-approval`, skilj's
+  `CommandType::requires_approval` and the rest): set at every start that registers the type,
+  refused out of range (`invalid_approval_policy`), and never removed by a deploy that stops
+  declaring it.
 - `RegisterProjection`'s three outcomes, created, trivially reconciled and rebuild staged,
   and `RebuildProjection`, `DiscardProjectionRebuild`, the rebuild's catch-up and its
   promotion, including the paused live fold and `LIVE_FOLD_COMPATIBLE`
@@ -274,12 +287,26 @@ listed here as a gap.
   outside the spec): `skilj.mcp/run` serves an application's own declarations over stdio, with
   `list_bounded_contexts`, `describe_bounded_context`, `read_events`, `command_history` (the
   declared consistency query, snapshot items and blind tags, a blind tag derived only as stored,
-  checked with startup's reading check on every call) and `replay_command` (`DryRunCommand`,
+  checked with startup's reading check on every call), `replay_command` (`DryRunCommand`,
   refused for a sensitive command type or history, and for a blind tag it can't derive; an
-  accepted decision whose events would be encrypted shows none). Every connection read only,
-  every payload redacted as skilj redacts it, the database password scrubbed from everything
-  sent, and `mcp agent-tools`. Checked case by case, byte for byte, against the Rust demo's
-  `mcp` binary on one database (`scripts/mcp-conformance.sh`).
+  accepted decision whose events would be encrypted shows none) and `reconciliation_state` (the
+  doctor's errors and warnings, and its preflight's verdict). Every connection read only, every
+  payload redacted as skilj redacts it, the database password scrubbed from everything sent,
+  and `mcp agent-tools`. Checked case by case, byte for byte, against the Rust demo's `mcp`
+  binary on one database (`scripts/mcp-conformance.sh`), `reconciliation_state` before and
+  after the stored types are changed to disagree with the declarations.
+- The doctor (skilj's `SkiljBuilder::doctor`, docs/architecture.md §259, outside the spec):
+  `skilj.doctor/doctor` and the `run` front end, never writing. Without a database, every
+  refusal `start!` makes of the config (collected, `start!` throwing the first, as skilj's
+  `refusals()`), every problem of every declaration (`registration_checks`'
+  `event_type_declaration_problems` and the rest, field by field, in skilj's order), approval
+  deadlines, and the warnings (`command_reads_nothing`, `command_tag_unmatched`,
+  `encryption_master_key_not_configured`). With one, each declared type through startup's
+  decision against the stored one (§101, §102, §104, archived contexts, every
+  incompatibility named), projections (`skipped_no_access` for an event type nothing
+  registers, §103), the stored blind tags and data keys with the reading halves of startup's
+  checks, and the preflight. skilj's findings, codes, messages, hints and guides, as text and
+  as JSON laid out as skilj's.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -319,11 +346,19 @@ listed here as a gap.
   `:credentials` function and doesn't send those settings.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
-- The debugging MCP server has five of skilj's six tools: `reconciliation_state` previews
-  startup with skilj's doctor (§259) and upgrade preflight (§249), which skilj-clj doesn't
-  have. Its instructions don't name that tool, and the hint for a command type the database
-  lacks says to start the application, where skilj's says to see `reconciliation_state`.
-  There is no `--local`, since skilj-clj has no local mode, and an exception thrown by the
-  application's code answers `<tool> threw <exception>` where skilj answers a caught panic.
+- The debugging MCP server has no `--local`, since skilj-clj has no local mode, and an
+  exception thrown by the application's code answers `<tool> threw <exception>` where skilj
+  answers a caught panic.
+- The doctor checks no grant: skilj-clj registers as the system, with no reconciliation role,
+  so nothing is `skipped_no_access` for want of one, and skilj's notes on grants not checked
+  aren't given. Its preflight is skilj-clj's own: the global migrations and schema level
+  `start!` applies (`migration_failed`, `migration_checksum_mismatch`, `schema_too_new`) and the
+  declared bounded contexts it refuses as outdated (`outdated_bounded_context`), with skilj's
+  verdicts and summary wording, but not skilj's inventory of its own upgrade steps (§249); the
+  report's `preflight` is `{verdict, refusals, summary}` where skilj's is its full
+  `PreflightReport`. There is no `--local`, no `configure` step to fail
+  (`configuration_failed`), and no `invalid_pool_size`. Two different declarations under one
+  name are `duplicate_registration` for the doctor and refused by `start!`, where skilj's
+  builder keeps the last.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
   answers it with an "invalid item for enum" error (a bug in skilj).
