@@ -12,6 +12,7 @@
             [skilj.graphql.federation]
             [skilj.ids :as ids]
             [skilj.json :as json]
+            [skilj.registry :as registry]
             [interop.graphql-ws :as ws]
             [wallet.core :as wallet])
   (:import (com.sun.net.httpserver HttpHandler HttpServer)
@@ -537,3 +538,67 @@
             (is (= "encryption_master_key_not_configured"
                    (get-in (ask h "trusted" "Profile" "p2") ["errors" 0 "extensions" "code"])))
             (is (nil? (get (ask h "plain" "Profile" "p2") "errors")))))))))
+
+(deftest projections-behind-a-declared-capability
+  (with-app [app h {:contexts {"wallet" wallet/context "clinic" clinic}
+                    :key-provider (skilj.encryption/in-memory-provider)}]
+    (let [declare! (fn [f]
+                     (registry/register-context! (:ds app) "clinic" (update-in clinic [:projections 1] f) nil))
+          requiring (fn [capability] #(assoc % :requires-capability capability))
+          row (fn [] (first (q app "SELECT requires_capability, schema_version FROM bc_clinic.projections WHERE name = 'Undeclared'")))
+          rebuilds (fn [] (skilj/projection-rebuilds app "clinic" "Undeclared"))
+          ;; An engine that doesn't declare the projection: only the stored row can gate it.
+          other (skilj/rest-handler (update-in app [:contexts "clinic" :projections]
+                                               (fn [ps] (remove #(= "Undeclared" (:name %)) ps))))
+          read-as (fn [h sub] (gql h sub "{ projection(boundedContext: \"clinic\", name: \"Undeclared\", key: \"p1\") { ... on clinic_Undeclared { email } } }"))
+          schema-of (fn [sub] (get-in (gql other sub "{ projectionSchema(boundedContext: \"clinic\", name: \"Undeclared\") { requiresCapability } }")
+                                      ["data" "projectionSchema"]))
+          required (fn [] (some #(when (= "clinic" (get % "boundedContext")) (get % "required"))
+                                (get-in (gql h "super" "{ capabilityOverview { boundedContext required } }") ["data" "capabilityOverview"])))
+          staff (get-in (gql h "super" "mutation { createRole(name: \"Staff\", superadmin: false, externalSubject: \"staff\") { id } }")
+                        ["data" "createRole" "id"])
+          outsider (get-in (gql h "super" "mutation { createRole(name: \"Out\", superadmin: false, externalSubject: \"out\") { id } }")
+                           ["data" "createRole" "id"])]
+      (doseq [id [staff outsider]]
+        (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" id "\", boundedContext: \"clinic\","
+                            " level: ADMIN, canReadSensitive: false) { level } }")))
+      (is (nil? (get (gql h "super" (str "mutation { grantCapability(roleId: \"" staff "\", boundedContext: \"clinic\","
+                                        " capability: \"staff\") { capabilities } }"))
+                     "errors")))
+      (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient "p1" :email "p1@example.com"}))))
+      (is (nil? (get (read-as other "out") "errors")) "open to begin with")
+      (testing "a declared capability is stored at once, without a rebuild"
+        (is (true? (declare! (requiring "staff"))))
+        (is (= {:requires_capability "staff" :schema_version 1} (row)))
+        (is (every? nil? (vals (rebuilds))))
+        (is (false? (declare! (requiring "staff"))) "an unchanged declaration writes nothing"))
+      (testing "and enforced by an engine that doesn't declare the projection"
+        (is (seq (get (read-as other "out") "errors")))
+        (is (nil? (schema-of "out")))
+        (is (nil? (get (read-as other "staff") "errors")))
+        (is (= {"requiresCapability" "staff"} (schema-of "staff")))
+        (is (= ["staff"] (required))))
+      (testing "a staged rebuild doesn't hold a change back, and its promotion keeps it"
+        (is (true? (declare! #(-> % (assoc :requires-capability "audit")
+                                  (assoc-in [:schema "properties" "extra"] {"type" "string"})))))
+        (is (= {:requires_capability "audit" :schema_version 1} (row)))
+        (is (some? (:pending (rebuilds))))
+        (skilj/rebuild-projection! app "clinic" "Undeclared")
+        (skilj/catch-up! app)
+        (is (= {:requires_capability "audit" :schema_version 2} (row))))
+      (testing "an invalid name is refused, and nothing changes"
+        (doseq [bad ["" "Staff" "a b" :staff (apply str (repeat 65 "a"))]]
+          (is (= :invalid-capability-name
+                 (try (declare! (requiring bad)) nil
+                      (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))
+              (pr-str bad)))
+        (is (= "audit" (:requires_capability (row)))))
+      (testing "dropping the declaration, with a trivial change, opens it again"
+        (is (true? (declare! #(assoc-in (assoc % :sync false) [:schema "properties" "extra"] {"type" "string"}))))
+        (is (= {:requires_capability nil :schema_version 2} (row)))
+        (is (= [] (required))))
+      (testing "a new projection is created with it"
+        (registry/register-context! (:ds app) "clinic"
+                                    {:projections [(assoc (first (:projections clinic)) :name "Fresh" :requires-capability "staff")]} nil)
+        (is (= [{:requires_capability "staff"}]
+               (q app "SELECT requires_capability FROM bc_clinic.projections WHERE name = 'Fresh'")))))))

@@ -310,6 +310,12 @@ An external event of such a type keeps `[redacted]` as its source message.
                   {:field "reply" :kind :addressed :addressee-field "to"}]}
 ```
 
+**Projections behind a capability.** With `:requires-capability "staff"` (skilj's
+`REQUIRES_CAPABILITY`), only a grant holding that capability reads the projection over
+GraphQL. For anyone else it doesn't exist: it isn't in their schema either. The declaration
+is stored when the projection is registered, replacing what was stored before, and a change
+to it needs no rebuild. In-process reads (`skilj/projection`) aren't checked.
+
 **Blind tags.** A tag can hold a keyed hash of a field rather than the field, so a
 consistency query can keep a value unique (an email address, a national id) without the
 value being stored, even when the field is sensitive. The hash is skilj's: HMAC-SHA256

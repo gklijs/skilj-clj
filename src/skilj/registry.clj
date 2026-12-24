@@ -345,25 +345,26 @@
                   {"rest_trigger_allowed" (boolean rest-trigger-allowed)} app-version))
 
 (defn- update-live-projection!
-  "Writes what a registration changes on the live row: always the owner tag
-  key and the application version, and with a `trivial` change
-  (`{:sync .. :consumes ..}`) the consumed types and sync flag."
-  [tx context name owner-tag-key app-version {:keys [sync consumes] :as trivial}]
+  "Writes what a registration changes on the live row: always who may read
+  (the owner tag key and the required capability) and the application
+  version, and with a `trivial` change (`{:sync .. :consumes ..}`) the
+  consumed types and sync flag."
+  [tx context {:keys [name owner-tag-key requires-capability]} app-version {:keys [sync consumes] :as trivial}]
   (let [s (db/schema-ident context)]
     (if trivial
-      (do (db/execute! tx [(str "UPDATE " s ".projections SET sync = ?, owner_tag_key = ?,"
+      (do (db/execute! tx [(str "UPDATE " s ".projections SET sync = ?, owner_tag_key = ?, requires_capability = ?,"
                                 " registered_by_version = COALESCE(?, registered_by_version)"
                                 " WHERE name = ?")
-                           sync owner-tag-key app-version name])
+                           sync owner-tag-key requires-capability app-version name])
           (db/execute! tx [(str "DELETE FROM " s ".projection_consumed_event_types"
                                 " WHERE projection_name = ?") name])
           (doseq [t (sort consumes)]
             (db/execute! tx [(str "INSERT INTO " s ".projection_consumed_event_types"
                                   " (projection_name, event_type_name) VALUES (?, ?)") name t])))
-      (db/execute! tx [(str "UPDATE " s ".projections SET owner_tag_key = ?,"
+      (db/execute! tx [(str "UPDATE " s ".projections SET owner_tag_key = ?, requires_capability = ?,"
                             " registered_by_version = COALESCE(?, registered_by_version)"
                             " WHERE name = ?")
-                       owner-tag-key app-version name]))))
+                       owner-tag-key requires-capability app-version name]))))
 
 (defn- has-events-of? [tx context types]
   (and (seq types)
@@ -386,10 +387,13 @@
     (`skilj.core/rebuild-projection!`) and promoted. A pending rebuild is
     restaged, a building one left alone.
 
+  Who may read (`:owner-tag-key`, `:requires-capability`) isn't part of what
+  a rebuild replays: a change to it applies to the live projection at once.
+
   The schema may only change backwards compatibly. One that is an older
   version of the stored schema is left alone, with a warning: a newer
   instance registered it. Returns true when it wrote anything."
-  [tx context {:keys [name schema sync consumes owner-tag-key project] :as p}
+  [tx context {:keys [name schema sync consumes owner-tag-key requires-capability project] :as p}
    app-version]
   (when-not (and (string? name) (fn? project) (seq consumes))
     (throw (ex-info "a projection needs a :name, a :project function and :consumes"
@@ -400,6 +404,11 @@
   (when-not (or (nil? (:subject-key p)) (string? (:subject-key p)))
     (throw (ex-info (str "projection " name "'s :subject-key must be a string")
                     {:skilj/error :invalid-registration :projection name})))
+  (when-not (or (nil? requires-capability)
+                (and (string? requires-capability) (fields/valid-capability-name? requires-capability)))
+    (throw (ex-info (str "projection " name "'s :requires-capability must be 1 to 64 lowercase ASCII letters,"
+                         " digits, _ or -")
+                    {:skilj/error :invalid-capability-name :projection name})))
   (when-not (schema/valid-schema? schema)
     (throw (ex-info (str "projection " name " has no valid JSON Schema")
                     {:skilj/error :invalid-schema :name name})))
@@ -416,9 +425,9 @@
     (cond
       (nil? row)
       (do (db/execute! tx [(str "INSERT INTO " s ".projections (name, schema, schema_version, sync,"
-                                " caught_up_to, owner_tag_key, registered_by_version)"
-                                " VALUES (?, ?, 1, ?, NULL, ?, ?)")
-                           name schema-text sync owner-tag-key app-version])
+                                " caught_up_to, owner_tag_key, requires_capability, registered_by_version)"
+                                " VALUES (?, ?, 1, ?, NULL, ?, ?, ?)")
+                           name schema-text sync owner-tag-key requires-capability app-version])
           (doseq [t (sort consumes)]
             (db/execute! tx [(str "INSERT INTO " s ".projection_consumed_event_types"
                                   " (projection_name, event_type_name) VALUES (?, ?)") name t]))
@@ -449,8 +458,9 @@
             rebuild? (or schema-changed
                          (has-events-of? tx context changed-types)
                          (and (not (:sync row)) sync))
-            owner-or-version-changed (or (not= owner-tag-key (:owner_tag_key row))
-                                         (and app-version (not= app-version (:registered_by_version row))))]
+            readers-or-version-changed (or (not= owner-tag-key (:owner_tag_key row))
+                                           (not= requires-capability (:requires_capability row))
+                                           (and app-version (not= app-version (:registered_by_version row))))]
         (if rebuild?
           (let [staged {:schema schema-text
                         :schema-version (cond-> (:schema_version row) schema-changed inc)
@@ -465,14 +475,14 @@
                               " Start it with skilj.core/rebuild-projection!.")
                          context name
                          (if (:live-fold-compatible p) "keeps folding" "pauses")))
-            (when owner-or-version-changed
-              (update-live-projection! tx context name owner-tag-key app-version nil))
-            (boolean (or restage? owner-or-version-changed)))
+            (when readers-or-version-changed
+              (update-live-projection! tx context p app-version nil))
+            (boolean (or restage? readers-or-version-changed)))
           (let [trivial? (or (not= sync (:sync row)) (not= consumes stored-consumes))]
-            (when (or trivial? owner-or-version-changed)
-              (update-live-projection! tx context name owner-tag-key app-version
+            (when (or trivial? readers-or-version-changed)
+              (update-live-projection! tx context p app-version
                                        (when trivial? {:sync sync :consumes consumes})))
-            (boolean (or trivial? owner-or-version-changed))))))))
+            (boolean (or trivial? readers-or-version-changed))))))))
 
 (defn register-context!
   "Registers everything a bounded context definition declares, in one

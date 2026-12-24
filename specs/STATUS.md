@@ -256,6 +256,10 @@ listed here as a gap.
   itself on the same bucket, each side reading what the other uploaded, plain, sealed for a
   subject and in parts, and an erasure ending both sides' reads
   (`scripts/encryption-interop.sh`).
+- A projection's required capability (`Projection.requires_capability`), declared in code
+  (`:requires-capability`): stored on registration, applied to the live projection at once
+  when it changes, also when a rebuild is staged, and refused when it isn't a valid name
+  (`invalid_capability_name`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -265,11 +269,6 @@ listed here as a gap.
 ## Not yet
 
 - MCP (`AgentToolCall`). In-process, events are read and subscribed to without access checks.
-- A projection's `:requires-capability`, declared in code, isn't stored when it is registered
-  (`projections.requires_capability`), where skilj stores it. This instance's own reads refuse
-  a grant without it, but its GraphQL schema still shows the type, `capabilityOverview`
-  doesn't list it, and an instance that doesn't declare the projection doesn't enforce it.
-  One registered over GraphQL is stored.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 
