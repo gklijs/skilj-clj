@@ -186,11 +186,16 @@
     (let [[status _ err] (run ["--verbose"] {})]
       (is (= 2 status))
       (is (str/starts-with? err "mcp: unknown argument --verbose\n\nusage: mcp")))
-    (is (= 2 (first (run ["--local"] {}))))
+    (let [missing (str (System/getProperty "java.io.tmpdir") "/skilj-mcp-no-local-data-" (random-uuid))
+          [status _ err] (run ["--local"] {} {"SKILJ_LOCAL_DATA_DIR" missing})]
+      (is (= 2 status))
+      (is (= (str "mcp: local mode's server isn't running on " missing "; start the application in local mode first"
+                  " (this server starts and stops nothing)\n")
+             err)))
     (is (= 2 (first (run ["agent-tools" "--local"] {}))))
     (let [[status _ err] (run [] {})]
       (is (= 2 status))
-      (is (str/starts-with? err "mcp: set DATABASE_URL")))
+      (is (str/starts-with? err "mcp: set DATABASE_URL, or pass --local to use local mode's running server\n")))
     (testing "agent-tools prints the marked command types' definitions, connecting to nothing"
       (let [[status out] (run ["agent-tools"] {:contexts contexts})]
         (is (= 0 status))

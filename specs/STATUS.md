@@ -334,6 +334,26 @@ listed here as a gap.
   (`scripts/encryption-interop.sh`): each side fetches what the other stored, granted, rotated
   and revoked, both list the same metadata, and skilj's change of a secret waits for the lock
   skilj-clj holds on it.
+- Local mode (skilj's `skilj::local`, docs/architecture.md §216, §224-§226, §259, §266, outside the
+  spec): `skilj.local/start!`, `start-existing!`, `shutdown!`, `running-database-url`,
+  `config-from-env` (`SKILJ_LOCAL_DATA_DIR`, `SKILJ_LOCAL_PORT`, `SKILJ_LOCAL_DATABASE`,
+  `SKILJ_LOCAL_CLEANUP`) and the file helpers, with skilj's errors and messages. The data
+  directory, `<data_dir>.pgpass` (256 random bits, owner-only, narrowed when found readable),
+  the turn on `<data_dir>.lock` and `<data_dir>.keys.json` are skilj's; the cluster is
+  initialized with postgresql_embedded's `initdb` arguments and started with its `pg_ctl`
+  ones, on 127.0.0.1 with fsync on. Releases are pinned per major (19.0.0, 18.6.0 for a data
+  directory created on 18, any other major refused), installed as postgresql_embedded installs
+  them: the release by its tag on GitHub, its archive checked against the `.sha256`, unpacked
+  beside the install and renamed into `~/.theseus/postgresql/<version>`; the UTC time zone is
+  checked by the build's layout. A start never stops a server it didn't start (`:in-use`, with
+  the stop command), takes its turn, cleans up only what it made, and `:cleanup` removes only
+  what the backend made; as root, the system's Postgres runs as the `postgres` user
+  (`SKILJ_LOCAL_PGBIN`, scram-sha-256 and peer, never trust, symbolic links refused). The
+  doctor's and the debugging MCP server's `--local`, and the wallet example's. Checked with
+  skilj's own local mode tests, ported (`test/skilj/local_test.clj`), against the Rust demo
+  server's `--local` and `mcp --local` on the same data directories, each creating, starting,
+  refusing and waiting for the other (`scripts/local-mode-interop.sh`), and as root in a
+  container, both sides (`scripts/local-mode-root.sh`).
 - skilj's message-broker bridges (skilj-kafka, skilj-amqp and skilj-nats, docs/architecture.md
   §165, outside the spec) need no port. They talk to skilj only over skilj-rest's routes, through
   skilj-bridge, and run against skilj-clj as they are. Checked with the bridges' own code against
@@ -383,9 +403,9 @@ listed here as a gap.
   `:credentials` function and doesn't send those settings.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
-- The debugging MCP server has no `--local`, since skilj-clj has no local mode, and an
-  exception thrown by the application's code answers `<tool> threw <exception>` where skilj
-  answers a caught panic.
+- In the debugging MCP server, an exception thrown by the application's code answers
+  `<tool> threw <exception>` where skilj answers a caught panic. Its `--local` with no server
+  running says to start the application in local mode first, where skilj's says `cargo run`.
 - The doctor checks no grant: skilj-clj registers as the system, with no reconciliation role,
   so nothing is `skipped_no_access` for want of one, and skilj's notes on grants not checked
   aren't given. Its preflight is skilj-clj's own: the global migrations and schema level
@@ -393,9 +413,26 @@ listed here as a gap.
   declared bounded contexts it refuses as outdated (`outdated_bounded_context`), with skilj's
   verdicts and summary wording, but not skilj's inventory of its own upgrade steps (§249); the
   report's `preflight` is `{verdict, refusals, summary}` where skilj's is its full
-  `PreflightReport`. There is no `--local`, no `configure` step to fail
-  (`configuration_failed`), and no `invalid_pool_size`. Two different declarations under one
+  `PreflightReport`. There is no `configure` step to fail (`configuration_failed`), and no
+  `invalid_pool_size`. Without `DATABASE_URL`, local mode's settings are checked only when the
+  config names no database either (or with `--local`, which checks local mode's data whatever
+  the config names). Two different declarations under one
   name are `duplicate_registration` for the doctor and refused by `start!`, where skilj's
   builder keeps the last.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
   answers it with an "invalid item for enum" error (a bug in skilj).
+- Local mode unpacks a PostgreSQL release with paths longer than 100 bytes in full, where
+  postgresql_archive 0.22 names each file from its tar header alone and cuts them short (69
+  files of the 19.0.0 build, Python modules and server headers among them). The server runs
+  from either install, and each runtime uses whichever is in `~/.theseus/postgresql`.
+- Local mode takes its turn on `<data_dir>.lock` with util-linux's (or BusyBox's) `flock`
+  command, a child process holding the lock, since JDK 17 can't call `flock(2)`, which skilj's
+  `File::lock` uses and Java's `fcntl` locks don't meet on Linux. Without the command on the
+  `PATH` it falls back to Java's lock, logging on Linux that skilj won't see it; on macOS
+  `fcntl` and `flock` locks are expected to meet, as on the BSDs (not checked), and on Windows
+  both use `LockFileEx`. A wait for the turn polls the child's output, where skilj tries the lock every
+  50 ms. A server still up when the JVM exits is stopped by a shutdown hook, as dropping skilj's
+  handle stops it, and `.close` on the handle is `shutdown!`.
+- `doctor --local` listens for interrupts with the JVM's signal handlers (`sun.misc.Signal`) and
+  puts back the ones before it once its server has stopped, where skilj's tokio listeners stay
+  installed; an interrupt after that ends the JVM as usual.

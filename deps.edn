@@ -13,7 +13,7 @@
   :test {:extra-paths ["test" "examples"]
          :main-opts ["-m" "skilj.test-runner"]
          :exec-fn skilj.test-runner/run}
-  ;; clojure -M:example   runs the wallet example against SKILJ_DATABASE_URL
+  ;; clojure -M:example   runs the wallet example against SKILJ_DATABASE_URL (--local: local mode)
   :example {:extra-paths ["examples"]
             :main-opts ["-m" "wallet.main"]}
   ;; clojure -M:example-mcp   the wallet's read-only MCP server for debugging

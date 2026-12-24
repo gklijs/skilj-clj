@@ -12,7 +12,7 @@
       (System/exit (skilj.mcp/run args config)))
 
   It speaks MCP on standard input and output, newline-delimited JSON-RPC 2.0,
-  and offers five tools:
+  and offers six tools:
 
   - `list_bounded_contexts` and `describe_bounded_context`: what is stored;
   - `read_events`: a bounded context's newest events, by type and tags;
@@ -21,7 +21,9 @@
     mapping), its snapshot items and its blind tags;
   - `replay_command`: decide replayed on that history, writing nothing -
     refused when the command type or an event of the history declares a
-    sensitive field, since nothing is decrypted here.
+    sensitive field, since nothing is decrypted here;
+  - `reconciliation_state`: what startup would make of the stored types,
+    previewed with the doctor (`skilj.doctor`).
 
   It reads only: every connection has `default_transaction_read_only` on, so
   Postgres refuses a write even if one slipped in. No event or command
@@ -29,9 +31,9 @@
   and private ones as `[redacted: private]`. It shows every event to whoever
   runs it, so it is for local and development databases, never production.
 
-  skilj's sixth tool, `reconciliation_state`, previews startup with skilj's
-  doctor, which skilj-clj doesn't have; nor does it have skilj's local mode
-  (`--local`)."
+  With `--local` it serves local mode's running server, skilj's or
+  skilj-clj's (`skilj.local/running-database-url`), and starts and stops
+  nothing."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [skilj.agent-tools :as agent-tools]
@@ -42,6 +44,7 @@
             [skilj.encryption :as enc]
             [skilj.events :as events]
             [skilj.json :as json]
+            [skilj.local :as local]
             [skilj.query :as q]
             [skilj.registry :as registry]
             [skilj.rest :as rest]
@@ -1057,7 +1060,7 @@
 ;; --- the command line ----------------------------------------------------------------
 
 (def ^:private usage
-  "usage: mcp
+  "usage: mcp [--local]
        mcp agent-tools
 
 A read-only MCP server on standard input and output for debugging this
@@ -1067,6 +1070,9 @@ databases, never production.
 
   DATABASE_URL        the database it serves, a postgres:// or jdbc: URL;
                       without it, the config's :database-url
+  --local             finds the running local-mode server's embedded
+                      Postgres (start the application in local mode first);
+                      starts and stops nothing
 
 Exits 0 when its input ends, 1 when it can't start, and 2 for a usage
 error.
@@ -1141,11 +1147,33 @@ tool.")
        status (usage-error err status)
        (and (:agent-tools flags) (:local flags)) (usage-error err "agent-tools takes no other argument")
        (:agent-tools flags) (print-agent-tools (:contexts config) (or out System/out) err)
-       (:local flags) (usage-error err "--local needs skilj's local mode, which skilj-clj doesn't have; set DATABASE_URL")
+       (and (:local flags) (not-empty (env "DATABASE_URL")))
+       (usage-error err "--local serves local mode's running server; unset DATABASE_URL, or leave out --local")
        :else
-       (let [url (or (not-empty (env "DATABASE_URL")) (:database-url config))]
+       (let [local-config (when (:local flags)
+                            (try (local/config-from-env env)
+                                 (catch clojure.lang.ExceptionInfo e e)))
+             found (when (and local-config (not (instance? Throwable local-config)))
+                     (try (local/running-database-url local-config)
+                          (catch clojure.lang.ExceptionInfo e e)))
+             url (if (:local flags) found (or (not-empty (env "DATABASE_URL")) (:database-url config)))]
          (cond
-           (nil? url) (usage-error err "set DATABASE_URL")
+           (instance? Throwable local-config)
+           (usage-error err (str "local mode's settings: " (ex-message local-config)))
+
+           (instance? Throwable found)
+           (do (.write ^Writer err (str "mcp: finding local mode's server failed: " (ex-message found) "\n"))
+               (.flush ^Writer err)
+               1)
+
+           (and (:local flags) (nil? found))
+           (do (.write ^Writer err (str "mcp: local mode's server isn't running on " (:data-dir local-config)
+                                        "; start the application in local mode first (this server starts and"
+                                        " stops nothing)\n"))
+               (.flush ^Writer err)
+               2)
+
+           (nil? url) (usage-error err "set DATABASE_URL, or pass --local to use local mode's running server")
            out (serve-database config url (or in System/in) out err)
            :else
            ;; The protocol keeps standard output to itself.

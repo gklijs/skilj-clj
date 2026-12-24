@@ -256,17 +256,32 @@
         fine {:contexts {"wallet" wallet/context}}]
     (let [[status out] (run [] fine {})]
       (is (= 0 status))
-      (is (str/starts-with? out "info[not_checked]: DATABASE_URL is not set: only the checks that need no database ran\n") out))
+      (is (str/starts-with? out (str "info[not_checked]: DATABASE_URL is not set: only the checks that need no database"
+                                     " ran; with the server stopped, `--local` checks local mode's data\n"))
+          out))
     (is (= 1 (first (run [] broken {}))))
     (let [[status out] (run ["--format" "json"] broken {})]
       (is (= 1 status))
       (is (= "not_checked" (get (json/read-str out) "database"))))
     (is (= 1 (first (run ["--format=json"] broken {}))))
     (is (= 0 (first (run ["--help"] broken {}))))
-    (doseq [args [["--format"] ["--format" "yaml"] ["--colour"] ["--local"]]]
+    (doseq [args [["--format"] ["--format" "yaml"] ["--colour"]]]
       (let [[status _ err] (run args fine {})]
         (is (= 2 status) (pr-str args))
         (is (str/starts-with? err "doctor: ") err)))
+    (let [[status _ err] (run ["--local"] fine {"DATABASE_URL" "postgres://u@127.0.0.1:1/x"})]
+      (is (= 2 status))
+      (is (str/starts-with? err "doctor: --local checks local mode's data; unset DATABASE_URL, or leave out --local") err))
+    (testing "--local with no local data: nothing stored to check, and nothing created"
+      (let [missing (str (System/getProperty "java.io.tmpdir") "/skilj-doctor-no-local-data-" (random-uuid))
+            [status out] (run ["--local"] fine {"SKILJ_LOCAL_DATA_DIR" missing})]
+        (is (= 0 status) out)
+        (is (str/starts-with? out (str "info[not_checked]: no local data at " missing " yet")) out)
+        (is (not (.exists (java.io.File. missing))))))
+    (testing "a local mode setting it would refuse"
+      (let [[status out] (run [] fine {"SKILJ_LOCAL_PORT" "x"})]
+        (is (= 1 status) out)
+        (is (str/starts-with? out "error[local_postgres_failed]: local mode's settings: local Postgres: SKILJ_LOCAL_PORT=\"x\" is not valid\n") out)))
     (testing "a database it can't reach, its password kept out"
       (let [[status out] (run [] fine {"DATABASE_URL" "postgres://u:not-a-real-password@127.0.0.1:1/x"})]
         (is (= 1 status))

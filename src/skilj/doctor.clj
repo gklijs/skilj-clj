@@ -32,6 +32,7 @@
             [skilj.errors :as errors]
             [skilj.fields :as fields]
             [skilj.json :as json]
+            [skilj.local :as local]
             [skilj.master-keys :as master-keys]
             [skilj.mcp :as mcp]
             [skilj.migrate :as migrate]
@@ -42,7 +43,8 @@
             [skilj.stances :as stances])
   (:import (java.io OutputStreamWriter Writer)
            (java.nio.charset StandardCharsets)
-           (java.sql SQLException)))
+           (java.sql SQLException)
+           (java.util.concurrent LinkedBlockingQueue TimeUnit)))
 
 (def report-version
   "The version of the report's own layout, skilj's `REPORT_VERSION`."
@@ -574,13 +576,15 @@
 ;; --- the command line ----------------------------------------------------------------
 
 (def ^:private usage
-  "usage: doctor [--format text|json]
+  "usage: doctor [--format text|json] [--local]
 
 Checks whether the application's declarations will work, before it starts,
 and writes nothing (docs/architecture.md §259 in the skilj repository).
 
   DATABASE_URL set    checks that database; without it, the config's
                       :database-url
+  --local             starts local mode's existing embedded Postgres, checks
+                      its data and stops it again (stop the server first)
   neither             runs only the checks that need no database
   --format json       the report as JSON instead of text
 
@@ -591,31 +595,172 @@ Exits 1 when a finding is an error, 0 otherwise, and 2 for a usage error.")
   (.flush err)
   2)
 
+;; --- local mode, and interrupts while its server runs ---------------------------------
+
+(defn- listen-for-interrupts!
+  "Puts `[:interrupt]` on `queue` at each Ctrl-C or SIGTERM instead of ending
+  the JVM; answers a function that puts back what listened before."
+  [^LinkedBlockingQueue queue]
+  (let [handler (reify sun.misc.SignalHandler
+                  (handle [_ _] (.offer queue [:interrupt])))
+        previous (doall (keep (fn [signal-name]
+                                (try (let [signal (sun.misc.Signal. ^String signal-name)]
+                                       [signal (sun.misc.Signal/handle signal handler)])
+                                     (catch IllegalArgumentException _ nil)))
+                              ["INT" "TERM"]))]
+    (fn [] (doseq [[signal old] previous]
+             (try (sun.misc.Signal/handle signal old) (catch Exception _ nil))))))
+
+(defn- on-thread!
+  "Runs `f` on a daemon thread of its own, which an interrupt doesn't cut
+  short; puts `[tag {:value ..}]` or `[tag {:error ..}]` on `queue`."
+  [^LinkedBlockingQueue queue tag f]
+  (doto (Thread. ^Runnable (fn [] (.put queue [tag (try {:value (f)} (catch Throwable t {:error t}))])))
+    (.setDaemon true)
+    (.start)))
+
+(defn- await-tag
+  "Waits for `tag`'s result on `queue`, counting the interrupts that come
+  first: `[result interrupts]`. `on-interrupt` is called with the count after
+  each, and may answer `[::give-up status]` to stop waiting."
+  [^LinkedBlockingQueue queue tag on-interrupt]
+  (loop [interrupts 0]
+    (let [[t v] (.take queue)]
+      (if (= :interrupt t)
+        (let [interrupts (inc interrupts)
+              answer (on-interrupt interrupts)]
+          (if (and (vector? answer) (= ::give-up (first answer)))
+            [answer interrupts]
+            (recur interrupts)))
+        (if (= tag t) [v interrupts] (recur interrupts))))))
+
+(defn- interrupted-by-now?
+  "Whether an interrupt is on `queue`, or comes within a moment: one that came
+  while the server was stopping."
+  [^LinkedBlockingQueue queue]
+  (loop [n 0]
+    (if-let [[t] (.poll queue 10 TimeUnit/MILLISECONDS)]
+      (or (= :interrupt t) (recur n))
+      (if (< n 1) (recur (inc n)) false))))
+
+(defn- interrupted-status
+  "Says that the run was interrupted, whether the local Postgres it started
+  was `stopped` (nil when there was none, `:stopped`, or the failure), and
+  `notes`, what starting it reported; answers 130."
+  [^Writer err stopped notes]
+  (.write err (str "doctor: interrupted"
+                   (cond (nil? stopped) ""
+                         (= :stopped stopped) "; the local Postgres it started was stopped"
+                         :else (str "; could not stop the local Postgres it started: " (ex-message stopped)))
+                   "\n"))
+  (doseq [note notes] (.write err (str (finding-text note) "\n")))
+  (.flush err)
+  130)
+
+(defn- stop-local [pg]
+  (when pg (try (local/shutdown! pg) :stopped (catch Exception e e))))
+
+(defn- start-finding
+  "What starting local mode's existing data reported, as a finding."
+  [{:keys [value] failure :error} data-dir]
+  (cond
+    (and (nil? failure) (nil? value))
+    (info "not_checked" (str "no local data at " data-dir " yet: nothing stored to check (the first server"
+                             " start creates it)"))
+
+    (nil? failure) nil
+
+    :else
+    (case (:skilj.local/error (ex-data failure))
+      :no-database (info "not_checked" (str (ex-message failure) ": nothing stored to check"))
+      :in-use (error "local_postgres_in_use" (ex-message failure))
+      nil (error "local_postgres_failed" (str "starting local mode's Postgres failed: "
+                                              (or (ex-message failure) (str failure))))
+      (error "local_postgres_failed" (ex-message failure)))))
+
+(defn- print-report [^Writer out format report]
+  (.write out (str (if (= :json format) (report-json report) (report-text report)) "\n"))
+  (.flush out)
+  (if (has-errors? report) 1 0))
+
+(defn- check-local
+  "`doctor --local`: starts local mode's existing data (`skilj.local/start-existing!`),
+  checks it and stops it again on every path. Ctrl-C and SIGTERM are listened
+  for from the moment the start begins: the start is let finish, so a server
+  it started is stopped, unless a second interrupt gives up on it; an
+  interrupt while the checks run stops the server, and one while it stops
+  lets it finish. An interrupted run exits 130."
+  [config local-config ^Writer out ^Writer err format]
+  (let [queue (LinkedBlockingQueue.)
+        restore (listen-for-interrupts! queue)
+        data-dir (:data-dir local-config)]
+    (try
+      (on-thread! queue :started #(local/start-existing! local-config))
+      (let [[started interrupts]
+            (await-tag queue :started
+                       (fn [n] (when (> n 1)
+                                 (.write err (str "doctor: interrupted twice while local mode's Postgres was starting on "
+                                                  data-dir ": it may still be running\n"))
+                                 (.flush err)
+                                 [::give-up 130])))]
+        (if (and (vector? started) (= ::give-up (first started)))
+          (second started)
+          (let [pg (:value started)
+                extra (vec (keep identity [(start-finding started data-dir)]))]
+            (if (pos? interrupts)
+              (interrupted-status err (stop-local pg) extra)
+              (let [config (cond-> (dissoc config :database-url :datasource)
+                             pg (assoc :database-url (local/database-url pg)))
+                    database? (some? pg)]
+                (on-thread! queue :report #(doctor config {:check-database? database?}))
+                (let [[checked interrupts] (await-tag queue :report (fn [_] [::give-up nil]))]
+                  (if (pos? interrupts)
+                    (interrupted-status err (stop-local pg) [])
+                    (let [_ (when-let [e (:error checked)] (stop-local pg) (throw e))
+                          report (:value checked)
+                          [stopped interrupts] (if pg
+                                                 (do (on-thread! queue :stopped #(stop-local pg))
+                                                     (await-tag queue :stopped (fn [_] nil)))
+                                                 [nil 0])
+                          stopped (:value stopped)]
+                      (if (or (pos? interrupts) (and pg (interrupted-by-now? queue)))
+                        (interrupted-status err stopped [])
+                        (let [extra (cond-> extra
+                                      (and pg (not= :stopped stopped))
+                                      (conj (error "local_postgres_failed"
+                                                   (str "could not stop the local Postgres doctor started: "
+                                                        (ex-message stopped)))))]
+                          (print-report out format (update report :findings #(into extra %)))))))))))))
+      (finally (restore)))))
+
 (defn run
   "The front end of an application's `doctor` entry point (skilj's
   `skilj::doctor::run`): checks `config`'s application - the config
   `start!` takes - against the database `DATABASE_URL` names, or the
-  config's `:database-url`, or without one only what needs none, and prints
-  the report. `args` may hold `--format text|json` (or `--format=json`) and
-  `--help`. Answers the exit status: 1 when a finding is an error, 0
-  otherwise, 2 for a usage error. The options replace the environment
-  (`:env`, a function of a variable's name) and the writers the report and
-  usage errors go to (`:out`, `:err`), for tests."
+  config's `:database-url`, or with `--local` local mode's existing data
+  (`skilj.local`, configured by its `SKILJ_LOCAL_*` variables), or without a
+  database only what needs none, and prints the report. `args` may hold
+  `--format text|json` (or `--format=json`), `--local` and `--help`.
+  Answers the exit status: 1 when a finding is an error, 0 otherwise, 2 for
+  a usage error, 130 when interrupted while local mode's server ran. The
+  options replace the environment (`:env`, a function of a variable's
+  name) and the writers the report and usage errors go to (`:out`, `:err`),
+  for tests."
   ([args config] (run args config {}))
   ([args config {:keys [env out err]}]
    (let [env (or env #(System/getenv ^String %))
          ^Writer out (or out (OutputStreamWriter. System/out StandardCharsets/UTF_8))
          ^Writer err (or err (OutputStreamWriter. System/err StandardCharsets/UTF_8))
-         parsed (loop [[arg & more] args format :text]
+         parsed (loop [[arg & more] args opts {:format :text}]
                   (cond
-                    (nil? arg) format
+                    (nil? arg) opts
                     (#{"-h" "--help"} arg) :help
-                    (= "--local" arg) "--local needs skilj's local mode, which skilj-clj doesn't have; set DATABASE_URL"
+                    (= "--local" arg) (recur more (assoc opts :local true))
                     (or (= "--format" arg) (str/starts-with? arg "--format="))
                     (let [[value more] (if (= "--format" arg) [(first more) (rest more)] [(subs arg 9) more])]
                       (case value
-                        "text" (recur more :text)
-                        "json" (recur more :json)
+                        "text" (recur more (assoc opts :format :text))
+                        "json" (recur more (assoc opts :format :json))
                         nil "--format needs text or json"
                         (str "unknown format " value)))
                     :else (str "unknown argument " arg)))]
@@ -623,15 +768,32 @@ Exits 1 when a finding is an error, 0 otherwise, and 2 for a usage error.")
        (= :help parsed) (do (.write out (str usage "\n")) (.flush out) 0)
        (string? parsed) (usage-error err parsed)
        :else
-       (let [url (not-empty (env "DATABASE_URL"))
-             config (cond-> config url (-> (assoc :database-url url) (dissoc :datasource)))
-             database? (some? (or (:database-url config) (:datasource config)))
-             report (doctor config {:check-database? database?})
-             report (cond-> report
-                      (not database?)
-                      (update :findings #(into [(info "not_checked" (str "DATABASE_URL is not set: only the checks"
-                                                                         " that need no database ran"))]
-                                               %)))]
-         (.write out (str (if (= :json parsed) (report-json report) (report-text report)) "\n"))
-         (.flush out)
-         (if (has-errors? report) 1 0))))))
+       (let [{:keys [format local]} parsed
+             url (not-empty (env "DATABASE_URL"))]
+         (cond
+           (and local url)
+           (usage-error err "--local checks local mode's data; unset DATABASE_URL, or leave out --local")
+
+           url
+           (print-report out format (doctor (-> config (assoc :database-url url) (dissoc :datasource))))
+
+           (and (not local) (or (:database-url config) (:datasource config)))
+           (print-report out format (doctor config))
+
+           :else
+           ;; No database named: local mode's settings, which a server run
+           ;; without one would start on, are checked too.
+           (let [[local-config refused] (try [(local/config-from-env env)]
+                                             (catch clojure.lang.ExceptionInfo e
+                                               [nil (error "local_postgres_failed"
+                                                           (str "local mode's settings: " (ex-message e)))]))]
+             (if (and local local-config)
+               (check-local config local-config out err format)
+               (let [report (doctor (dissoc config :database-url :datasource) {:check-database? false})
+                     extra (cond-> []
+                             refused (conj refused)
+                             (not local) (conj (info "not_checked"
+                                                     (str "DATABASE_URL is not set: only the checks that need no"
+                                                          " database ran; with the server stopped, `--local`"
+                                                          " checks local mode's data"))))]
+                 (print-report out format (update report :findings #(into extra %))))))))))))

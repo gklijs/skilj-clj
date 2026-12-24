@@ -27,7 +27,8 @@
     skilj.secrets-test
     skilj.vault-test
     skilj.s3-test
-    skilj.doctor-test])
+    skilj.doctor-test
+    skilj.local-test])
 
 (defn run [& _]
   (apply require test-namespaces)

@@ -44,6 +44,7 @@ The database is the contract, and this port writes it the way skilj does:
 | Registrations | `event_types` / `command_types` / `projections`, upserted idempotently, with `registered_by_version` respected. |
 | Access tokens | `access_tokens` and `access_token_index`, with the secret stored as skilj hashes it, so a token minted on either side authenticates on the other, and a revocation on either side holds on both. |
 | Notifications | `skilj_events` after each commit and `skilj_registration_changed` after registration changes, so Rust instances' subscriptions and schemas see Clojure's writes, and the other way round. |
+| Local mode | The data directory, its password file and lock file, and the PostgreSQL releases in `~/.theseus/postgresql`, so either side starts local data the other created, and they take turns on it (see "Local mode"). |
 
 Checked against the Rust demo server (`scripts/interop-with-rust.sh`): Clojure creates a
 database and writes, Rust starts on it and continues the same history, then Clojure picks up
@@ -710,7 +711,8 @@ development databases, never in production.
   mixes with the protocol.
 - `mcp agent-tools` (`(skilj.mcp/run ["agent-tools"] config)`) prints the tool definitions of
   the command types marked `:agent-callable`, connecting to nothing.
-- There is no skilj's `--local`: set `DATABASE_URL`.
+- `--local` serves local mode's running server, skilj's or skilj-clj's, found from its data
+  directory (see "Local mode"); it starts and stops nothing.
 
 `scripts/mcp-conformance.sh` sends 123 cases to the Rust demo's server and to skilj-clj's,
 on one database, and compares what each writes back, byte for byte: `reconciliation_state`
@@ -743,13 +745,70 @@ refuse or skip. Warnings start fine but are likely not meant: `command_reads_not
 without a `:key-provider`. `{:check-database? false}` runs only the checks that need no
 database. For an entry point, `skilj.doctor/run` reads `DATABASE_URL` (or the config's
 `:database-url`), takes `--format text|json`, and exits 1 with an error, 0 otherwise and 2 for
-a usage error; `examples/wallet/doctor.clj` (`clojure -M:example-doctor`) is one.
+a usage error; `examples/wallet/doctor.clj` (`clojure -M:example-doctor`) is one. With
+`--local`, and the server stopped, it starts local mode's existing data, checks it and stops it
+again (`local_postgres_in_use` when a server runs on it), also when interrupted: Ctrl-C or
+SIGTERM stops the server it started and exits 130, as skilj's does.
 
 It differs from skilj's where skilj-clj's startup does. skilj-clj registers as the system, with
 no reconciliation role, so no grant is checked. Its preflight is skilj-clj's own: the global
 migrations and schema level `start!` applies, and the declared bounded contexts it refuses as
 outdated, with skilj's codes and wording, but not skilj's full inventory of its own upgrade
 steps.
+
+## Local mode: an embedded Postgres
+
+For development and single-user use, `skilj.local` runs a real PostgreSQL server in a data
+directory of the process's own: skilj's `skilj::local`. It is the same schema, migrations and
+behaviour as production; only who owns the server differs.
+
+```clojure
+(require '[skilj.local :as local])
+(def pg (local/start! (local/config-from-env)))     ; installs Postgres on first use
+(def app (skilj/start! {:database-url (local/database-url pg) ...}))
+(println (local/display-url pg))                    ; the URL without its password
+...
+(skilj/stop! app)
+(local/shutdown! pg)                                ; or (.close pg), so with-open works
+```
+
+```sh
+clojure -M:example --local          # the wallet example, on local mode's data
+```
+
+The config is skilj's `LocalConfig`, from `SKILJ_LOCAL_DATA_DIR` (by default `skilj/postgresql`
+under `%LOCALAPPDATA%`, `$XDG_DATA_HOME` or `~/.local/share`), `SKILJ_LOCAL_PORT` (a free port
+when unset), `SKILJ_LOCAL_DATABASE` (`skilj`) and `SKILJ_LOCAL_CLEANUP` (delete the data on
+shutdown). A malformed value is refused rather than ignored.
+
+Everything on disk is skilj's, so skilj and skilj-clj start each other's data directories, and
+take turns on them:
+
+- the data directory, initialized as skilj's `initdb` does it, and the database in it;
+- `<data_dir>.pgpass`, the superuser's random 256-bit password, owner-only;
+- `<data_dir>.lock`, which every start and every `:cleanup` shutdown holds while it makes,
+  starts or removes the cluster. skilj takes it with `flock`, and on Linux Java's file locks
+  don't see `flock` locks, so skilj-clj takes it through util-linux's `flock` command;
+- `<data_dir>.keys.json` (`local/key-file`), where local mode keeps the encryption master key
+  for a `skilj.encryption/key-file-provider`;
+- PostgreSQL itself, pinned per major as skilj pins it: a new data directory runs 19.0.0, one
+  created on 18 keeps 18.6.0, any other major is refused. A release is downloaded from
+  theseus-rs/postgresql-binaries on first use, checked against its SHA-256, and unpacked into
+  `~/.theseus/postgresql/<version>`, where skilj installs it too.
+
+The server listens on 127.0.0.1 only, with fsync on. A start never stops a server it didn't
+start: one running on the data directory, skilj's or skilj-clj's, fails the start with
+`:in-use`, naming the command that stops it. `start-existing!` starts existing data and
+creates nothing; `running-database-url` finds a server already running, for `mcp --local`. An
+embedded server still up when the JVM exits is stopped then. As root, local mode runs the
+system's Postgres as the `postgres` user instead, as skilj does. A failure is an ex-info with
+`:skilj.local/error` (`:in-use`, `:no-database`, `:invalid-config` and the rest of skilj's
+`local::Error`) and skilj's message.
+
+`scripts/local-mode-interop.sh` runs the Rust demo server's `--local` and skilj-clj's on the
+same data directories: each creates data the other starts, refuses to start what the other
+runs, finds the other's server for `mcp --local`, and waits for the other's turn.
+`scripts/local-mode-root.sh` checks the root backend in a container, both sides again.
 
 ## Running Rust and Clojure side by side
 
@@ -780,11 +839,10 @@ steps.
 ## Not ported (yet)
 
 The Rust library is much larger than this port. Not here: skilj's upgrade preflight with its
-explicit migration step (the doctor's preflight is skilj-clj's own, smaller one), and local
-mode's embedded Postgres. The tables for both exist, since the schema is skilj's, and Rust
-instances keep using them. skilj's broker bridges need no port: they run against skilj-clj's
-REST surface as they are (see "The REST surface"). `specs/STATUS.md` has the details, by the
-specification's rule names.
+explicit migration step (the doctor's preflight is skilj-clj's own, smaller one). The tables
+for it exist, since the schema is skilj's, and Rust instances keep using them. skilj's broker
+bridges need no port: they run against skilj-clj's REST surface as they are (see "The REST
+surface"). `specs/STATUS.md` has the details, by the specification's rule names.
 
 ## Building and testing
 
@@ -797,9 +855,11 @@ clojure -M:test        # or: mvn test
 
 # the wallet example
 SKILJ_DATABASE_URL=postgres://postgres:postgres@localhost:5432/wallet clojure -M:example
+clojure -M:example --local       # on local mode's embedded Postgres instead
 
 # the wallet's doctor: will its declarations work? (no database checked without the URL)
 SKILJ_DATABASE_URL=postgres://postgres:postgres@localhost:5432/wallet clojure -M:example-doctor
+clojure -M:example-doctor --local   # local mode's data, with its server stopped
 
 # both ways against the Rust demo server (needs a skilj checkout with it built)
 scripts/interop-with-rust.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
@@ -824,7 +884,16 @@ scripts/agent-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 # the debugging MCP server, case by case against the Rust demo's (cargo build -p skilj-demo
 # --bin server --bin mcp first)
 scripts/mcp-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# local mode, the Rust demo server's --local and skilj-clj's on the same data directories
+scripts/local-mode-interop.sh ~/projects/skilj
+
+# local mode as root (the system's Postgres), in a postgres:19 container
+scripts/local-mode-root.sh ~/projects/skilj
 ```
+
+The local mode tests in `mvn test` need PostgreSQL 19.0.0 in `~/.theseus/postgresql` (the
+first start installs it), or `SKILJ_TEST_LOCAL_MODE` set to let them install it.
 
 Some behaviour is checked against recorded Rust output: `test/skilj/serde_numbers.tsv`
 (`scripts/serde-probe`), `test/skilj/cron_occurrences.tsv` (`scripts/cron-probe`), the
