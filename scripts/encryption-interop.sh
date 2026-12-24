@@ -24,7 +24,9 @@
 # retired there. And the blobs again in a bucket, on Versity Gateway in a
 # container (skipped when Docker can't start one), which checks signatures
 # as S3 does: each side reads what the other uploaded with skilj-blob-s3's
-# S3BlobStore and skilj.s3.
+# S3BlobStore and skilj.s3. And secrets: each side fetches the secrets the
+# other stored, granted, rotated and revoked, and Rust's change of a secret
+# waits for the lock Clojure holds on it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"

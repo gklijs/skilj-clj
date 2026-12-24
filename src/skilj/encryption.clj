@@ -477,6 +477,69 @@
 (defn generation [connectable context]
   (:generation (context-key-and-generation connectable context)))
 
+(defn- store-wrapped!
+  "Stores a data key `provider` wrapped as `wrapped`, on `tx`, if what was
+  read before the wrap still holds - skilj's `store_wrapped_data_key`: the
+  bounded context's key is still `key`, and the key's state row, taken FOR
+  SHARE, is still `incarnation` and retires no version the wrap is under.
+  The inserted row's `{:id ..}`, or `::stale` or `::lost-race`."
+  [tx context key incarnation provider wrapped subject-key subject-value]
+  (let [current-key (:key (db/query-one tx ["SELECT key FROM encryption_key_assignments
+                                             WHERE bounded_context = ?" context]))
+        state (db/query-one tx ["SELECT incarnation::TEXT AS incarnation, retired_below
+                                 FROM encryption_master_keys WHERE provider = ? FOR SHARE"
+                                (:name provider)])
+        current? (and (= current-key key)
+                      (cond
+                        (and incarnation state) (and (= incarnation (:incarnation state))
+                                                     (<= (:retired_below state) (:version wrapped)))
+                        state (and (nil? key) (<= (:retired_below state) (:version wrapped)))
+                        :else (nil? key)))]
+    (if-not current?
+      ::stale
+      (or (db/query-one tx [(str "INSERT INTO " (db/schema-ident context) ".encryption_keys"
+                                 " (subject_key, subject_value, status, created_at, wrapped_key,"
+                                 " key_provider, master_key_version)"
+                                 " VALUES (?, ?, 'active', now(), ?, ?, ?)"
+                                 " ON CONFLICT (subject_key, subject_value) WHERE status = 'active'"
+                                 " DO NOTHING RETURNING id")
+                            subject-key subject-value (:ciphertext wrapped) (:name provider)
+                            (int (:version wrapped))])
+          ::lost-race))))
+
+(defn- provision-on!
+  "`provision!`'s body, on the pool `ds` or, with `tx`, in the caller's
+  transaction, which holds the bounded context's row. `expected-generation`,
+  when given, is the bounded context's lifetime the caller's work belongs
+  to: another one is `:bounded-context-changed`."
+  [ks ds tx expected-generation context subject-key subject-value]
+  (let [conn (or tx ds)]
+    (loop [attempt 0]
+      (when (>= attempt 5)
+        (fail :encryption-key-provisioning-failed "the subject's key couldn't be provisioned; try again"))
+      (if-let [row (active-key-row conn context subject-key subject-value)]
+        {:id (:id row) :data-key (unwrap-row ks conn context row)}
+        (let [{:keys [generation key]} (context-key-and-generation conn context)
+              _ (when (and expected-generation (not= expected-generation generation))
+                  (fail :bounded-context-changed (str "bounded context " context " was deleted or recreated meanwhile")))
+              provider (provider-for ks key)
+              incarnation (:incarnation (db/query-one conn ["SELECT incarnation::TEXT AS incarnation FROM encryption_master_keys
+                                                             WHERE provider = ?" (:name provider)]))]
+          (if (and key (nil? incarnation))
+            (recur (inc attempt))
+            (let [data-key (random-bytes 32)
+                  wrapped ((:wrap provider) data-key)
+                  stored (if tx
+                           (store-wrapped! tx context key incarnation provider wrapped subject-key subject-value)
+                           (jdbc/with-transaction [t ds]
+                             (lock-generation! t context generation)
+                             (store-wrapped! t context key incarnation provider wrapped subject-key subject-value)))]
+              (if (map? stored)
+                (do (swap! (:cache ks) assoc (cache-key (:name provider) (:ciphertext wrapped))
+                           {:data-key data-key :at (System/currentTimeMillis)})
+                    {:id (:id stored) :data-key data-key})
+                (recur (inc attempt))))))))))
+
 (defn provision!
   "The data key of the subject, provisioned when it has none - skilj's
   `provision_encryption_key`: `{:id .. :data-key ..}`. Wrapped under the
@@ -485,48 +548,16 @@
   [ks ds context subject-key subject-value]
   (when (= reserved-subject-key subject-key)
     (fail :reserved-subject-key (str "the subject key " (pr-str subject-key) " is reserved")))
-  (loop [attempt 0]
-    (when (>= attempt 5)
-      (fail :encryption-key-provisioning-failed "the subject's key couldn't be provisioned; try again"))
-    (if-let [row (active-key-row ds context subject-key subject-value)]
-      {:id (:id row) :data-key (unwrap-row ks ds context row)}
-      (let [{:keys [generation key]} (context-key-and-generation ds context)
-            provider (provider-for ks key)
-            incarnation (:incarnation (db/query-one ds ["SELECT incarnation::TEXT AS incarnation FROM encryption_master_keys
-                                                         WHERE provider = ?" (:name provider)]))]
-        (if (and key (nil? incarnation))
-          (recur (inc attempt))
-          (let [data-key (random-bytes 32)
-                wrapped ((:wrap provider) data-key)
-                stored (jdbc/with-transaction [tx ds]
-                         (lock-generation! tx context generation)
-                         (let [current-key (:key (db/query-one tx ["SELECT key FROM encryption_key_assignments
-                                                                    WHERE bounded_context = ?" context]))
-                               state (db/query-one tx ["SELECT incarnation::TEXT AS incarnation, retired_below
-                                                        FROM encryption_master_keys WHERE provider = ? FOR SHARE"
-                                                       (:name provider)])
-                               current? (and (= current-key key)
-                                             (cond
-                                               (and incarnation state) (and (= incarnation (:incarnation state))
-                                                                            (<= (:retired_below state) (:version wrapped)))
-                                               state (and (nil? key) (<= (:retired_below state) (:version wrapped)))
-                                               :else (nil? key)))]
-                           (if-not current?
-                             ::stale
-                             (or (db/query-one tx [(str "INSERT INTO " (db/schema-ident context) ".encryption_keys"
-                                                        " (subject_key, subject_value, status, created_at, wrapped_key,"
-                                                        " key_provider, master_key_version)"
-                                                        " VALUES (?, ?, 'active', now(), ?, ?, ?)"
-                                                        " ON CONFLICT (subject_key, subject_value) WHERE status = 'active'"
-                                                        " DO NOTHING RETURNING id")
-                                                   subject-key subject-value (:ciphertext wrapped) (:name provider)
-                                                   (int (:version wrapped))])
-                                 ::lost-race))))]
-            (if (map? stored)
-              (do (swap! (:cache ks) assoc (cache-key (:name provider) (:ciphertext wrapped))
-                         {:data-key data-key :at (System/currentTimeMillis)})
-                  {:id (:id stored) :data-key data-key})
-              (recur (inc attempt)))))))))
+  (provision-on! ks ds nil nil context subject-key subject-value))
+
+(defn provision-in!
+  "`provision!` in the caller's transaction `tx`, which already holds the
+  bounded context's row (`lock-generation!` with `generation`) - skilj's
+  `get_or_create_encryption_key_on`. A key stored here becomes durable with
+  the caller's work, or not at all. The reserved subject key isn't refused:
+  `skilj.secrets` provisions its versions' keys this way."
+  [ks tx generation context subject-key subject-value]
+  (provision-on! ks nil tx generation context subject-key subject-value))
 
 (defn active-data-key
   "The data key of the subject, or nil when it has none (never provisioned,

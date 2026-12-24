@@ -41,6 +41,7 @@
             [skilj.rest :as rest]
             [skilj.retention :as retention]
             [skilj.scheduler :as scheduler]
+            [skilj.secrets :as secrets]
             [skilj.slow-commands :as slow]
             [skilj.snapshots :as snapshots]
             [skilj.tokens :as tokens]
@@ -796,3 +797,59 @@
         text (json/write-str (enc/reveal fields (json/read-str payload-json)
                                          (fn [k v] (enc/active-data-key ks (:ds engine) context k v))))]
     (assoc event :payload-json text :payload (json/read-keywordized text))))
+
+;; Secrets (docs/architecture.md §211): rotatable credentials only a granted
+;; adapter fetches. See `skilj.secrets`.
+
+(def secret-value
+  "`(secret-value \"plaintext\")`: a secret's value, to store with
+  `put-secret-value!`. Prints as `#<SecretValue>`; `expose` gives its text,
+  and closing it overwrites the characters it holds."
+  secrets/secret-value)
+
+(def expose
+  "The text of a `SecretValue`: the one deliberate way to it."
+  secrets/expose)
+
+(def put-secret-value!
+  "`(put-secret-value! app ctx name value)`, or with `{:expires-at ..}`:
+  stores the next version of a secret, rotating the one before it and
+  destroying its data key, and returns the new version's metadata.
+  In-process, so without access checks."
+  secrets/put-secret-value!)
+
+(def fetch-secret-value!
+  "`(fetch-secret-value! app ctx name role-id)`: the secret's active value as
+  a `SecretValue`, for a Role granted it (`:secret-access-not-granted`
+  otherwise, checked first), recorded on the version as its last read."
+  secrets/fetch-secret-value!)
+
+(def revoke-secret!
+  "`(revoke-secret! app ctx name)`: ends the secret's active version for good,
+  destroying its data key. In-process, so without access checks."
+  secrets/revoke-secret!)
+
+(def grant-secret-access!
+  "`(grant-secret-access! app ctx name role-id)`: lets the Role fetch the
+  secret. In-process, so without access checks."
+  secrets/grant-secret-access!)
+
+(def revoke-secret-access!
+  "`(revoke-secret-access! app ctx name role-id)`: ends the Role's grants for
+  the secret; returns how many."
+  secrets/revoke-secret-access!)
+
+(def active-secret
+  "`(active-secret app ctx name)`: the secret's active version, as metadata
+  without its value, or nil."
+  secrets/active-secret)
+
+(def active-secrets
+  "`(active-secrets app ctx)`: every secret of the context with an active
+  version, as metadata without values, by name."
+  secrets/active-secrets)
+
+(def secret-needs-refresh?
+  "`(secret-needs-refresh? secret now lead-time)`: whether an active version
+  expires within `lead-time` (a java.time.Duration) of `now`."
+  secrets/secret-needs-refresh?)

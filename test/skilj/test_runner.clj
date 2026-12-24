@@ -24,6 +24,7 @@
     skilj.snapshots-test
     skilj.upcast-test
     skilj.master-keys-test
+    skilj.secrets-test
     skilj.vault-test
     skilj.s3-test
     skilj.doctor-test])

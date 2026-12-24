@@ -38,6 +38,17 @@
 //! crypto-probe <key file> db-blob-read <database url> <context> <id>
 //!   reads the blob with skilj's read_blob and prints its bytes in hex, or
 //!   "none" when there is no live blob, or "error: .." when its stream fails.
+//! crypto-probe <key file> db-secret-put <database url> <context> <name> <value> [<expires at, epoch microseconds>]
+//!   stores the next version of the secret with skilj's put_secret_value and prints its version.
+//! crypto-probe <key file> db-secret-fetch <database url> <context> <name> <role id>
+//!   prints the secret's value fetched by the role with fetch_secret_value, or "error: <code>".
+//! crypto-probe <key file> db-secret-revoke <database url> <context> <name>
+//!   revoke_secret; prints the revoked version, or "error: <code>".
+//! crypto-probe <key file> db-secret-grant <database url> <context> <name> <role id>
+//!   grant_secret_access; prints the grant's id.
+//! crypto-probe <key file> db-secret-list <database url> <context>
+//!   list_active_secrets, as a JSON array of {"name", "version", "status", "expires_at",
+//!   "last_read_at", "last_read_by"}, the times in epoch microseconds.
 //! crypto-probe legacy-wrap <legacy master key, hex> <plaintext>
 //!   generates a data key wrapped as skilj did before key providers
 //!   (try_generate_and_wrap_data_key) and prints {"wrapped": "<hex>", "nonce":
@@ -187,6 +198,51 @@ async fn main() {
         let state = skilj_core::db::assign_encryption_key(&pool, &ks, &args[4], Some(&args[5]), true, None)
             .await.unwrap();
         println!("{}", state.provider);
+        return;
+    }
+    if args[2].starts_with("db-secret-") {
+        use skilj_core::error::SkiljRejection;
+        use skilj_core::secrets::SecretValue;
+        let pool = skilj_core::db::connect(&args[3]).await.unwrap();
+        let now = jiff::Timestamp::now();
+        let micros = |t: Option<jiff::Timestamp>| t.map(|t| t.as_microsecond());
+        match args[2].as_str() {
+            "db-secret-put" => {
+                let expires = args.get(7).map(|m| jiff::Timestamp::from_microsecond(m.parse().unwrap()).unwrap());
+                let secret = skilj_core::db::put_secret_value(
+                    &pool, &args[4], &args[5], &SecretValue::new(args[6].clone()), expires, &ks, now,
+                ).await.unwrap();
+                println!("{}", secret.version);
+            }
+            "db-secret-fetch" => {
+                match skilj_core::db::fetch_secret_value(&pool, &args[4], &args[5], &args[6], &ks, now).await {
+                    Ok(value) => println!("{}", value.expose()),
+                    Err(e) => println!("error: {}", e.code()),
+                }
+            }
+            "db-secret-revoke" => match skilj_core::db::revoke_secret(&pool, &args[4], &args[5], now).await {
+                Ok(secret) => println!("{}", secret.version),
+                Err(e) => println!("error: {}", e.code()),
+            },
+            "db-secret-grant" => {
+                let grant = skilj_core::db::grant_secret_access(&pool, &args[4], &args[5], &args[6], now)
+                    .await.unwrap();
+                println!("{}", grant.id);
+            }
+            "db-secret-list" => {
+                let listed: Vec<serde_json::Value> = skilj_core::db::list_active_secrets(&pool, &args[4])
+                    .await.unwrap()
+                    .into_iter()
+                    .map(|s| serde_json::json!({
+                        "name": s.name, "version": s.version, "status": s.status.as_str(),
+                        "expires_at": micros(s.expires_at), "last_read_at": micros(s.last_read_at),
+                        "last_read_by": s.last_read_by,
+                    }))
+                    .collect();
+                println!("{}", serde_json::Value::Array(listed));
+            }
+            other => panic!("unknown mode {other}"),
+        }
         return;
     }
     if args[2].starts_with("db-blob-") {

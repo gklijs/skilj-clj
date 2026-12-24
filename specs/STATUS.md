@@ -317,6 +317,23 @@ listed here as a gap.
   the count in between. Timed where skilj's command batcher times them (GraphQL, REST triggers,
   the agent endpoint, parked delivery retries) and on in-process `submit!` and `trigger!`; not
   a deadline's, a route's or an approval's command, as in skilj.
+- Secrets (skilj-core's `secrets` and its `put_secret_value` and the rest, docs/architecture.md
+  §211, outside the spec): `put-secret-value!`, `fetch-secret-value!`, `revoke-secret!`,
+  `grant-secret-access!`, `revoke-secret-access!`, `active-secret`, `active-secrets` and
+  `secret-needs-refresh?`, in-process, as skilj has them in its library with no GraphQL or REST
+  surface. Each version is sealed in `secret_versions` under a data key of its own (subject key
+  `secret`, subject value `<name>#<version>`), provisioned in the version's transaction; a new
+  version rotates the old one and destroys its key in the same transaction, as a revocation
+  does; skilj's advisory lock serializes the changes of one secret; a fetch checks the Role's
+  grant before it looks the secret up, with no admin override, and records itself on the
+  version (`last_read_at`, `last_read_by`). Names, statuses, refusals and messages are skilj's
+  (`secret_name_invalid`, `secret_not_active`, `secret_access_not_granted`,
+  `secret_grantee_invalid`). A `SecretValue` prints as `#<SecretValue>`, JSON can't serialize
+  it, and closing it overwrites its characters, where skilj's has no `Debug`, `Display` or
+  serde and is zeroized on drop. Checked against skilj-core's own functions on one database
+  (`scripts/encryption-interop.sh`): each side fetches what the other stored, granted, rotated
+  and revoked, both list the same metadata, and skilj's change of a secret waits for the lock
+  skilj-clj holds on it.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).

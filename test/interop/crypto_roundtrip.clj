@@ -12,7 +12,8 @@
   With a database, also checks the keys themselves: a data key Clojure
   provisions is the one Rust finds for the subject, and the other way round;
   and data keys from before key providers, read with the legacy master key
-  and rewrapped by either side.
+  and rewrapped by either side. And secrets: each side fetches what the
+  other stored, granted, rotated and revoked.
 
   With a second database and VAULT_ADDR and VAULT_TOKEN set (a Transit
   engine at `transit` with a key `skilj`), the Vault Transit provider too:
@@ -26,6 +27,9 @@
             [skilj.core :as skilj]
             [clojure.string :as str]
             [skilj.blind :as blind]
+            [skilj.errors :as errors]
+            [skilj.secrets :as secrets]
+            [next.jdbc]
             [skilj.encryption :as enc]
             [skilj.blobs]
             [skilj.db]
@@ -225,6 +229,82 @@
                 (check "both retirements recorded alike"
                        [{"provider" "file:tenant" "below_version" 2} {"provider" "file" "below_version" 3}]
                        (trail "EncryptionMasterKeyRetired")))))
+          ;; Secrets (docs/architecture.md §211), each side after the other,
+          ;; in the context with a key of its own: each fetches what the
+          ;; other stored, granted, rotated or revoked, and Rust's change of
+          ;; a secret waits for the lock Clojure holds on it.
+          (let [role! (fn [n] (:id (skilj.db/query-one ds ["INSERT INTO roles (id, external_subject, name, superadmin, status,
+                                                            created_at) VALUES (?, ?, ?, false, 'active', now()) RETURNING id"
+                                                           (str "probe-" n) (str "probe-" n) n])))
+                rust-role (role! "rust-adapter")
+                clj-role (role! "clojure-adapter")
+                rust (fn [& args] (apply probe binary key-file (first args) url "safe" (rest args)))
+                clj-fetch (fn [name role]
+                            (try (with-open [v (secrets/fetch-secret-value! app "safe" name role)] (secrets/expose v))
+                                 (catch clojure.lang.ExceptionInfo e (str "error: " (errors/code-string (:skilj/error (ex-data e)))))))
+                micros (fn [^java.time.Instant t] (when t (+ (* (.getEpochSecond t) 1000000) (quot (.getNano t) 1000))))
+                clj-list (fn [] (mapv (fn [s] {"name" (:name s) "version" (:version s) "status" (name (:status s))
+                                               "expires_at" (micros (:expires-at s)) "last_read_at" (micros (:last-read-at s))
+                                               "last_read_by" (:last-read-by s)})
+                                      (secrets/active-secrets app "safe")))
+                key-status (fn [name version]
+                             (:status (skilj.db/query-one ds ["SELECT status FROM bc_safe.encryption_keys
+                                                               WHERE subject_key = 'secret' AND subject_value = ?"
+                                                              (secrets/subject-value name version)])))
+                in-an-hour (.truncatedTo (.plusSeconds (java.time.Instant/now) 3600) java.time.temporal.ChronoUnit/MICROS)
+                in-a-day (.truncatedTo (.plusSeconds (java.time.Instant/now) 86400) java.time.temporal.ChronoUnit/MICROS)]
+            (check "Rust stores a secret" "1" (rust "db-secret-put" "from-rust" "rust-value-1" (str (micros in-a-day))))
+            (rust "db-secret-grant" "from-rust" clj-role)
+            (check "Clojure fetches it, through the grant Rust made" "rust-value-1" (clj-fetch "from-rust" clj-role))
+            (check "Clojure stores a secret" 1
+                   (:version (secrets/put-secret-value! app "safe" "from-clojure" (secrets/secret-value "clj-value-1")
+                                                        {:expires-at in-an-hour})))
+            (secrets/grant-secret-access! app "safe" "from-clojure" rust-role)
+            (check "Rust fetches it, through the grant Clojure made" "clj-value-1" (rust "db-secret-fetch" "from-clojure" rust-role))
+            (check "neither fetches for a Role without a grant"
+                   ["error: secret_access_not_granted" "error: secret_access_not_granted"]
+                   [(rust "db-secret-fetch" "from-rust" rust-role) (clj-fetch "from-clojure" clj-role)])
+            (check "both list the same metadata, each fetch recorded as the last read"
+                   (json/read-str (rust "db-secret-list")) (clj-list))
+            (check "the listing as Rust gives it"
+                   [["from-clojure" 1 "active" (micros in-an-hour) rust-role false]
+                    ["from-rust" 1 "active" (micros in-a-day) clj-role false]]
+                   (mapv (fn [{:strs [name version status expires_at last_read_by last_read_at]}]
+                           [name version status expires_at last_read_by (nil? last_read_at)])
+                         (json/read-str (rust "db-secret-list"))))
+            (check "Clojure rotates the secret Rust stored" 2
+                   (:version (secrets/put-secret-value! app "safe" "from-rust" (secrets/secret-value "clj-value-2"))))
+            (check "Rust stores the next version of the secret Clojure stored" "2"
+                   (rust "db-secret-put" "from-clojure" "rust-value-2"))
+            (check "each destroyed the key of the version the other stored" ["destroyed" "destroyed" "active" "active"]
+                   [(key-status "from-rust" 1) (key-status "from-clojure" 1) (key-status "from-rust" 2) (key-status "from-clojure" 2)])
+            (secrets/grant-secret-access! app "safe" "from-rust" rust-role)
+            (rust "db-secret-grant" "from-clojure" clj-role)
+            (check "each fetches the version the other stored"
+                   ["clj-value-2" "rust-value-2"]
+                   [(rust "db-secret-fetch" "from-rust" rust-role) (clj-fetch "from-clojure" clj-role)])
+            (check "both list the rotated versions alike" (json/read-str (rust "db-secret-list")) (clj-list))
+            (let [held (promise) release (promise)
+                  holder (future (next.jdbc/with-transaction [tx ds]
+                                   (secrets/lock-secret! tx "safe" "from-rust")
+                                   (deliver held true)
+                                   @release))
+                  _ @held
+                  put (future (rust "db-secret-put" "from-rust" "rust-value-3"))]
+              (Thread/sleep 1000)
+              (check "Rust's change of a secret waits while Clojure holds its lock" false (realized? put))
+              (deliver release true)
+              @holder
+              (check "and goes on once it is released" "3" (deref put 30000 :timed-out)))
+            (check "Clojure fetches the version Rust stored after the lock" "rust-value-3" (clj-fetch "from-rust" clj-role))
+            (check "Rust revokes the secret Clojure stored" "2" (rust "db-secret-revoke" "from-clojure"))
+            (check "Clojure finds nothing to fetch" "error: secret_not_active" (clj-fetch "from-clojure" clj-role))
+            (check "Clojure revokes the secret Rust stored" 3 (:version (secrets/revoke-secret! app "safe" "from-rust")))
+            (check "Rust finds nothing to fetch, nor to revoke"
+                   ["error: secret_not_active" "error: secret_not_active"]
+                   [(rust "db-secret-fetch" "from-rust" rust-role) (rust "db-secret-revoke" "from-rust")])
+            (check "both keys destroyed, and neither lists anything" [["destroyed" "destroyed"] [] []]
+                   [[(key-status "from-rust" 3) (key-status "from-clojure" 2)] (json/read-str (rust "db-secret-list")) (clj-list)]))
           (finally (skilj/stop! app)))))
     (when url
       ;; Blobs in one database: each side reads what the other uploaded,

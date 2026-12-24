@@ -276,6 +276,30 @@ with the key provider, after which the option can be removed. Until then `start!
 start without it (`encryption_legacy_master_key_required`), or with a key that opens none of
 them (`encryption_legacy_master_key_changed`).
 
+**Secrets.** Credentials an adapter needs, such as an OAuth refresh token or an API key, are
+kept as skilj keeps them (docs/architecture.md §211): versioned, sealed under a data key of
+their own, and fetched only by a Role granted that one secret, never by a normal read:
+
+```clojure
+(skilj/put-secret-value! app "crm" "github-oauth" (skilj/secret-value token)
+                         {:expires-at (.plusSeconds (java.time.Instant/now) 3600)})
+(skilj/grant-secret-access! app "crm" "github-oauth" adapter-role-id)
+(with-open [v (skilj/fetch-secret-value! app "crm" "github-oauth" adapter-role-id)]
+  (call-github (skilj/expose v)))
+```
+
+Storing a value again makes the next version and destroys the previous version's data key in
+the same transaction, so the old value is gone for good. `revoke-secret!` does the same to
+the active version without a successor. A fetch checks the grant first: a Role without one
+gets `:secret-access-not-granted`, whether the secret exists or not, and an admin has no
+override. The fetch is recorded on the version as its last read (`active-secret` and
+`active-secrets` show that with the rest of the metadata, never the value). Expiry is advisory:
+`secret-needs-refresh?` says when to refresh, and a fetch still answers an expired version. A
+`SecretValue` prints and logs as `#<SecretValue>`, JSON refuses to serialize it, and closing it
+overwrites its characters. The strings `expose` returns are the caller's to look after.
+Instances of skilj (Rust) fetch what skilj-clj stores, and the other way round, which
+`scripts/encryption-interop.sh` checks.
+
 **Retractions and doubts.** A decision can say an earlier event is no longer endorsed, or
 under investigation, by appending skilj's built-in `EventRetracted`, `EventDoubted` or
 `DoubtLifted`. Declare `:retractions` and `:doubts` on the bounded context (`true`, or the
@@ -472,6 +496,8 @@ stored or registered, and the steps run in the order given.
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
+| `(skilj/put-secret-value! app ctx name value opts?)` | Stores the next version of a secret (`value` from `skilj/secret-value`), rotating the one before it. `opts`: `:expires-at`. Returns its metadata. `revoke-secret!` ends the active version. |
+| `(skilj/fetch-secret-value! app ctx name role-id)` | The secret's value as a `SecretValue` (`skilj/expose` for its text), for a Role granted it with `grant-secret-access!` (`revoke-secret-access!` ends that). `active-secret` and `active-secrets` give the metadata. |
 | `(skilj/read-blob app ctx id)` | `{:reference .. :stream ..}`, the bytes checked against the reference as they're read, or nil when the blob is gone. |
 | `(skilj/collect-blobs! app)` | One collection pass now, as the worker runs every minute: orphans past the grace deleted, deleted blobs' bytes removed. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
