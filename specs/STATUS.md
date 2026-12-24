@@ -270,6 +270,16 @@ listed here as a gap.
   refuses it) it serves the OAuth protected-resource metadata and accepts only JWTs issued
   for that URL. Checked against the Rust demo server's endpoint, status, headers and body
   text (`scripts/agent-conformance.sh`).
+- The read-only MCP server for debugging (skilj's `skilj::mcp::run`, docs/architecture.md §262,
+  outside the spec): `skilj.mcp/run` serves an application's own declarations over stdio, with
+  `list_bounded_contexts`, `describe_bounded_context`, `read_events`, `command_history` (the
+  declared consistency query, snapshot items and blind tags, a blind tag derived only as stored,
+  checked with startup's reading check on every call) and `replay_command` (`DryRunCommand`,
+  refused for a sensitive command type or history, and for a blind tag it can't derive; an
+  accepted decision whose events would be encrypted shows none). Every connection read only,
+  every payload redacted as skilj redacts it, the database password scrubbed from everything
+  sent, and `mcp agent-tools`. Checked case by case, byte for byte, against the Rust demo's
+  `mcp` binary on one database (`scripts/mcp-conformance.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -309,5 +319,11 @@ listed here as a gap.
   `:credentials` function and doesn't send those settings.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
+- The debugging MCP server has five of skilj's six tools: `reconciliation_state` previews
+  startup with skilj's doctor (§259) and upgrade preflight (§249), which skilj-clj doesn't
+  have. Its instructions don't name that tool, and the hint for a command type the database
+  lacks says to start the application, where skilj's says to see `reconciliation_state`.
+  There is no `--local`, since skilj-clj has no local mode, and an exception thrown by the
+  application's code answers `<tool> threw <exception>` where skilj answers a caught panic.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
   answers it with an "invalid item for enum" error (a bug in skilj).

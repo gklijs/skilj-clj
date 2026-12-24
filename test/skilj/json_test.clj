@@ -11,6 +11,18 @@
          (json/write-str {"a" {:y "z" :x [1 {:c true :b nil}]}})))
   (is (= "{\"B\":1,\"a\":2}" (json/write-str {:a 2 :B 1})) "byte order: upper case first"))
 
+(deftest escapes-like-serde-json
+  ;; serde_json's ESCAPE table: `"` and `\`, the five short forms, every other
+  ;; control character as \u00XX with lowercase hex, and nothing else - not
+  ;; DEL, not `/`, nothing beyond ASCII.
+  (let [short-forms {8 "\\b" 9 "\\t" 10 "\\n" 12 "\\f" 13 "\\r" 34 "\\\"" 92 "\\\\"}]
+    (doseq [c (range 0 128)
+            :let [s (str (char c))]]
+      (is (= (str "\"" (or (short-forms c) (when (< c 32) (format "\\u%04x" c)) s) "\"")
+             (json/write-str s))
+          (str "character " c))))
+  (is (= "\"\\u001f/é\u2028😀\"" (json/write-str "\u001f/é\u2028😀")) "U+2028 stays as it is"))
+
 (deftest reads-both-ways
   (is (= {"a" 1} (json/read-str "{\"a\":1}")))
   (is (= {:a 1} (json/read-keywordized "{\"a\":1}"))))

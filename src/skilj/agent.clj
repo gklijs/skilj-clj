@@ -135,22 +135,11 @@
                  (.getProperty (doto (java.util.Properties.) (.load in)) "version")))
              "dev")))
 
-(defn- pretty
-  "JSON as serde_json's `to_string_pretty` writes it."
-  ([x] (pretty (json/canonical x) ""))
-  ([x indent]
-   (let [deeper (str indent "  ")
-         block (fn [open close items] (str open "\n" deeper (str/join (str ",\n" deeper) items) "\n" indent close))]
-     (cond
-       (and (map? x) (seq x)) (block "{" "}" (map (fn [[k v]] (str (json/write-str k) ": " (pretty v deeper))) x))
-       (and (sequential? x) (seq x)) (block "[" "]" (map #(pretty % deeper) x))
-       :else (json/write-str x)))))
-
 (defn- success [id result] {"jsonrpc" "2.0" "id" id "result" result})
 (defn- rpc-error [id code message] {"jsonrpc" "2.0" "id" id "error" {"code" code "message" message}})
 
 (defn- tool-result [error? structured]
-  {"content" [{"type" "text" "text" (pretty structured)}] "structuredContent" structured "isError" error?})
+  {"content" [{"type" "text" "text" (json/write-pretty structured)}] "structuredContent" structured "isError" error?})
 
 (defn- invalid-params [message] (throw (ex-info message {::invalid-params message})))
 

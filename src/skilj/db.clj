@@ -29,19 +29,25 @@
 
 (defn datasource
   "A pooled DataSource from a URL string, a map with `:jdbc-url`/`:username`/
-  `:password`/`:maximum-pool-size`, or an existing DataSource (returned as is)."
-  ^DataSource [spec]
-  (if (instance? DataSource spec)
-    spec
-    (let [{:keys [jdbc-url username password maximum-pool-size]}
-          (if (string? spec) (parse-url spec) spec)
-          config (doto (HikariConfig.)
-                   (.setJdbcUrl jdbc-url)
-                   (.setMaximumPoolSize (or maximum-pool-size 10))
-                   (.setPoolName "skilj"))]
-      (when username (.setUsername config username))
-      (when password (.setPassword config password))
-      (HikariDataSource. config))))
+  `:password`/`:maximum-pool-size`, or an existing DataSource (returned as is).
+  With `:read-only? true` every connection starts with
+  `default_transaction_read_only` on, as skilj's `connect_read_only`: Postgres
+  then refuses every write and DDL statement on it."
+  (^DataSource [spec] (datasource spec {}))
+  (^DataSource [spec {:keys [read-only?]}]
+   (if (instance? DataSource spec)
+     spec
+     (let [{:keys [jdbc-url username password maximum-pool-size]}
+           (if (string? spec) (parse-url spec) spec)
+           config (doto (HikariConfig.)
+                    (.setJdbcUrl jdbc-url)
+                    (.setMaximumPoolSize (or maximum-pool-size 10))
+                    (.setPoolName (if read-only? "skilj-read-only" "skilj")))]
+       (when username (.setUsername config username))
+       (when password (.setPassword config password))
+       ;; A session setting, so a URL's own `options` can't displace it.
+       (when read-only? (.setConnectionInitSql config "SET default_transaction_read_only = on"))
+       (HikariDataSource. config)))))
 
 (defn close-datasource [ds]
   (when (instance? HikariDataSource ds) (.close ^HikariDataSource ds)))

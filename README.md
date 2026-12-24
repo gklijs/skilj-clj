@@ -604,6 +604,52 @@ claude mcp add --transport http wallet https://api.example.com/v1/mcp \
 `scripts/agent-conformance.sh` compares the answers with the Rust demo server's. skilj's
 docs/ai-agents.md says more about running one behind an agent.
 
+## A debugging MCP server
+
+When a command is rejected during development, an agent can ask the application's own
+read-only MCP server why, instead of guessing from the error or writing SQL. It is skilj's
+`skilj::mcp::run`: serve it from an entry point of the application's own, with the config the
+application gives `start!`, as `examples/wallet/mcp.clj` does:
+
+```clojure
+(defn -main [& args]
+  (System/exit (skilj.mcp/run args config)))   ; DATABASE_URL, or the config's :database-url
+```
+
+```sh
+claude mcp add wallet -- clojure -M:example-mcp
+```
+
+It speaks MCP over standard input and output, and offers five tools:
+
+- `list_bounded_contexts` and `describe_bounded_context`: what the database stores, type by
+  type, with schemas, tag mappings and protected fields.
+- `read_events`: a bounded context's newest events, narrowed by type and tags, each with
+  whether it was retracted or is in doubt.
+- `command_history`: the events a command would be decided on, read with the command type's
+  declared consistency query (or the default one), its snapshot items and its blind tags.
+- `replay_command`: decide replayed on that history, writing nothing: the events it would
+  append, or the rejection.
+
+It writes nothing: every connection has `default_transaction_read_only` on. It decrypts
+nothing: sensitive fields show as `[redacted: sensitive]` and private ones as
+`[redacted: private]`, and a replay is refused when the command type or its history has a
+sensitive field. It still shows every event to whoever runs it, so use it on local and
+development databases, never in production.
+
+- A blind tag is derived only with the configured `:blind-index-key`, and only when the
+  stored tag's fingerprint matches it. Otherwise the history is read without that tag,
+  `exact: false` says why, and nothing is replayed.
+- While it serves, `System/out` goes to standard error, so nothing the application prints
+  mixes with the protocol.
+- `mcp agent-tools` (`(skilj.mcp/run ["agent-tools"] config)`) prints the tool definitions of
+  the command types marked `:agent-callable`, connecting to nothing.
+- skilj's sixth tool, `reconciliation_state`, previews startup with skilj's doctor, which
+  skilj-clj doesn't have. Nor is there skilj's `--local`: set `DATABASE_URL`.
+
+`scripts/mcp-conformance.sh` sends 120 cases to the Rust demo's server and to skilj-clj's,
+on one database, and compares what each writes back, byte for byte.
+
 ## Running Rust and Clojure side by side
 
 - **Declare a shared projection in both, with the same fold, keys and initial state.** A sync
@@ -632,10 +678,11 @@ docs/ai-agents.md says more about running one behind an agent.
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: broker
-bridges, and the read-only MCP server for debugging. The tables for all of these exist, since the schema is skilj's, and Rust instances
-keep using them. `specs/STATUS.md` has the
-details, by the specification's rule names.
+The Rust library is much larger than this port. Not here: broker bridges, skilj's doctor
+and upgrade preflight (and with them the debugging server's `reconciliation_state`), and
+local mode's embedded Postgres. The tables for all of these exist, since the schema is
+skilj's, and Rust instances keep using them. `specs/STATUS.md` has the details, by the
+specification's rule names.
 
 ## Building and testing
 
@@ -664,6 +711,10 @@ scripts/graphql-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 
 # the agent endpoint, request by request against the Rust demo server's
 scripts/agent-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# the debugging MCP server, case by case against the Rust demo's (cargo build -p skilj-demo
+# --bin server --bin mcp first)
+scripts/mcp-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 ```
 
 Some behaviour is checked against recorded Rust output: `test/skilj/serde_numbers.tsv`

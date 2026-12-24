@@ -2,10 +2,13 @@
   "JSON as skilj (Rust) writes it: compact, object keys sorted by their UTF-8
   bytes - what serde_json's default `Value` (a BTreeMap) produces. Payloads are
   stored as this text, so the same payload written from Clojure or from Rust
-  is the same string. Numbers are written as serde_json writes them too (see
-  `number-text`)."
-  (:require [jsonista.core :as j])
+  is the same string. Numbers and strings are written as serde_json writes
+  them too (see `number-text`; a control character as `\\n` or `\\u001f`)."
+  (:require [clojure.string :as str]
+            [jsonista.core :as j])
   (:import (com.fasterxml.jackson.core JsonGenerator)
+           (com.fasterxml.jackson.core.json JsonWriteFeature)
+           (com.fasterxml.jackson.databind ObjectMapper)
            (java.math BigDecimal BigInteger)
            (java.nio.charset StandardCharsets)
            (java.util Arrays Comparator Locale)))
@@ -95,8 +98,16 @@
   (into {} (map (fn [c] [c (fn [n ^JsonGenerator gen] (.writeNumber gen (number-text n)))]))
         [Double Float BigDecimal BigInteger clojure.lang.BigInt clojure.lang.Ratio]))
 
-(def ^:private string-keys (j/object-mapper {:encoders number-encoders}))
-(def ^:private keyword-keys (j/object-mapper {:decode-key-fn true :encoders number-encoders}))
+(defn- serde-escapes
+  "`mapper` escaping a control character as serde_json does: `\\u001f`, with
+  lowercase hex digits, where Jackson writes `\\u001F`. The other escapes
+  (`\\\"`, `\\\\`, `\\b`, `\\t`, `\\n`, `\\f`, `\\r`, nothing else) are already serde's."
+  ^ObjectMapper [^ObjectMapper mapper]
+  (.configure (.getFactory mapper) (.mappedFeature JsonWriteFeature/WRITE_HEX_UPPER_CASE) false)
+  mapper)
+
+(def ^:private string-keys (serde-escapes (j/object-mapper {:encoders number-encoders})))
+(def ^:private keyword-keys (serde-escapes (j/object-mapper {:decode-key-fn true :encoders number-encoders})))
 
 (def ^:private utf8-order
   (reify Comparator
@@ -132,6 +143,18 @@
   `array-map`, and pass payloads through `canonical` first."
   ^String [x]
   (j/write-value-as-string x string-keys))
+
+(defn write-pretty
+  "JSON as serde_json's `to_string_pretty` writes a `Value`: sorted keys, two
+  spaces per level, `[]` and `{}` when empty."
+  (^String [x] (write-pretty (canonical x) ""))
+  (^String [x indent]
+   (let [deeper (str indent "  ")
+         block (fn [open close items] (str open "\n" deeper (str/join (str ",\n" deeper) items) "\n" indent close))]
+     (cond
+       (and (map? x) (seq x)) (block "{" "}" (map (fn [[k v]] (str (write-str k) ": " (write-pretty v deeper))) x))
+       (and (sequential? x) (seq x)) (block "[" "]" (map #(write-pretty % deeper) x))
+       :else (write-str x)))))
 
 (defn read-str
   "Parses JSON with string keys - how tag mappings and queries address fields."

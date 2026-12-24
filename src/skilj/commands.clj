@@ -182,8 +182,10 @@
   `:tags`, its `:consistency-query`, the effective `:query`, the items whose
   events decide is handed (`:decided-on`) and the bounded context's declared
   snapshots (`:snapshot-defs`)."
-  [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload blind-index]}]
-  (check-writable! ds context)
+  [ds context command-type payload definition {:keys [correlation-id causation-id raw-payload blind-index any-status?]}]
+  ;; A replay that writes nothing reads an archived context too, as skilj's
+  ;; read_command_history does.
+  (when-not any-status? (check-writable! ds context))
   (ids/check-correlation-ids! correlation-id causation-id)
   (let [ct (or (registry/command-type ds context command-type)
                (fail :unregistered-command-type
@@ -214,6 +216,30 @@
      :decided-on (q/decided-on consistency-query tags)
      :snapshot-defs (:snapshot-defs definition)}))
 
+(defn read-history
+  "The history a command of the stored type `ct` with `payload-json` would be
+  decided on, read without deciding and without writing - skilj's
+  `read_command_history`, what the debugging MCP server's `command_history`
+  and `replay_command` show (docs/architecture.md §262). `definition` is the
+  command type's code side, nil when this process doesn't declare it: the
+  query is then the default, one item per consistency tag. Doesn't check that
+  the bounded context is active. Returns the consistency `:tags`, the
+  `:consistency-query` derived from the definition's, the `:matching-events`
+  decide is handed and the `:states` of the query's snapshot items."
+  [ds context ct payload-json definition blind-index]
+  (let [parsed (json/read-str payload-json)
+        blinder (blind/blinder blind-index context)
+        tags (q/derive-tags (mapv q/json->mapping (json/read-str (:tag_mappings ct))) parsed blinder context)
+        consistency-query (if-let [mappings (:consistency-query definition)]
+                            (q/derive-query mappings parsed blinder context)
+                            [])
+        {read-events :events states :states}
+        (read-for-decision ds context (q/effective-query consistency-query tags) (:snapshot-defs definition))]
+    {:tags tags
+     :consistency-query consistency-query
+     :matching-events (q/select-matching (q/decided-on consistency-query tags) read-events)
+     :states states}))
+
 (defn dry-run
   "What decide would say about the command right now - skilj's DryRunCommand,
   in-process. Nothing is written, no sequence taken and no idempotency key
@@ -221,7 +247,8 @@
   append (type checked, payload validated, tags derived, but no sequence), or
   `{:accepted false :kind .. :reason ..}`; either way with the last 1000
   `:matching-events` decide saw. `opts` as `submit!` takes them; only
-  `:authorise` and the ids are read."
+  `:authorise`, the ids, `:key-service`, `:blind-index` and `:any-status?` (an
+  archived bounded context too) are read."
   [ds context command-type payload definition {:keys [authorise key-service] :as opts}]
   (let [{:keys [decide payload query decided-on snapshot-defs ct tags] :as prepared}
         (prepare ds context command-type payload definition opts)

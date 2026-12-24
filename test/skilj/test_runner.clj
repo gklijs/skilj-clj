@@ -18,6 +18,7 @@
     skilj.federation-test
     skilj.agent-tools-test
     skilj.agent-test
+    skilj.mcp-test
     skilj.blobs-test
     skilj.snapshots-test
     skilj.upcast-test

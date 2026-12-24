@@ -344,6 +344,73 @@
     (and (instance? java.sql.SQLException cause)
          (contains? #{"42P01" "3F000"} (.getSQLState ^java.sql.SQLException cause)))))
 
+(defn- stored-tag-problem
+  "What startup refuses about `stored-tag` of `context`, declared as
+  `declared`, or nil."
+  [idx context {:keys [tag-key normalizer-version key-generation key-fingerprint]} declared]
+  (cond
+    (not= normalizer-version (:normalizer-version declared))
+    (error :blind-normalizer-changed
+           (str "blind tag `" tag-key "` is stored with normalizer version " normalizer-version
+                ", this process declares " (:normalizer-version declared))
+           {:tag-key tag-key :stored normalizer-version :declared (:normalizer-version declared)})
+
+    (> key-generation (current-generation idx))
+    (error :blind-index-key-not-configured
+           (str "blind tag `" tag-key "` of bounded context `" context "` is at key generation "
+                key-generation ", and this process has no blind_index_key for it")
+           {:bounded-context context :tag-key tag-key :generation key-generation})
+
+    :else
+    (do (observe-generation! idx context tag-key key-generation)
+        (let [fp (chain-fingerprint idx context tag-key key-generation)]
+          (when (and fp key-fingerprint (not= key-fingerprint fp))
+            (error :blind-index-key-changed
+                   (str "blind tag `" tag-key "` of bounded context `" context "` was hashed with a "
+                        "different blind_index_key than this process's")
+                   {:bounded-context context :tag-key tag-key}))))))
+
+(defn stored-problems
+  "skilj's `stored_blind_tag_problems`: the checks of `check-stored!`, reading
+  only, in every bounded context declaring a blind tag or created from a
+  template that does. Every problem, not just the first; with `first-only?`,
+  as startup asks, it stops reading at the first. Loads each stored
+  generation it gets to into `idx`. Returns `{:problems [{:context :tag-key
+  :error}] :missing [[context tag-key fingerprint]] :pending [{:context
+  :declaring :tag-key :generation}]}`: the refusals (ex-infos), the
+  fingerprints startup records, and the constraints behind the current key."
+  [ds idx first-only?]
+  (let [declarations (:declarations idx)
+        declaring (into #{} (map first) (keys declarations))
+        stop? (fn [acc] (and first-only? (seq (:problems acc))))
+        check-tag (fn [acc context effective {:keys [tag-key key-generation key-fingerprint] :as stored-tag}]
+                    (if-let [declared (get declarations [effective tag-key])]
+                      (if-let [problem (stored-tag-problem idx context stored-tag declared)]
+                        (update acc :problems conj {:context context :tag-key tag-key :error problem})
+                        (if-let [fp (chain-fingerprint idx context tag-key key-generation)]
+                          (cond-> acc
+                            (nil? key-fingerprint) (update :missing conj [context tag-key fp])
+                            (< key-generation (current-generation idx))
+                            (update :pending conj {:context context :declaring effective :tag-key tag-key
+                                                   :generation key-generation}))
+                          acc))
+                      acc))]
+    (if (empty? declarations)
+      {:problems [] :missing [] :pending []}
+      (reduce (fn [acc {:keys [name dispatch_template]}]
+                (let [effective (or dispatch_template name)]
+                  (cond
+                    (stop? acc) (reduced acc)
+                    (not (declaring effective)) acc
+                    :else (reduce (fn [acc stored-tag]
+                                    (if (stop? acc) (reduced acc) (check-tag acc name effective stored-tag)))
+                                  acc
+                                  ;; Deleted since the listing.
+                                  (try (stored ds name)
+                                       (catch Exception e (if (missing-relation? e) [] (throw e))))))))
+              {:problems [] :missing [] :pending []}
+              (db/query ds ["SELECT name, dispatch_template FROM bounded_contexts ORDER BY name"])))))
+
 (defn check-stored!
   "skilj's `check_stored_blind_tags`: refuses to start when a declared blind
   tag's normalizer version differs from the stored one, its stored
@@ -353,46 +420,12 @@
   tenant's creator couldn't, and returns the constraints behind the current
   key: `[{:context :declaring :tag-key :generation}]`."
   [ds idx]
-  (let [declarations (:declarations idx)
-        declaring (into #{} (map first) (keys declarations))
-        current (current-generation idx)
-        missing (atom [])
-        pending (atom [])]
-    (when (seq declarations)
-      (doseq [{:keys [name dispatch_template]}
-              (db/query ds ["SELECT name, dispatch_template FROM bounded_contexts ORDER BY name"])
-              :let [effective (or dispatch_template name)]
-              :when (declaring effective)
-              stored-tag (try (stored ds name)
-                              (catch Exception e (if (missing-relation? e) [] (throw e))))
-              :let [{:keys [tag-key normalizer-version key-generation key-fingerprint]} stored-tag
-                    declared (get declarations [effective tag-key])]
-              :when declared]
-        (when (not= normalizer-version (:normalizer-version declared))
-          (throw (error :blind-normalizer-changed
-                        (str "blind tag `" tag-key "` is stored with normalizer version " normalizer-version
-                             ", this process declares " (:normalizer-version declared))
-                        {:tag-key tag-key :stored normalizer-version :declared (:normalizer-version declared)})))
-        (when (> key-generation current)
-          (throw (error :blind-index-key-not-configured
-                        (str "blind tag `" tag-key "` of bounded context `" name "` is at key generation "
-                             key-generation ", and this process has no blind_index_key for it")
-                        {:bounded-context name :tag-key tag-key :generation key-generation})))
-        (observe-generation! idx name tag-key key-generation)
-        (let [fp (chain-fingerprint idx name tag-key key-generation)]
-          (cond
-            (and key-fingerprint (not= key-fingerprint fp))
-            (throw (error :blind-index-key-changed
-                          (str "blind tag `" tag-key "` of bounded context `" name "` was hashed with a "
-                               "different blind_index_key than this process's")
-                          {:bounded-context name :tag-key tag-key}))
-            (nil? key-fingerprint) (swap! missing conj [name tag-key fp])))
-        (when (< key-generation current)
-          (swap! pending conj {:context name :declaring effective :tag-key tag-key :generation key-generation})))
-      (doseq [[context tag-key fp] @missing]
-        (db/execute! ds [(str "UPDATE " (db/schema-ident context) ".blind_tags SET key_fingerprint = ?"
-                              " WHERE tag_key = ? AND key_fingerprint IS NULL") fp tag-key])))
-    @pending))
+  (let [{:keys [problems missing pending]} (stored-problems ds idx true)]
+    (when-let [{:keys [error]} (first problems)] (throw error))
+    (doseq [[context tag-key fp] missing]
+      (db/execute! ds [(str "UPDATE " (db/schema-ident context) ".blind_tags SET key_fingerprint = ?"
+                            " WHERE tag_key = ? AND key_fingerprint IS NULL") fp tag-key]))
+    pending))
 
 (defn- mapped-in-the-clear? [tx context tag-key]
   (let [s (db/schema-ident context)
