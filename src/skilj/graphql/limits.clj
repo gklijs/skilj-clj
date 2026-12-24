@@ -8,6 +8,7 @@
   `query_too_complex`, and an operation selecting too many expensive fields
   with `query_too_expensive`), then async-graphql's complexity and depth
   limits, both measured over every operation and fragment of the document."
+  (:require [skilj.graphql.federation :as federation])
   (:import (graphql.language Document Field FragmentDefinition FragmentSpread InlineFragment
                              OperationDefinition SelectionSet)))
 
@@ -21,16 +22,22 @@
    :websocket-init-timeout (java.time.Duration/ofSeconds 10)
    :websocket-ping-interval (java.time.Duration/ofSeconds 30)})
 
-(defn of
-  "The limits an engine was started with, over skilj's defaults."
-  [engine]
-  (merge defaults (:graphql-limits engine)))
-
 (def expensive-fields
   "skilj's `EXPENSIVE_FIELDS`: the fields whose cost scales with stored
   history rather than with the query itself."
   #{"queryEvents" "searchUsedTags" "countEvents" "fetchCommands" "projection" "parkedDeliveries"
     "commandProposals" "dryRunCommand" "capabilityHistory" "_entities"})
+
+(def ^:private expensive-under
+  "The expensive fields as a prefix names them; `_entities` never has one."
+  (memoize (fn [prefix] (into #{} (map #(if (= "_entities" %) % (federation/root-name prefix %))) expensive-fields))))
+
+(defn of
+  "The limits an engine was started with, over skilj's defaults, with the
+  expensive fields under its names."
+  [engine]
+  (assoc (merge defaults (:graphql-limits engine))
+         :expensive-fields (expensive-under (federation/prefix-of engine))))
 
 (def ^:private max-expanded-selections 10000)
 (def ^:private max-recursive-depth 32)
@@ -49,7 +56,7 @@
   "skilj's `count_expensive`: an iterative walk of `set`, fragments expanded,
   visiting at most what `remaining` (a volatile, shared across the document)
   allows, and no deeper than skilj's recursive depth."
-  [fragments ^SelectionSet set remaining]
+  [fragments ^SelectionSet set expensive remaining]
   (loop [stack (list [set 0]) n 0]
     (if-let [[set depth] (first stack)]
       (do
@@ -62,7 +69,7 @@
                         (vswap! remaining dec)
                         (condp instance? selection
                           Field (let [^Field f selection
-                                      n (cond-> n (expensive-fields (.getName f)) inc)]
+                                      n (cond-> n (contains? expensive (.getName f)) inc)]
                                   [n (if (seq (selections (.getSelectionSet f)))
                                        (conj pushed [(.getSelectionSet f) (inc depth)])
                                        pushed)])
@@ -106,19 +113,20 @@
   [limits ^String query]
   (when-let [^Document document (try (.parseDocument (graphql.parser.Parser.) (str query))
                                      (catch Exception _ nil))]
-    (let [{:keys [max-expensive-fields max-complexity max-depth]} limits
+    (let [{:keys [max-expensive-fields max-complexity max-depth] expensive :expensive-fields
+           :or {expensive expensive-fields}} limits
           fragments (fragments-of document)
           remaining (volatile! max-expanded-selections)]
       (try
         (doseq [^OperationDefinition o (.getDefinitionsOfType document OperationDefinition)]
-          (let [n (count-expensive fragments (.getSelectionSet o) remaining)]
+          (let [n (count-expensive fragments (.getSelectionSet o) expensive remaining)]
             (when (> n max-expensive-fields)
               (throw (budget-error "query_too_expensive"
                                    (str "this query selects " n " expensive fields; at most "
                                         max-expensive-fields " are allowed per request"))))))
         ;; Validation also visits definitions that no operation selects.
         (doseq [^FragmentDefinition f (vals fragments)]
-          (count-expensive fragments (.getSelectionSet f) remaining))
+          (count-expensive fragments (.getSelectionSet f) expensive remaining))
         (let [[complexity depth] (measure document fragments)]
           (cond
             (> complexity max-complexity) [nil "Query is too complex."]

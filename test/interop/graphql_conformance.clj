@@ -140,6 +140,11 @@
                                            "required" ["amount" "account"]})]
     [["epoch" :reader "{ epoch }"]
      ["epoch" :anonymous "{ epoch }"]
+     ["a refused mutation between two accepted ones" :admin
+      "mutation($p: String!) { a: submitCommand(boundedContext: \"banking\", commandTypeName: \"DepositMoney\", payload: $p) { accepted } b: revokeToken(tokenId: \"nope\") { __typename } c: submitCommand(boundedContext: \"banking\", commandTypeName: \"DepositMoney\", payload: $p) { accepted } }"
+      {"p" "{\"account_id\":\"mix-%u\",\"amount\":5}"}]
+     ["a refused field next to another" :reader "{ a: __typename listPrivateFieldGrants(boundedContext: \"courses\") { id } }"]
+     ["refused fields only" :reader "{ a: listPrivateFieldGrants(boundedContext: \"courses\") { id } b: listPrivateFieldGrants(boundedContext: \"nowhere\") { id } }"]
      ["create a superadmin again" :anonymous "mutation { createSuperadmin(bootstrapSecret: \"x\", name: \"x\", externalSubject: \"x\") { id } }"]
      ["create a role" :superadmin (str "mutation { createRole(name: \"R %u\", superadmin: false, externalSubject: \"subject-%u\") " role " }")]
      ["create a role for a claimed subject" :superadmin (str "mutation { createRole(name: \"R\", superadmin: false, externalSubject: \"conformance-reader\") " role " }")]
@@ -451,6 +456,90 @@
      ["no subprotocol" (fn [_ _] [[:open nil] [:recv 1]])]
      ["no connection_init" (fn [_ _] [[:open "graphql-transport-ws"] [:recv 1]])]]))
 
+(defn- same-union-order
+  "A `_service` answer with the projections listed in one order: skilj lists
+  a union's members as Postgres returned the registrations."
+  [x]
+  (cond
+    (map? x) (into (sorted-map) (map (fn [[k v]] [k (same-union-order v)])) x)
+    (sequential? x) (mapv same-union-order x)
+    (string? x) (str/replace x #"(union \w*ProjectionResult = )(.*)"
+                             (fn [[_ head members]] (str head (str/join " | " (sort (str/split members #" \| "))))))
+    :else x))
+
+(defn- federated-cases
+  "[name caller query variables operation-name] for servers that are
+  federation subgraphs under the prefix `demo`, each `%u` as in `cases`."
+  []
+  (let [entities "query($r: [_Any!]!) { _entities(representations: $r) { __typename ... on Demobanking_AccountBalance { projectionKey balance asOfSequence } } }"
+        balance (fn [k] {"__typename" "Demobanking_AccountBalance" "projectionKey" k})
+        admin-token "demoCreateCommandToken(boundedContext: \"banking\", commandTypeName: \"DepositMoney\") { __typename status commandType { __typename name } }"]
+    (concat
+     (for [who [:anonymous :superadmin :nobody :reader :admin]]
+       ["the published description" who "{ _service { sdl } }"])
+     [["the description, aliased and named" :anonymous "query SubgraphIntrospectQuery { s: _service { text: sdl __typename } __typename }"]
+      ["the description, by operation name" :anonymous "query A { demoEpoch } query B { _service { sdl } }" nil "B"]
+      ["the description, twice" :anonymous "{ _service { a: sdl b: sdl } }"]
+      ["the description, five times" :anonymous "{ _service { a: sdl b: sdl c: sdl d: sdl } }"]
+      ["the description, too deep" :anonymous "{ _service { sdl { a { b } } } }"]
+      ["the description, an expensive field" :anonymous "{ _service { queryEvents } }"]
+      ["the description, an unknown field" :anonymous "{ _service { nope } }"]
+      ["the description with another field, no caller" :anonymous "{ _service { sdl } __typename x: __typename }"]
+      ["the caller's own schema" :superadmin "{ _service { sdl } demoBoundedContexts { name } }"]
+      ["the caller's own schema" :admin "{ _service { sdl } demoProjections(boundedContext: \"banking\") { name } }"]
+      ["the caller's own schema" :reader "{ _service { sdl } demoListPrivateFieldGrants(boundedContext: \"banking\") { id } }"]
+      ["the caller's own schema" :nobody "{ s: _service { sdl } t: demoProjectionSchema(boundedContext: \"banking\", name: \"AccountBalance\") { name } }"]
+      ["_service in a fragment, no caller" :anonymous "{ ...F } fragment F on Query { _service { sdl } }"]
+      ["_service in a fragment" :reader "{ ...F } fragment F on Query { _service { sdl } }"]
+      ["_service in a fragment with another field, no caller" :anonymous "{ ...F t: __typename } fragment F on Query { _service { sdl } }"]
+      ["a nullable field refused next to another" :nobody "{ a: __typename t: demoProjectionSchema(boundedContext: \"banking\", name: \"AccountBalance\") { name } }"]
+      ["a nullable field refused alone" :nobody "{ demoProjectionSchema(boundedContext: \"banking\", name: \"AccountBalance\") { name } }"]
+      ["a required field refused next to another" :nobody "{ a: __typename demoListPrivateFieldGrants(boundedContext: \"banking\") { id } }"]
+      ["two nullable fields refused" :nobody "{ a: demoProjectionSchema(boundedContext: \"banking\", name: \"A\") { name } b: demoProjectionSchema(boundedContext: \"banking\", name: \"B\") { name } }"]
+      ["unprefixed root field" :superadmin "{ epoch }"]
+      ["a root field near a name" :reader "{ demoEpok }"]
+      ["the token union's member" :admin (str "mutation { " admin-token " }")]
+      ["a submission" :admin "mutation($p: String!) { demoSubmitCommand(boundedContext: \"banking\", commandTypeName: \"DepositMoney\", payload: $p) { __typename accepted } }"
+       {"p" "{\"account_id\":\"fed-%u\",\"amount\":5}"}]
+      ["a projection with its key" :reader "{ demoProjection(boundedContext: \"banking\", name: \"AccountBalance\", key: \"acc-1\") { __typename ... on Demobanking_AccountBalance { projectionKey balance } } }"]
+      ["a projection without a key" :reader "{ demoProjection(boundedContext: \"banking\", name: \"AccountBalance\") { ... on Demobanking_AccountBalance { projectionKey balance asOfSequence } } }"]
+      ["entities" :reader entities {"r" [(balance "acc-2") (balance "acc-1") (balance "unseen") (balance "acc-2")]}]
+      ["entities, none" :reader entities {"r" []}]
+      ["entities, written in the query" :reader "{ _entities(representations: [{__typename: \"Demobanking_AccountBalance\", projectionKey: \"acc-1\", other: [1, 2.5, true, null, X]}]) { ... on Demobanking_AccountBalance { balance } } }"]
+      ["entities, one of another type" :reader entities {"r" [(balance "acc-1") {"__typename" "DemoRole" "projectionKey" "x"}]}]
+      ["entities, no type" :reader entities {"r" [{"projectionKey" "x"}]}]
+      ["entities, no key" :reader entities {"r" [{"__typename" "Demobanking_AccountBalance"}]}]
+      ["entities, a key that's a number" :reader entities {"r" [(balance 5)]}]
+      ["entities, a type that's a number" :reader entities {"r" [{"__typename" 5 "projectionKey" "x"}]}]
+      ["entities, a type that's an enum" :reader "{ _entities(representations: [{__typename: X, projectionKey: \"a\"}]) { __typename } }"]
+      ["entities, not an object" :reader entities {"r" ["acc-1"]}]
+      ["entities, at the cap" :reader "query($r: [_Any!]!) { _entities(representations: $r) { __typename } }" {"r" (vec (repeat 1000 (balance "acc-1")))}]
+      ["entities, over the cap" :reader entities {"r" (vec (repeat 1001 (balance "acc-1")))}]
+      ["entities, as the admin" :admin entities {"r" [(balance "acc-1")]}]
+      ["entities, a superadmin without a grant" :superadmin "query($r: [_Any!]!) { _entities(representations: $r) { __typename } }"
+       {"r" [{"__typename" "Democourses_CourseRoster" "projectionKey" "c"}]}]
+      ["entities, no grant" :nobody "query($r: [_Any!]!) { _entities(representations: $r) { __typename } }" {"r" [(balance "acc-1")]}]
+      ["entities, no caller" :anonymous "query($r: [_Any!]!) { _entities(representations: $r) { __typename } }" {"r" [(balance "acc-1")]}]
+      ["expensive prefixed fields" :reader (str "{ " (str/join " " (for [i (range 11)] (str "a" i ": demoProjection(boundedContext: \"banking\", name: \"AccountBalance\") { __typename }"))) " }")]
+      ["expensive unprefixed names" :reader (str "{ " (str/join " " (for [i (range 11)] (str "a" i ": projection"))) " }")]
+      ["expensive entities" :reader (str "{ " (str/join " " (for [i (range 11)] (str "a" i ": _entities(representations: []) { __typename }"))) " }")]])))
+
+(defn- federated-ws-scenarios []
+  (let [init (fn [jwt] [:send {"type" "connection_init" "payload" {"Authorization" (str "Bearer " jwt)}}])
+        sub (fn [id query] [:send {"type" "subscribe" "id" id "payload" {"query" query}}])]
+    [["federated: projection updates"
+      (fn [post jwt]
+        [[:open "graphql-transport-ws"] (init jwt) [:recv 1]
+         (sub "p" "subscription { demoProjectionUpdates(boundedContext: \"banking\", name: \"AccountBalance\", key: \"fp-%u\") { __typename ... on Demobanking_AccountBalance { projectionKey balance } } }")
+         [:recv 1]
+         [:do #(post "mutation($p: String!) { demoSubmitCommand(boundedContext: \"banking\", commandTypeName: \"DepositMoney\", payload: $p) { accepted } }"
+                     {"p" "{\"account_id\":\"fp-%u\",\"amount\":5}"})]
+         [:recv 1] [:close]])]
+     ["federated: _service over a websocket"
+      (fn [_ jwt] [[:open "graphql-transport-ws"] (init jwt) [:recv 1] (sub "s" "{ _service { sdl } }") [:recv 2] [:close]])]
+     ["federated: _service over a websocket, no caller"
+      (fn [_ _] [[:open "graphql-transport-ws"] [:send {"type" "connection_init"}] [:recv 1] (sub "s" "{ _service { sdl } }") [:recv 2] [:close]])]]))
+
 (defn- written
   "What the servers wrote since the positions `at` (`{context sequence}`):
   the events of the admin and banking contexts, as type, payload, tags and
@@ -541,6 +630,8 @@
             (skilj/create-direct-event! app (:credential t) {:payload {:id "d1" :doc public :hidden private}}))
         callers {:anonymous nil :superadmin superadmin :nobody (sign "conformance-nobody")
                  :reader (sign "conformance-reader") :admin (sign demo-admin)}
+        ;; "direct" or "federated": that part only.
+        part (System/getenv "CONFORMANCE_PART")
         failures (atom 0)
         compared-events (atom 0)
         report (fn [name same? a b]
@@ -548,6 +639,7 @@
                  (when (and same? (System/getenv "SHOW_ANSWERS"))
                    (println "    " (let [x (pr-str a)] (subs x 0 (min 300 (count x))))))
                  (when-not same?
+                   (when (System/getenv "SHOW_DIFFS") (println "    all of rust:" (pr-str a)))
                    (swap! failures inc)
                    (let [[path x y] (first-difference a b [])]
                      (println "    at" (pr-str path))
@@ -556,6 +648,7 @@
                      (when-let [errs (and (map? b) (get b "errors"))]
                        (println "    clojure errors:" (let [s (pr-str errs)] (subs s 0 (min 700 (count s)))))))))]
     (try
+      (when (not= "federated" part)
       (doseq [[who jwt] callers]
         (let [rust (normalise-sdl (gs/sdl rust-url jwt))
               clj (normalise-sdl (gs/sdl clj-url jwt))]
@@ -652,7 +745,41 @@
                            (db/query (:ds app) [(str "SELECT * FROM bc_banking." table " WHERE " column
                                                      " LIKE ? ORDER BY " column) (str "%" unique "%")])))
               rust (rows "ZR") clj (rows "ZC")]
-          (report (str "rows stored in " table) (= rust clj) rust clj)))
+          (report (str "rows stored in " table) (= rust clj) rust clj))))
+      ;; Both as federation subgraphs under one prefix, on the same database.
+      (when-let [fed-rust (when (not= "direct" part) (System/getenv "RUST_FEDERATED_URL"))]
+        (let [fed-app (skilj/start! {:database-url url :client-id "graphql-conformance" :background? false
+                                     :contexts {"banking" (update banking/context :event-types conj document-filed)}
+                                     :identity-provider {:jwks-url (:url jwks) :issuer issuer :audiences [audience]}
+                                     :graphql-federation {:prefix "demo" :publish ["banking" "courses"]}})
+              fed-server (skilj/start-rest-server! fed-app {:host "127.0.0.1"})
+              fed-clj (str "http://127.0.0.1:" (:port fed-server) "/graphql")
+              answer (fn [to unique [_ who query vars op]]
+                       (-> (gs/post to (callers who) query (some-> vars json/write-str (str/replace "%u" unique) json/read-str) op)
+                           json/write-str (str/replace #"ZR|ZC" "%u") json/read-str mask same-union-order))]
+          (try
+            (doseq [[who jwt] callers]
+              (let [rust (normalise-sdl (gs/sdl fed-rust jwt)) clj (normalise-sdl (gs/sdl fed-clj jwt))]
+                (report (str "federated schema of " (name who)) (= rust clj) rust clj)))
+            (doseq [[n who :as c] (federated-cases)]
+              (let [rust (answer fed-rust "ZR" c) clj (answer fed-clj "ZC" c)]
+                (report (str "federated, " (name who) ": " n) (= rust clj) rust clj)))
+            (let [{:strs [data]} (gs/post fed-clj nil "{ _service { sdl } }")]
+              (report "federation-sdl is what _service answers" (= (get-in data ["_service" "sdl"]) (skilj/federation-sdl fed-app))
+                      (get-in data ["_service" "sdl"]) (skilj/federation-sdl fed-app)))
+            (doseq [[n steps-fn] (federated-ws-scenarios)]
+              (let [transcript (fn [to unique]
+                                 (let [fill #(some-> % json/write-str (str/replace "%u" unique) json/read-str)
+                                       post (fn [q vars] (gs/post to (callers :admin) q (fill vars)))]
+                                   (-> (ws/run (str/replace to #"^http" "ws")
+                                         (mapv (fn [[op arg :as step]] (if (= :send op) [:send (json/write-str (fill arg))] step))
+                                               (steps-fn post (callers :admin))))
+                                       json/write-str (str/replace #"ZR|ZC" "%u") json/read-str ws-mask same-union-order)))
+                    rust (transcript fed-rust "ZR") clj (transcript fed-clj "ZC")]
+                (report (str "websocket: " n) (= rust clj) rust clj)))
+            (finally
+              ((:stop fed-server))
+              (skilj/stop! fed-app)))))
       (finally
         ((:stop server))
         (skilj/stop! app)

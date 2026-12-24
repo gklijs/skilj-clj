@@ -15,8 +15,9 @@
 
 (defn post
   "Posts a GraphQL request; the parsed response."
-  [url jwt query & [variables]]
-  (let [body (json/write-str (cond-> {"query" query} variables (assoc "variables" variables)))
+  [url jwt query & [variables operation-name]]
+  (let [body (json/write-str (cond-> {"query" query} variables (assoc "variables" variables)
+                                     operation-name (assoc "operationName" operation-name)))
         req (cond-> (-> (HttpRequest/newBuilder (URI/create url)) (.header "content-type" "application/json")
                         (.POST (HttpRequest$BodyPublishers/ofString body)))
               jwt (.header "authorization" (str "Bearer " jwt)))]

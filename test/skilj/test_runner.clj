@@ -15,11 +15,13 @@
     skilj.integration-test
     skilj.graphql-test
     skilj.graphql-limits-test
+    skilj.federation-test
     skilj.blobs-test
     skilj.snapshots-test
     skilj.upcast-test
     skilj.master-keys-test
-    skilj.vault-test])
+    skilj.vault-test
+    skilj.s3-test])
 
 (defn run [& _]
   (apply require test-namespaces)

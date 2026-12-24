@@ -6,6 +6,7 @@
             [skilj.blind :as blind]
             [skilj.db :as db]
             [skilj.graphql :as g]
+            [skilj.graphql.federation :as federation]
             [skilj.ids :as ids]
             [next.jdbc :as jdbc]
             [skilj.json :as json]
@@ -889,56 +890,123 @@
   "skilj-graphql's `require_admitted`: the projection has a type in the
   caller's schema; else not found, or not in the schema."
   [ctx context name]
-  (when-not (get-in ctx [:projections (str context "_" name)])
+  ;; By the pair: another projection's type can have the name this one's would.
+  (when-not (some #(and (= context (:context %)) (= name (:projection %))) (vals (:projections ctx)))
     (when-not (projection-row (ds ctx) context name) (throw (not-found "Projection" name)))
     (throw (g/coded-error "projection_not_in_schema"
                           (str "projection " (json/write-ordered context) "/" (json/write-ordered name)
                                " has no GraphQL type in this schema (see the server log for why it was excluded)")))))
+
+(defn- readable-projection
+  "The registration of a projection the grant `gr` may read, and the
+  capability it requires: `[row capability]`."
+  [ctx gr context name]
+  (let [cap (requires-capability ctx context name)]
+    (when (and cap (not (contains? (:capabilities gr) cap))) (throw (not-found "Projection" name)))
+    [(or (projection-row (ds ctx) context name) (throw (not-found "Projection" name))) cap]))
+
+(defn- stored-instances
+  "The stored rows of a projection's instances `ks`, by key."
+  [ctx context name ks]
+  (into {} (map (juxt :key identity))
+        (db/query (ds ctx) [(str "SELECT key, state, owner, as_of_sequence FROM " (db/schema-ident context)
+                                 ".projection_state WHERE projection_name = ? AND key = ANY(?::text[])")
+                            name (into-array String ks)])))
+
+(defn- projection-instance
+  "skilj-graphql's `projection_instance`: the instance `key`, `stored` its
+  row (nil without one), as its ProjectionResult object, for the grant
+  `gr`."
+  [ctx gr context name key [row cap] stored caught-up?]
+  (let [state-json (or (:state stored)
+                       (some-> (:initial (declared-projection ctx context name)) json/write-str)
+                       "{}")]
+    (when (and (:owner_tag_key row) (:scope gr) (not= (:scope gr) (:owner stored)))
+      (throw (ex-info "scope" {:skilj/error :grant-scope-mismatch})))
+    (when (and cap (not (contains? (:capabilities gr) cap)))
+      (throw (ex-info "capability" {:skilj/error :capability-not-held})))
+    (when-not caught-up?
+      (throw (ex-info "timed out" {:skilj/error :projection-caught-up-timed-out})))
+    {"__typename" (str context "_" name)
+     "__key" key
+     "__state" (json/read-str state-json)
+     "__asOfSequence" (let [a (:as_of_sequence stored)] (when (and a (>= a 0)) a))}))
 
 (defn fetch-projection
   "skilj-graphql's `fetch_projection_result` for the grant `gr`: the
   instance `key` once the projection has caught up with `wait-for` (when
   given), as its ProjectionResult object."
   [ctx gr context name key wait-for]
-  (let [type-name (str context "_" name)
-        cap (requires-capability ctx context name)
-        s (db/schema-ident context)]
-    (when (and cap (not (contains? (:capabilities gr) cap))) (throw (not-found "Projection" name)))
-    (let [row (or (projection-row (ds ctx) context name) (throw (not-found "Projection" name)))
-          latest (or (:m (db/query-one (ds ctx) [(str "SELECT max(sequence) AS m FROM " s ".events")])) -1)]
-      (when (and wait-for (> wait-for latest))
-        (throw (g/coded-error "wait_for_sequence_not_committed"
-                              (str "waitForSequence " wait-for " is past the latest committed sequence "
-                                   latest " of " (json/write-ordered context)
-                                   " - pass a sequence already committed, such as one a submitted command triggered"))))
-      (let [caught-up (or (nil? wait-for)
-                          (loop [interval 20 waited 0]
-                            (let [c (:caught_up_to (projection-row (ds ctx) context name))]
-                              (cond (>= (or c -1) wait-for) true
-                                    (>= waited (get-in ctx [:engine :projection-query-wait-timeout-ms] 5000)) false
-                                    :else (do (Thread/sleep (long interval))
-                                              (recur (min 250 (* 2 interval)) (+ waited interval)))))))
-            stored (db/query-one (ds ctx) [(str "SELECT state, owner, as_of_sequence FROM " s
-                                                ".projection_state WHERE projection_name = ? AND key = ?") name key])
-            declared (declared-projection ctx context name)
-            state-json (or (:state stored)
-                           (some-> (:initial declared) json/write-str)
-                           "{}")]
-        (when (and (:owner_tag_key row) (:scope gr) (not= (:scope gr) (:owner stored)))
-          (throw (ex-info "scope" {:skilj/error :grant-scope-mismatch})))
-        (when (and cap (not (contains? (:capabilities gr) cap)))
-          (throw (ex-info "capability" {:skilj/error :capability-not-held})))
-        (when-not caught-up
-          (throw (ex-info "timed out" {:skilj/error :projection-caught-up-timed-out})))
-        {"__typename" type-name
-         "__state" (json/read-str state-json)
-         "__asOfSequence" (let [a (:as_of_sequence stored)] (when (and a (>= a 0)) a))}))))
+  (let [readable (readable-projection ctx gr context name)
+        latest (when wait-for
+                 (or (:m (db/query-one (ds ctx) [(str "SELECT max(sequence) AS m FROM " (db/schema-ident context) ".events")]))
+                     -1))]
+    (when (and wait-for (> wait-for latest))
+      (throw (g/coded-error "wait_for_sequence_not_committed"
+                            (str "waitForSequence " wait-for " is past the latest committed sequence "
+                                 latest " of " (json/write-ordered context)
+                                 " - pass a sequence already committed, such as one a submitted command triggered"))))
+    (let [caught-up? (or (nil? wait-for)
+                         (loop [interval 20 waited 0]
+                           (let [c (:caught_up_to (projection-row (ds ctx) context name))]
+                             (cond (>= (or c -1) wait-for) true
+                                   (>= waited (get-in ctx [:engine :projection-query-wait-timeout-ms] 5000)) false
+                                   :else (do (Thread/sleep (long interval))
+                                             (recur (min 250 (* 2 interval)) (+ waited interval)))))))]
+      (projection-instance ctx gr context name key readable (get (stored-instances ctx context name [key]) key)
+                           caught-up?))))
 
 (resolve! "projection"
           (fn [ctx {:strs [boundedContext name key waitForSequence]} _]
             (let [gr (read-grant! ctx boundedContext)]
               (require-admitted! ctx boundedContext name)
               (fetch-projection ctx gr boundedContext name (or key "") waitForSequence))))
+
+;; --- federation --------------------------------------------------------------------
+
+;; `_service` selected with other fields: the caller's own schema, and nothing
+;; for a caller without a credential. Selected alone, it is answered with the
+;; published description before execution.
+(resolve! "_service" (fn [ctx _ _]
+                       (when-not (:caller ctx) (throw (g/omit-field)))
+                       {"sdl" (some-> (:sdl ctx) deref)}))
+
+(defn- representation-field [representation field]
+  (when-not (map? representation) (throw (g/uncoded-error "internal: not an object")))
+  (when-not (contains? representation field)
+    (throw (g/uncoded-error (str "internal: key \"" field "\" not found"))))
+  (let [v (get representation field)]
+    (if (string? v) v (throw (g/uncoded-error "internal: not a string")))))
+
+;; skilj-graphql's `entity_resolver`: each instance as `projection` answers it
+;; for the caller, a projection's grant, registration and rows read once. One
+;; that can't be answered fails them all.
+(resolve! "_entities"
+          (fn [ctx {:strs [representations]} _]
+            (let [most (get-in ctx [:engine :max-events-per-read])
+                  _ (when (> (count representations) most)
+                      (throw (g/coded-error "query_too_expensive"
+                                            (str "_entities requests " (count representations) " representations; at most "
+                                                 most " are allowed"))))
+                  wanted (mapv (fn [r]
+                                 (let [type-name (representation-field r "__typename")
+                                       key (representation-field r federation/projection-key-field)
+                                       {:keys [context projection]} (or (get (:projections ctx) type-name)
+                                                                        (throw (not-found "Projection type" type-name)))]
+                                   [[context projection] key]))
+                               representations)
+                  grant-in (memoize #(read-grant! ctx %))
+                  answers (into {}
+                                (mapcat (fn [[context projection :as group]]
+                                          (let [gr (grant-in context)
+                                                readable (readable-projection ctx gr context projection)
+                                                ks (into [] (comp (filter #(= group (first %))) (map second) (distinct)) wanted)
+                                                stored (stored-instances ctx context projection ks)]
+                                            (mapv (fn [k] [[group k] (projection-instance ctx gr context projection k readable
+                                                                                          (get stored k) true)])
+                                                  ks))))
+                                (distinct (map first wanted)))]
+              (mapv answers wanted))))
 
 (resolve! "capabilityOverview"
           (fn [ctx _ _]

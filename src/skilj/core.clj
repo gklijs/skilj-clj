@@ -27,6 +27,7 @@
             [skilj.stances :as stances]
             [skilj.payload-limits :as pl]
             [skilj.events :as events]
+            [skilj.graphql.federation :as federation]
             [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.master-keys :as master-keys]
@@ -140,7 +141,8 @@
     :deadline-retention           how long a resolved deadline (fired, cancelled, parked or forgotten)
                                   is kept, a java.time.Duration (default 30 days); nil keeps them
     :blob-store                   where blob bytes are kept, a skilj.blobs/BlobStore (default the
-                                  bounded context's own blob_bytes table, as skilj's PostgresBlobStore)
+                                  bounded context's own blob_bytes table, as skilj's PostgresBlobStore;
+                                  skilj.s3/s3-blob-store keeps them in S3, as skilj-blob-s3)
     :max-blob-bytes               the most bytes one blob may hold (default 64 MiB)
     :blob-orphan-grace            how long an uploaded blob nothing references survives, a
                                   java.time.Duration (default 24 hours)
@@ -149,7 +151,12 @@
                                   a POST body and a websocket message), :max-depth (24),
                                   :max-complexity (2000), :max-expensive-fields (10),
                                   :max-subscriptions-per-connection (100), :websocket-init-timeout
-                                  (10 s) and :websocket-ping-interval (30 s; nil never pings)"
+                                  (10 s) and :websocket-ping-interval (30 s; nil never pings)
+    :graphql-federation           makes /graphql an Apollo Federation v2 subgraph, skilj's
+                                  FederationOptions: {:prefix \"ledger\" :publish [\"banking\"]}. The
+                                  prefix (ASCII letters and digits, starting with a letter) goes in
+                                  front of every type and root field; :publish names the bounded
+                                  contexts in the description a router composes (see federation-sdl)"
   [{:keys [database-url datasource contexts client-id application-version background?
            poll-interval-ms scheduler-interval-ms max-items-per-batch max-events-per-read
            read-cursor-checkout-lease key-provider identity-provider blind-index-key
@@ -157,6 +164,7 @@
     :or {client-id "skilj-clj" background? true poll-interval-ms 1000
          scheduler-interval-ms 1000 max-items-per-batch adapters/default-max-items-per-batch}
     :as options}]
+  (federation/options (:graphql-federation options))
   (blind/check-config! contexts (some? blind-index-key) (seq previous-blind-index-keys))
   (snapshots/check-config! contexts)
   (let [rotation (master-keys/rotation-config (:master-key-rotation options))
@@ -212,7 +220,9 @@
                     :max-blob-bytes (or (:max-blob-bytes options) blobs/default-max-blob-bytes)
                     :blob-orphan-grace (or (:blob-orphan-grace options) blobs/default-orphan-grace)
                     :graphql-limits (:graphql-limits options)
+                    :graphql-federation (federation/options (:graphql-federation options))
                     :subscriptions subscriptions}]
+        (when (:graphql-federation engine) ((requiring-resolve 'skilj.graphql/warn-unpublishable!) engine))
         (assoc engine :stop-worker
                (when background?
                  (worker/start! {:ds ds :contexts contexts :subscriptions subscriptions
@@ -230,6 +240,15 @@
       (catch Throwable t
         (when (nil? datasource) (db/close-datasource ds))
         (throw t)))))
+
+(defn federation-sdl
+  "The description a router composes when `/graphql` is a federation
+  subgraph (`start!`'s `:graphql-federation`): federation SDL for the
+  published bounded contexts, the text `_service { sdl }` answers with, for
+  a deploy pipeline to hand `rover subgraph publish --schema` or `hive
+  schema:publish`. Nil when `/graphql` isn't a subgraph."
+  [engine]
+  ((requiring-resolve 'skilj.graphql/published-sdl) engine))
 
 (defn stop!
   "Stops the worker and closes the pool start! opened."

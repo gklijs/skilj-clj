@@ -21,7 +21,10 @@
 # Transit provider, against a Vault dev server in a container (skipped when
 # Docker can't start one): each side reads the data keys the other wrapped,
 # rotated, rewrapped inside Vault, moved to a context's own key and back, and
-# retired there.
+# retired there. And the blobs again in a bucket, on Versity Gateway in a
+# container (skipped when Docker can't start one), which checks signatures
+# as S3 does: each side reads what the other uploaded with skilj-blob-s3's
+# S3BlobStore and skilj.s3.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"
@@ -36,9 +39,11 @@ scratch=$(mktemp -d)
 url=""
 vault_url=""
 vault=""
+s3=""
 cleanup() {
   rm -rf "$scratch"
   if [ -n "$vault" ]; then docker stop "$vault" >/dev/null; fi
+  if [ -n "$s3" ]; then docker stop "$s3" >/dev/null; fi
   if [ -n "$admin" ]; then
     for d in "$db" "${db}_vault"; do
       docker run --rm --network host postgres:19 psql "$admin" -qc "DROP DATABASE IF EXISTS $d WITH (FORCE)"
@@ -64,6 +69,21 @@ if [ -n "$admin" ]; then
   else
     vault=""
     echo "skipping the Vault Transit provider: starting a Vault container failed"
+  fi
+  # The S3 blob store, against Versity Gateway, in the same database.
+  if s3=$(docker run -d --rm -p 127.0.0.1::7070 -e ROOT_ACCESS_KEY=skiljinterop \
+            -e ROOT_SECRET_KEY=skiljinteropsecret versity/versitygw:v1.12.0 posix /tmp); then
+    s3_endpoint="http://$(docker port "$s3" 7070 | head -1)"
+    for _ in $(seq 240); do
+      curl -sf -o /dev/null -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" --user skiljinterop:skiljinteropsecret \
+        "$s3_endpoint/skilj-interop" && break
+      sleep 0.25
+    done
+    export SKILJ_INTEROP_S3_BUCKET=skilj-interop AWS_ENDPOINT="$s3_endpoint" \
+      AWS_ALLOW_HTTP=true AWS_REGION=us-east-1 AWS_ACCESS_KEY_ID=skiljinterop AWS_SECRET_ACCESS_KEY=skiljinteropsecret
+  else
+    s3=""
+    echo "skipping the S3 blob store: starting a Versity Gateway container failed"
   fi
 fi
 java -cp "src:resources:test:$cp" clojure.main -m interop.crypto-roundtrip "$target/debug/crypto-probe" "$scratch" $url $vault_url 2>&1 | grep -v SLF4J

@@ -345,6 +345,29 @@ The bytes are kept in the bounded context's own `blob_bytes` table by default, a
 `PostgresBlobStore` keeps them; `:blob-store` takes another `skilj.blobs/BlobStore`. Rust
 and Clojure read and collect each other's blobs.
 
+To keep the bytes out of Postgres, use the S3 store, skilj-blob-s3's `S3BlobStore`, on S3 or
+anything S3-compatible:
+
+```clojure
+(require '[skilj.s3 :as s3])
+(skilj/start! {... :blob-store (s3/s3-blob-store-from-env "my-bucket" "blobs")
+                   :max-blob-bytes (* 1024 1024 1024)})
+;; or (s3/s3-blob-store {:bucket "my-bucket" :prefix "blobs" :region "eu-west-1"
+;;                       :endpoint "http://localhost:9000" :allow-http? true
+;;                       :credentials (fn [] {:access-key-id .. :secret-access-key .. :session-token ..})})
+```
+
+`s3-blob-store-from-env` reads the `AWS_*` variables skilj's `from_env` reads for it: the
+region, `AWS_ENDPOINT` and `AWS_ALLOW_HTTP` for an S3-compatible server,
+`AWS_VIRTUAL_HOSTED_STYLE_REQUEST`, and static credentials with an optional session token.
+For an instance profile, a web identity or ECS credentials, pass `:credentials`, a function
+answering them for each request, for instance from the AWS SDK's provider chain (see the
+`skilj.s3` docstring). Uploads go up in parts of 10 MiB, so `:max-blob-bytes` can go past
+what Postgres holds, and a failed or too-large one is aborted. Objects are named
+`<prefix>/<bounded context>/<blob id>` and signed as skilj's are, so Rust and Clojure share
+the bucket. `test/skilj/s3_test.clj` checks the store against S3Mock 4.11.0 and Versity
+Gateway v1.12.0, and `scripts/encryption-interop.sh` checks it against skilj-blob-s3 itself.
+
 **Scheduled events.** An event type can fire on a schedule, as skilj's system-triggered event
 types do. The background worker writes one event per occurrence, with origin
 `system_triggered` and client `"system"`:
@@ -395,7 +418,7 @@ stored or registered, and the steps run in the order given.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`), and `:graphql-federation` (`{:prefix :publish}`, see [Federation](#federation)). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
@@ -494,6 +517,33 @@ A tenant's commands and projections run on its template's declaration, in proces
 REST and over GraphQL alike. A new sync projection registered over GraphQL is folded over
 existing events only when this engine declares it (its fold lives in code). Types with blob fields are left to skilj to register.
 
+### Federation
+
+`:graphql-federation` makes `/graphql` an Apollo Federation v2 subgraph, for Apollo Router,
+Hive Router or Gateway, Cosmo or schema stitching to compose into a larger graph, as
+skilj's `graphql_federation` does:
+
+```clojure
+(def app (skilj/start! {... :graphql-federation {:prefix "ledger" :publish ["banking"]}}))
+(spit "ledger.graphql" (skilj/federation-sdl app)) ; for `rover subgraph publish --schema`
+```
+
+- Every type and root field gets the prefix (`LedgerRole`, `ledgerSubmitCommand`), so another
+  subgraph, or a second skilj service, can't collide with it. Clients that call this service
+  directly use the prefixed names too.
+- The description a router composes (`federation-sdl`, or `{ _service { sdl } }`, answered to
+  anyone) names only the bounded contexts under `:publish`. One made from a template is never
+  in it, nor is a projection requiring a capability. Root fields for admins are marked
+  `@inaccessible`: callable here, absent from the supergraph.
+- Each projection's type is an entity keyed by `projectionKey`, its instance key. `_entities`
+  answers an instance as `projection` does for the same caller. Publishing grants nothing:
+  the router must forward the caller's `Authorization` header.
+
+The description is byte for byte the one skilj publishes for the same registrations
+(`test/skilj/federation/`, copies of skilj's recorded ones), so its composition checks
+and router notes (skilj's docs/architecture.md §194) hold here as well. A new projection
+is in the supergraph once the description is published again.
+
 ## Running Rust and Clojure side by side
 
 - **Declare a shared projection in both, with the same fold, keys and initial state.** A sync
@@ -522,7 +572,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.
@@ -548,7 +598,8 @@ scripts/rest-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 # encryption against skilj-core's own code (builds scripts/crypto-probe with cargo)
 scripts/encryption-interop.sh $SKILJ_TEST_DATABASE_URL
 
-# the GraphQL surface, caller by caller against the Rust demo server's
+# the GraphQL surface, caller by caller against the Rust demo server's, on its own and as
+# a federation subgraph (CONFORMANCE_PART=direct or federated for one of them)
 scripts/graphql-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 ```
 
@@ -560,7 +611,8 @@ error codes, messages and hints in `resources/skilj/error_*.tsv`
 catalogue in `resources/skilj/graphql_schema.graphqls` (`scripts/capture-graphql-schema.sh`),
 the admin context's event types (`scripts/capture-admin-event-types.sh`) and the reserved
 event type schemas in `resources/skilj/reserved_event_types.json`
-(`scripts/crypto-probe reserved-schemas`). Regenerate them when skilj changes.
+(`scripts/crypto-probe reserved-schemas`). `test/skilj/federation/` holds copies of skilj's
+`skilj/tests/fixtures/federation/`. Regenerate them when skilj changes.
 
 When skilj's bounded-context shape changes, regenerate the DDL templates from a context a
 current skilj provisioned, on PostgreSQL 15–18 and on 19:

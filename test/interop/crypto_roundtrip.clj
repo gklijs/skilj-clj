@@ -17,13 +17,19 @@
   With a second database and VAULT_ADDR and VAULT_TOKEN set (a Transit
   engine at `transit` with a key `skilj`), the Vault Transit provider too:
   each side reads the data keys the other wrapped, rotated, rewrapped, moved
-  and retired there."
+  and retired there.
+
+  With SKILJ_INTEROP_S3_BUCKET and the AWS_* variables set, the blobs again
+  in that bucket: skilj-blob-s3's S3BlobStore on the Rust side, skilj.s3 on
+  this one."
   (:require [clojure.java.shell :as sh]
             [skilj.core :as skilj]
             [clojure.string :as str]
             [skilj.blind :as blind]
             [skilj.encryption :as enc]
+            [skilj.blobs]
             [skilj.db]
+            [skilj.s3 :as s3]
             [skilj.json :as json]))
 
 (def ^:private fields
@@ -46,8 +52,12 @@
         protected (:payload (enc/protect fields payload keys))]
     (enc/reveal fields protected (fn [k v] (:data-key (get keys [k v]))))))
 
+(def ^:private ^:dynamic *probe-env*
+  "Variables the probe gets besides this process's own."
+  nil)
+
 (defn- probe [binary & args]
-  (let [{:keys [exit out err]} (apply sh/sh binary args)]
+  (let [{:keys [exit out err]} (apply sh/sh binary (concat args (when *probe-env* [:env (merge (into {} (System/getenv)) *probe-env*)])))]
     (when-not (zero? exit) (throw (ex-info err {:args args})))
     (str/trim out)))
 
@@ -219,46 +229,66 @@
     (when url
       ;; Blobs in one database: each side reads what the other uploaded,
       ;; plain and sealed in frames for a subject, and an erasure on one
-      ;; side ends the other's reads.
-      (let [app (skilj/start! {:database-url url :background? false :key-provider provider
-                               :contexts {"files" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}})
-            ds (:ds app)
-            hex (fn [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
-            clj-read (fn [id] (when-let [{:keys [stream]} (skilj/read-blob app "files" id)]
-                                (with-open [^java.io.InputStream s stream] (hex (.readAllBytes s)))))
-            rust-read (fn [id] (probe binary key-file "db-blob-read" url "files" id))
-            sizes [0 5 65536 65537 140000]]
-        (try
-          (doseq [n sizes, subject [nil "c1"]]
-            (let [data (byte-array (map #(unchecked-byte (* 7 %)) (range n)))
-                  what (str n " bytes" (when subject " for a subject"))
-                  clj-ref (skilj/upload-blob! app "files" "application/octet-stream" data
-                                              (if subject {:subject-key "customer" :subject-value subject} {}))
-                  file (str dir "/blob.bin")
-                  _ (with-open [o (java.io.FileOutputStream. file)] (.write o data))
-                  rust-ref (json/read-str (probe binary key-file "db-blob-upload" url "files"
-                                                 (if subject "customer" "-") (or subject "-") file))]
-              (check (str "Rust reads the blob Clojure uploaded, " what) (hex data) (rust-read (get clj-ref "$blob")))
-              (check (str "Clojure reads the blob Rust uploaded, " what) (hex data) (clj-read (get rust-ref "$blob")))
-              (check (str "both store the reference alike, " what)
-                     (dissoc rust-ref "$blob" "sha256") (dissoc (into {} clj-ref) "$blob" "sha256"))
-              (check (str "the rows alike, " what)
-                     (vec
-                           (skilj.db/query ds ["SELECT x.size, x.media_type, x.state, x.subject_key, x.subject_value,
-                                                octet_length(b.bytes) AS stored FROM bc_files.blobs x JOIN bc_files.blob_bytes b
-                                                ON b.storage_key = x.storage_key WHERE x.id = ?" (get rust-ref "$blob")]))
-                     (vec
-                           (skilj.db/query ds ["SELECT x.size, x.media_type, x.state, x.subject_key, x.subject_value,
-                                                octet_length(b.bytes) AS stored FROM bc_files.blobs x JOIN bc_files.blob_bytes b
-                                                ON b.storage_key = x.storage_key WHERE x.id = ?" (get clj-ref "$blob")])))))
-          (check "one key for the subject, whoever provisioned it" [1]
-                 (mapv :n (skilj.db/query ds ["SELECT count(*) AS n FROM bc_files.encryption_keys GROUP BY subject_value"])))
-          (let [sealed (get (json/read-str (probe binary key-file "db-blob-upload" url "files" "customer" "c1"
-                                                    (do (spit (str dir "/blob.bin") "x") (str dir "/blob.bin")))) "$blob")]
-            (skilj/forget-subject! app "files" "customer" "c1")
-            (check "Rust reads nothing of a subject Clojure forgot" "none" (rust-read sealed))
-            (check "nor does Clojure" nil (clj-read sealed)))
-          (finally (skilj/stop! app)))))
+      ;; side ends the other's reads. Kept in Postgres, and with
+      ;; SKILJ_INTEROP_S3_BUCKET (and the AWS_* variables) in that bucket too (skilj-blob-s3's
+      ;; S3BlobStore on the Rust side, skilj.s3 on this one).
+      (doseq [[context store-of what-store]
+              (cond-> [["files" (constantly nil) "in Postgres"]]
+                (System/getenv "SKILJ_INTEROP_S3_BUCKET")
+                (conj ["s3files" (fn [] (s3/s3-blob-store-from-env (System/getenv "SKILJ_INTEROP_S3_BUCKET") "interop"))
+                       "in S3"]))]
+        (binding [*probe-env* (when (= "s3files" context)
+                                {"SKILJ_PROBE_S3_BUCKET" (System/getenv "SKILJ_INTEROP_S3_BUCKET")
+                                 "SKILJ_PROBE_S3_PREFIX" "interop"})]
+          (let [store (store-of)
+                app (skilj/start! (cond-> {:database-url url :background? false :key-provider provider
+                                           :contexts {context {:event-types [{:name "Noted" :schema {"type" "object"}}]}}}
+                                    store (assoc :blob-store store)))
+                ds (:ds app)
+                schema (str "bc_" context)
+                hex (fn [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
+                clj-read (fn [id] (when-let [{:keys [stream]} (skilj/read-blob app context id)]
+                                    (with-open [^java.io.InputStream s stream] (hex (.readAllBytes s)))))
+                rust-read (fn [id] (probe binary key-file "db-blob-read" url context id))
+                ;; Past the 10 MiB part size too, in S3, for a multipart upload.
+                sizes (cond-> [0 5 65536 65537 140000] store (conj (+ (* 10 1024 1024) 7)))
+                stored-size (fn [id]
+                              (if store
+                                (when-let [{:keys [storage_key]} (first (skilj.db/query ds [(str "SELECT storage_key FROM " schema ".blobs WHERE id = ?") id]))]
+                                  (with-open [^java.io.InputStream in (skilj.blobs/open-bytes store context storage_key)]
+                                    (alength (.readAllBytes in))))
+                                (:stored (first (skilj.db/query ds [(str "SELECT octet_length(b.bytes) AS stored FROM " schema ".blobs x JOIN "
+                                                                         schema ".blob_bytes b ON b.storage_key = x.storage_key WHERE x.id = ?") id])))))
+                row (fn [id]
+                      (assoc (first (skilj.db/query ds [(str "SELECT size, media_type, state, subject_key, subject_value,
+                                                              storage_key = ? AS storage_key_as_named FROM " schema ".blobs WHERE id = ?")
+                                                        (if store (str (:prefix store) (when (seq (:prefix store)) "/") context "/" id) id)
+                                                        id]))
+                             :stored (stored-size id)))]
+            (try
+              (doseq [n sizes, subject [nil "c1"]]
+                (let [data (byte-array (map #(unchecked-byte (* 7 %)) (range n)))
+                      what (str n " bytes" (when subject " for a subject") ", " what-store)
+                      clj-ref (skilj/upload-blob! app context "application/octet-stream" data
+                                                  (if subject {:subject-key "customer" :subject-value subject} {}))
+                      file (str dir "/blob.bin")
+                      _ (with-open [o (java.io.FileOutputStream. file)] (.write o data))
+                      rust-ref (json/read-str (probe binary key-file "db-blob-upload" url context
+                                                     (if subject "customer" "-") (or subject "-") file))]
+                  (check (str "Rust reads the blob Clojure uploaded, " what) (hex data) (rust-read (get clj-ref "$blob")))
+                  (check (str "Clojure reads the blob Rust uploaded, " what) (hex data) (clj-read (get rust-ref "$blob")))
+                  (check (str "both store the reference alike, " what)
+                         (dissoc rust-ref "$blob" "sha256") (dissoc (into {} clj-ref) "$blob" "sha256"))
+                  (check (str "the rows and the stored bytes alike, " what)
+                         (row (get rust-ref "$blob")) (row (get clj-ref "$blob")))))
+              (check (str "one key for the subject, whoever provisioned it, " what-store) [1]
+                     (mapv :n (skilj.db/query ds [(str "SELECT count(*) AS n FROM " schema ".encryption_keys GROUP BY subject_value")])))
+              (let [sealed (get (json/read-str (probe binary key-file "db-blob-upload" url context "customer" "c1"
+                                                        (do (spit (str dir "/blob.bin") "x") (str dir "/blob.bin")))) "$blob")]
+                (skilj/forget-subject! app context "customer" "c1")
+                (check (str "Rust reads nothing of a subject Clojure forgot, " what-store) "none" (rust-read sealed))
+                (check (str "nor does Clojure, " what-store) nil (clj-read sealed)))
+              (finally (skilj/stop! app)))))))
     (when url
       ;; Blind tags in one database: what each side registers, rotates and
       ;; erases, the other accepts and reads alike.

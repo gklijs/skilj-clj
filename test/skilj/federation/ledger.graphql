@@ -1,0 +1,615 @@
+enum LedgerAccessLevel @inaccessible {
+	READ
+	WRITE
+	ADMIN
+}
+
+union LedgerAccessToken @inaccessible = LedgerExternalEventToken | LedgerDirectCreationToken | LedgerEventReadToken | LedgerCommandToken
+
+enum LedgerAccessTokenStatus {
+	ACTIVE
+	REVOKED
+}
+
+type LedgerBatchItemError {
+	code: String!
+	message: String!
+	hint: String
+	guide: String
+}
+
+type LedgerBlobField {
+	field: String!
+	subjectKey: String
+	subjectField: String
+}
+
+input LedgerBlobFieldInput @inaccessible {
+	field: String! @inaccessible
+	subjectKey: String @inaccessible
+	subjectField: String @inaccessible
+}
+
+type LedgerBlobReference {
+	field: String!
+	id: String!
+	sha256: String!
+	size: String!
+	mediaType: String!
+}
+
+type LedgerBoundedContext @inaccessible {
+	name: String!
+	status: LedgerBoundedContextStatus!
+	createdAt: String!
+	createdBy: LedgerContextCreator!
+	accessMappings: [LedgerRoleAccessMapping!]!
+}
+
+enum LedgerBoundedContextStatus @inaccessible {
+	ACTIVE
+	ARCHIVED
+}
+
+type LedgerCapabilityDelegation @inaccessible {
+	delegable: [String!]!
+	grants: [LedgerCapabilityGrant!]!
+}
+
+type LedgerCapabilityGrant @inaccessible {
+	roleId: ID!
+	roleName: String!
+	capabilities: [String!]!
+}
+
+type LedgerCapabilityHistory @inaccessible {
+	known: Boolean!
+	held: Boolean!
+	level: String
+	canReadSensitive: Boolean!
+	scope: String
+	capabilities: [String!]!
+	delegable: [String!]!
+}
+
+type LedgerCapabilityOverviewEntry @inaccessible {
+	boundedContext: String!
+	required: [String!]!
+	held: [String!]!
+	requiredButNotHeld: [String!]!
+	heldButNotRequired: [String!]!
+	projections: [LedgerProjection!]!
+}
+
+type LedgerCommandApprovalPolicy @inaccessible {
+	approverRole: String
+	deadlineSeconds: Int
+	allowsSelfApproval: Boolean!
+}
+
+type LedgerCommandProposal @inaccessible {
+	id: String!
+	boundedContext: String!
+	commandTypeName: String!
+	payload: String!
+	status: LedgerCommandProposalStatus!
+	proposedBy: String!
+	createdAt: String!
+	expiresAt: String
+	decidedAt: String
+	decidedByRoleId: String
+	rejectionReason: String
+	rejectionKind: String
+	commandId: String
+	cursor: String!
+}
+
+type LedgerCommandProposalDecisionPayload @inaccessible {
+	accepted: Boolean!
+	rejectionReason: String
+	rejectionKind: String
+	proposal: LedgerCommandProposal!
+	triggeredEventSequences: [Int]
+}
+
+enum LedgerCommandProposalStatus @inaccessible {
+	PENDING
+	APPROVING
+	APPROVED
+	REJECTED
+	EXPIRED
+	FORGOTTEN
+}
+
+type LedgerCommandToken @inaccessible {
+	id: ID!
+	secret: String!
+	status: LedgerAccessTokenStatus!
+	createdAt: String!
+	revokedAt: String
+	scope: String
+	commandType: LedgerCommandType!
+}
+
+type LedgerCommandType @inaccessible {
+	name: String!
+	schema: String!
+	schemaVersion: Int!
+	tagMappings: [LedgerTagMapping!]!
+	ownerTagKey: String
+	sensitiveFields: [LedgerSensitiveField!]!
+	blobFields: [LedgerBlobField!]!
+	restTriggerAllowed: Boolean!
+	privateFields: [LedgerPrivateField!]!
+	consistencyQuery: [LedgerQueryItemMapping!]!
+	requiresApproval: Boolean!
+	approvalPolicy: LedgerCommandApprovalPolicy
+}
+
+type LedgerContextCreator @inaccessible {
+	kind: String!
+	role: LedgerRole
+}
+
+type LedgerCreatedSuperadmin @inaccessible {
+	id: ID!
+	name: String!
+	externalSubject: String!
+}
+
+type LedgerDirectCreationToken @inaccessible {
+	id: ID!
+	secret: String!
+	status: LedgerAccessTokenStatus!
+	createdAt: String!
+	revokedAt: String
+	scope: String
+	eventType: LedgerEventType!
+}
+
+type LedgerDryRunCommandPayload @inaccessible {
+	accepted: Boolean!
+	rejectionReason: String
+	rejectionKind: String
+	events: [LedgerWouldBeEvent!]!
+	matchingEvents: [LedgerMatchingEvent!]!
+	matchingEventsTruncated: Boolean!
+}
+
+type LedgerEncryptionKey @inaccessible {
+	subjectKey: String!
+	subjectValue: String!
+	status: LedgerEncryptionKeyStatus!
+	createdAt: String!
+	destroyedAt: String
+}
+
+enum LedgerEncryptionKeyStatus @inaccessible {
+	ACTIVE
+	DESTROYED
+}
+
+type LedgerEventMeta @inaccessible {
+	createdAt: String!
+	correlationId: String
+	causationId: String
+	origin: LedgerEventOrigin!
+}
+
+type LedgerEventOrigin @inaccessible {
+	kind: String!
+	sourceContent: String
+	sourceContext: String
+	triggeringCommandType: LedgerCommandType
+	triggeringCommandPayload: String
+}
+
+enum LedgerEventReadStartPosition @inaccessible {
+	BEGINNING
+	LATEST
+	AT_SEQUENCE
+	AT_TIME
+}
+
+type LedgerEventReadToken @inaccessible {
+	id: ID!
+	secret: String!
+	status: LedgerAccessTokenStatus!
+	createdAt: String!
+	revokedAt: String
+	scope: String
+	eventType: LedgerEventType!
+	startFrom: LedgerEventReadStartPosition!
+	startAtSequence: Int
+	startAtTime: String
+}
+
+type LedgerEventType {
+	name: String!
+	schema: String!
+	schemaVersion: Int!
+	tagMappings: [LedgerTagMapping!]!
+	ownerTagKey: String
+	sensitiveFields: [LedgerSensitiveField!]!
+	blobFields: [LedgerBlobField!]!
+	externalCreationAllowed: Boolean!
+	directCreationAllowed: Boolean!
+	systemTriggeredAllowed: Boolean!
+	systemTriggeredSchedule: String
+	missedOccurrencePolicy: LedgerMissedOccurrencePolicy
+	schedulePosition: String
+	lastFiredAt: String
+	eventReadAllowed: Boolean!
+	privateFields: [LedgerPrivateField!]!
+}
+
+type LedgerExternalEventToken @inaccessible {
+	id: ID!
+	secret: String!
+	status: LedgerAccessTokenStatus!
+	createdAt: String!
+	revokedAt: String
+	scope: String
+	eventType: LedgerEventType!
+}
+
+input LedgerFilterInput {
+	field: String!
+	operator: LedgerFilterOperator!
+	value: String!
+}
+
+enum LedgerFilterOperator {
+	EQUALS
+	CONTAINS
+	IS_LIKE
+	GREATER_THAN
+	LESS_THAN
+	NEAR
+	SIMILAR_COLOR
+	IN_SUBNET
+	IN
+}
+
+type LedgerInspectedEvent @inaccessible {
+	event: LedgerEventMeta!
+	renderedPayload: String!
+	retractedBy: Int
+	doubtedBy: Int
+}
+
+type LedgerInspectedSnapshot @inaccessible {
+	tagKey: String!
+	tagValue: String!
+	version: Int!
+	asOfSequence: Int!
+	state: String!
+	updatedAt: String!
+}
+
+type LedgerMasterKey @inaccessible {
+	provider: String!
+	key: String
+	version: Int!
+	rotatedAt: String!
+	rewrapPending: Boolean!
+	rewrappedAt: String
+	retireImmediately: Boolean!
+	retiredBelow: Int!
+	createdBySkilj: Boolean!
+	deleteAfter: String
+	boundedContexts: [String!]!
+}
+
+type LedgerMatchingEvent {
+	sequence: Int!
+	eventTypeName: String!
+	payload: String!
+}
+
+enum LedgerMissedOccurrencePolicy {
+	SKIP
+	FIRE_ONCE
+	REPLAY_BACKLOG
+}
+
+type LedgerParkedDelivery @inaccessible {
+	id: String!
+	source: String!
+	kind: LedgerParkedDeliveryKind!
+	identifier: String!
+	accessTokenId: String
+	targetBoundedContext: String
+	targetCommandType: String
+	requestJson: String!
+	error: String!
+	attemptCount: Int!
+	firstFailedAt: String!
+	lastFailedAt: String!
+	cursor: String!
+}
+
+enum LedgerParkedDeliveryKind @inaccessible {
+	CROSS_CONTEXT_ROUTE
+	EXTERNAL_EVENT
+	COMMAND_TRIGGER
+	DEADLINE
+}
+
+type LedgerPayloadLimits @inaccessible {
+	boundedContext: String!
+	maxPayloadBytes: Int!
+	warnPayloadBytes: Int
+	maxPayloadBytesOverride: Int
+	warnPayloadBytesOverride: Int
+}
+
+type LedgerPrivateField {
+	field: String!
+	kind: LedgerPrivateFieldKind!
+	capability: String
+	addresseeField: String
+}
+
+type LedgerPrivateFieldGrant {
+	id: ID!
+	grantor: LedgerRole!
+	grantee: LedgerRole!
+	eventSequence: Int
+	commandId: ID
+	field: String
+	status: LedgerAccessTokenStatus!
+	createdAt: String!
+	revokedAt: String
+}
+
+input LedgerPrivateFieldInput @inaccessible {
+	field: String! @inaccessible
+	kind: LedgerPrivateFieldKind! @inaccessible
+	capability: String @inaccessible
+	addresseeField: String @inaccessible
+}
+
+enum LedgerPrivateFieldKind {
+	OWN
+	CAPABILITY
+	ADDRESSED
+}
+
+type LedgerProjection {
+	name: String!
+	schema: String!
+	schemaVersion: Int!
+	consumedEventTypes: [LedgerEventType!]!
+	sync: Boolean!
+	ownerTagKey: String
+	requiresCapability: String
+	caughtUpTo: Int
+	pendingRebuild: LedgerProjectionRebuild
+	buildingRebuild: LedgerProjectionRebuild
+}
+
+type LedgerProjectionRebuild {
+	schema: String!
+	schemaVersion: Int!
+	consumedEventTypes: [LedgerEventType!]!
+	sync: Boolean!
+	caughtUpTo: Int
+	status: LedgerProjectionRebuildStatus!
+}
+
+enum LedgerProjectionRebuildStatus {
+	PENDING
+	BUILDING
+}
+
+type LedgerProjectionRegistrationResult @inaccessible {
+	outcome: String!
+	projection: LedgerProjection
+	rebuild: LedgerProjectionRebuild
+}
+
+union LedgerProjectionResult = Ledgerfed_published_AccountBalance
+
+type LedgerQueriedCommand @inaccessible {
+	id: String!
+	createdAt: String!
+	payload: String!
+	blobs: [LedgerBlobReference!]!
+}
+
+type LedgerQueriedEvent {
+	sequence: Int!
+	payload: String!
+	blobs: [LedgerBlobReference!]!
+}
+
+type LedgerQueryItemMapping @inaccessible {
+	eventTypes: [String!]!
+	tagMappings: [LedgerTagMapping!]!
+	latest: Int
+	snapshot: String
+}
+
+type LedgerRole {
+	id: ID!
+	externalSubject: String!
+	name: String!
+	superadmin: Boolean!
+	status: LedgerRoleStatus!
+	createdAt: String!
+	revokedAt: String
+	identitySubjectKey: String
+}
+
+type LedgerRoleAccessMapping @inaccessible {
+	role: LedgerRole!
+	level: LedgerAccessLevel!
+	canReadSensitive: Boolean!
+	scope: String
+	capabilities: [String!]!
+	delegable: [String!]!
+	status: LedgerRoleStatus!
+}
+
+enum LedgerRoleStatus {
+	ACTIVE
+	REVOKED
+}
+
+type LedgerSensitiveField {
+	field: String!
+	subjectKey: String!
+	subjectField: String!
+}
+
+input LedgerSensitiveFieldInput @inaccessible {
+	field: String! @inaccessible
+	subjectKey: String! @inaccessible
+	subjectField: String! @inaccessible
+}
+
+input LedgerSubmitCommandInput {
+	commandTypeName: String!
+	payload: String!
+	idempotencyKey: String
+	correlationId: String
+	causationId: String
+}
+
+type LedgerSubmitCommandPayload {
+	accepted: Boolean!
+	rejectionReason: String
+	rejectionKind: String
+	deduplicated: Boolean!
+	correlationId: String
+	pendingApproval: Boolean!
+	proposalId: String
+	matchingEventsTruncated: Boolean
+	triggeredEventSequences: [Int]
+	matchingEvents: [LedgerMatchingEvent]
+}
+
+type LedgerSubmitCommandsItem {
+	result: LedgerSubmitCommandPayload
+	error: LedgerBatchItemError
+}
+
+input LedgerTagInput @inaccessible {
+	key: String! @inaccessible
+	value: String @inaccessible
+	plaintext: Boolean @inaccessible
+}
+
+type LedgerTagMapping {
+	key: String!
+	field: String!
+	blind: Boolean!
+}
+
+input LedgerTagMappingInput @inaccessible {
+	key: String! @inaccessible
+	field: String! @inaccessible
+	blind: Boolean @inaccessible
+}
+
+type LedgerUsedTag @inaccessible {
+	key: String!
+	value: String
+}
+
+type LedgerWouldBeEvent @inaccessible {
+	eventTypeName: String!
+	payload: String!
+}
+
+type Ledgerfed_published_AccountBalance @key(fields: "projectionKey") {
+	total: Int!
+	asOfSequence: Int
+	projectionKey: String!
+}
+
+type Mutation {
+	ledgerCreateSuperadmin(bootstrapSecret: String!, name: String!, externalSubject: String!): LedgerCreatedSuperadmin! @inaccessible
+	ledgerRotateMasterKey(boundedContext: String, retireImmediately: Boolean): LedgerMasterKey! @inaccessible
+	ledgerAssignMasterKey(boundedContext: String!, key: String, create: Boolean): LedgerMasterKey! @inaccessible
+	ledgerCreateRole(name: String!, superadmin: Boolean!, externalSubject: String!, identitySubjectKey: String): LedgerRole! @inaccessible
+	ledgerSetRoleIdentitySubjectKey(roleId: ID!, identitySubjectKey: String): LedgerRole! @inaccessible
+	ledgerRevokeRole(roleId: ID!): LedgerRole! @inaccessible
+	ledgerGrantRoleAccessMapping(roleId: ID!, boundedContext: String!, level: LedgerAccessLevel!, canReadSensitive: Boolean!, scope: String): LedgerRoleAccessMapping! @inaccessible
+	ledgerRevokeRoleAccessMapping(roleId: ID!, boundedContext: String!): LedgerRoleAccessMapping! @inaccessible
+	ledgerGrantCapability(roleId: ID!, boundedContext: String!, capability: String!): LedgerRoleAccessMapping! @inaccessible
+	ledgerRevokeCapability(roleId: ID!, boundedContext: String!, capability: String!): LedgerRoleAccessMapping! @inaccessible
+	ledgerSetDelegableCapabilities(roleId: ID!, boundedContext: String!, delegable: [String!]!): LedgerRoleAccessMapping! @inaccessible
+	ledgerAddBoundedContext(name: String!): LedgerBoundedContext! @inaccessible
+	ledgerCreateBoundedContextFromTemplate(template: String!, name: String!, roleId: ID!, level: LedgerAccessLevel!, canReadSensitive: Boolean!, scope: String): LedgerBoundedContext! @inaccessible
+	ledgerResyncBoundedContextFromTemplate(boundedContext: String!): LedgerBoundedContext! @inaccessible
+	ledgerArchiveBoundedContext(name: String!): LedgerBoundedContext! @inaccessible
+	ledgerDeleteBoundedContext(name: String!): LedgerBoundedContext! @inaccessible
+	ledgerSetPayloadLimits(boundedContext: String!, maxPayloadBytes: Int, warnPayloadBytes: Int): LedgerPayloadLimits! @inaccessible
+	ledgerRegisterEventType(boundedContext: String!, name: String!, schema: String!, tagMappings: [LedgerTagMappingInput!]!, ownerTagKey: String, blobFields: [LedgerBlobFieldInput!], sensitiveFields: [LedgerSensitiveFieldInput!]!, privateFields: [LedgerPrivateFieldInput!]!, externalCreationAllowed: Boolean!, directCreationAllowed: Boolean!, systemTriggeredAllowed: Boolean!, eventReadAllowed: Boolean!, systemTriggeredSchedule: String, missedOccurrencePolicy: LedgerMissedOccurrencePolicy): LedgerEventType! @inaccessible
+	ledgerRegisterCommandType(boundedContext: String!, name: String!, schema: String!, tagMappings: [LedgerTagMappingInput!]!, ownerTagKey: String, blobFields: [LedgerBlobFieldInput!], sensitiveFields: [LedgerSensitiveFieldInput!]!, privateFields: [LedgerPrivateFieldInput!]!, restTriggerAllowed: Boolean!, requiresApproval: Boolean, approvalRole: String, approvalDeadlineSeconds: Int, approvalAllowsSelfApproval: Boolean): LedgerCommandType! @inaccessible
+	ledgerRegisterProjection(boundedContext: String!, name: String!, schema: String!, consumedEventTypes: [String!]!, sync: Boolean!, ownerTagKey: String, requiresCapability: String): LedgerProjectionRegistrationResult! @inaccessible
+	ledgerRebuildProjection(boundedContext: String!, name: String!): LedgerProjectionRebuild! @inaccessible
+	ledgerDiscardProjectionRebuild(boundedContext: String!, name: String!): LedgerProjectionRebuild! @inaccessible
+	ledgerRetryParkedDelivery(boundedContext: String!, id: String!): LedgerParkedDelivery! @inaccessible
+	ledgerDiscardParkedDelivery(boundedContext: String!, id: String!): LedgerParkedDelivery! @inaccessible
+	ledgerCreateExternalEventToken(boundedContext: String!, eventTypeName: String!, scope: String): LedgerExternalEventToken! @inaccessible
+	ledgerCreateDirectCreationToken(boundedContext: String!, eventTypeName: String!, scope: String): LedgerDirectCreationToken! @inaccessible
+	ledgerCreateEventReadToken(boundedContext: String!, eventTypeName: String!, scope: String, startFrom: LedgerEventReadStartPosition, startAtSequence: Int, startAtTime: String): LedgerEventReadToken! @inaccessible
+	ledgerCreateCommandToken(boundedContext: String!, commandTypeName: String!, scope: String): LedgerCommandToken! @inaccessible
+	ledgerRevokeToken(tokenId: ID!): LedgerAccessToken! @inaccessible
+	ledgerSubmitCommand(boundedContext: String!, commandTypeName: String!, payload: String!, idempotencyKey: String, correlationId: String, causationId: String): LedgerSubmitCommandPayload!
+	ledgerSubmitCommands(boundedContext: String!, commands: [LedgerSubmitCommandInput!]!): [LedgerSubmitCommandsItem!]!
+	ledgerApproveCommand(boundedContext: String!, proposalId: ID!): LedgerCommandProposalDecisionPayload! @inaccessible
+	ledgerRejectCommand(boundedContext: String!, proposalId: ID!, reason: String): LedgerCommandProposalDecisionPayload! @inaccessible
+	ledgerForgetSubject(boundedContext: String!, subjectKey: String!, subjectValue: String!): LedgerEncryptionKey! @inaccessible
+	ledgerGrantPrivateFieldAccessForEvent(boundedContext: String!, granteeRoleId: ID!, eventSequence: Int, field: String): LedgerPrivateFieldGrant!
+	ledgerGrantPrivateFieldAccessForCommand(boundedContext: String!, granteeRoleId: ID!, commandId: ID, field: String): LedgerPrivateFieldGrant!
+	ledgerRevokePrivateFieldAccess(boundedContext: String!, grantId: ID!): LedgerPrivateFieldGrant!
+}
+
+type Query {
+	ledgerBoundedContexts: [LedgerBoundedContext!]! @inaccessible
+	ledgerCapabilityOverview: [LedgerCapabilityOverviewEntry!]! @inaccessible
+	ledgerCapabilityHistory(roleId: ID!, boundedContext: String!, asOf: String): LedgerCapabilityHistory! @inaccessible
+	ledgerMasterKeys: [LedgerMasterKey!]! @inaccessible
+	ledgerCapabilityDelegation(boundedContext: String!): LedgerCapabilityDelegation! @inaccessible
+	ledgerProjections(boundedContext: String!): [LedgerProjection!]! @inaccessible
+	ledgerScheduledEventTypes(boundedContext: String!): [LedgerEventType!]! @inaccessible
+	ledgerEventTypes(boundedContext: String!): [LedgerEventType!]! @inaccessible
+	ledgerCommandTypes(boundedContext: String!): [LedgerCommandType!]! @inaccessible
+	ledgerQueryEvents(boundedContext: String!, eventTypes: [String!]!, tags: [LedgerTagInput!], afterSequence: Int, upToSequence: Int, correlationId: String): [LedgerQueriedEvent!]! @inaccessible
+	ledgerSearchUsedTags(boundedContext: String!, key: String!, prefix: String, limit: Int, eventTypeName: String): [LedgerUsedTag!]! @inaccessible
+	ledgerCountEvents(boundedContext: String!, eventTypes: [String!]!, tags: [LedgerTagInput!], correlationId: String): Int! @inaccessible
+	ledgerInspectEvent(boundedContext: String!, sequence: Int!): LedgerInspectedEvent! @inaccessible
+	ledgerEpoch: String!
+	ledgerInspectSnapshot(boundedContext: String!, snapshotName: String!, tagValue: String!): LedgerInspectedSnapshot @inaccessible
+	ledgerFetchCommands(boundedContext: String!, commandTypes: [String!]!, afterCommandId: String, after: String, before: String, triggeredEvent: Int, correlationId: String): [LedgerQueriedCommand!]! @inaccessible
+	ledgerCommandProposals(boundedContext: String!, commandTypeName: String, status: LedgerCommandProposalStatus, after: String): [LedgerCommandProposal!]! @inaccessible
+	ledgerDryRunCommand(boundedContext: String!, commandTypeName: String!, payload: String!): LedgerDryRunCommandPayload! @inaccessible
+	ledgerListPrivateFieldGrants(boundedContext: String!, grantorRoleId: ID): [LedgerPrivateFieldGrant!]!
+	ledgerParkedDeliveries(boundedContext: String!, after: String): [LedgerParkedDelivery!]! @inaccessible
+	ledgerProjectionSchema(boundedContext: String!, name: String!): LedgerProjection
+	ledgerProjection(boundedContext: String!, name: String!, key: String, waitForSequence: Int): LedgerProjectionResult!
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+extend schema @link(
+	url: "https://specs.apollo.dev/federation/v2.5",
+	import: ["@key", "@tag", "@shareable", "@inaccessible", "@override", "@external", "@provides", "@requires", "@composeDirective", "@interfaceObject", "@requiresScopes"]
+)
+
+
+type Subscription {
+	ledgerAllEvents(boundedContext: String!, eventTypes: [String!], fromSequence: Int, epoch: String): LedgerQueriedEvent!
+	ledgerEventsByType(boundedContext: String!, eventType: String!, filters: [LedgerFilterInput!], fromSequence: Int, epoch: String): LedgerQueriedEvent!
+	ledgerProjectionUpdates(boundedContext: String!, name: String!, key: String): LedgerProjectionResult!
+}

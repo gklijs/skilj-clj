@@ -33,7 +33,7 @@
 //! crypto-probe db-blind-forget <database url> <context> <subject key> <subject value>
 //!   forget_subject_in_blind_tags; prints how many events lost a tag.
 //! crypto-probe <key file> db-blob-upload <database url> <context> <subject key|-> <subject value|-> <file>
-//!   uploads the file's bytes as a blob with skilj's upload_blob (PostgresBlobStore),
+//!   uploads the file's bytes as a blob with skilj's upload_blob (PostgresBlobStore, or S3BlobStore),
 //!   encrypted for the subject unless it is "-", and prints the reference JSON.
 //! crypto-probe <key file> db-blob-read <database url> <context> <id>
 //!   reads the blob with skilj's read_blob and prints its bytes in hex, or
@@ -42,6 +42,8 @@
 //!   generates a data key wrapped as skilj did before key providers
 //!   (try_generate_and_wrap_data_key) and prints {"wrapped": "<hex>", "nonce":
 //!   "<hex>", "ciphertext": <the plaintext encrypted under it>}.
+//! With SKILJ_PROBE_S3_BUCKET set, the db-blob- modes keep the bytes in that bucket with
+//! skilj-blob-s3's S3BlobStore::from_env (the AWS_* variables), under SKILJ_PROBE_S3_PREFIX.
 //! With SKILJ_PROBE_VAULT_KEY set, the key file modes use skilj-core's
 //! VaultTransitProvider on that Transit key instead (VaultTransitProvider::from_env:
 //! VAULT_ADDR and VAULT_TOKEN), and ignore the key file.
@@ -190,7 +192,12 @@ async fn main() {
     if args[2].starts_with("db-blob-") {
         use futures_util::StreamExt;
         let pool = skilj_core::db::connect(&args[3]).await.unwrap();
-        let store = skilj_core::db::PostgresBlobStore::new(pool.clone());
+        let store: Box<dyn skilj_core::blob::BlobStore> = match std::env::var("SKILJ_PROBE_S3_BUCKET") {
+            Ok(bucket) => Box::new(skilj_blob_s3::S3BlobStore::from_env(
+                &bucket, &std::env::var("SKILJ_PROBE_S3_PREFIX").unwrap_or_default()).unwrap()),
+            Err(_) => Box::new(skilj_core::db::PostgresBlobStore::new(pool.clone())),
+        };
+        let store = store.as_ref();
         if args[2] == "db-blob-upload" {
             let subject = (args[5] != "-").then(|| skilj_core::db::BlobSubject {
                 subject_key: &args[5],
@@ -199,12 +206,12 @@ async fn main() {
             });
             let bytes = futures_util::stream::iter(vec![Ok(std::fs::read(&args[7]).unwrap())]).boxed();
             let reference = skilj_core::db::upload_blob(
-                &pool, &store, &args[4], "application/octet-stream", bytes,
+                &pool, store, &args[4], "application/octet-stream", bytes,
                 skilj_core::blob::DEFAULT_MAX_BLOB_BYTES, subject, jiff::Timestamp::now(),
             ).await.unwrap();
             println!("{}", serde_json::to_string(&reference).unwrap());
         } else {
-            match skilj_core::db::read_blob(&pool, &store, &args[4], &args[5], Some(&ks)).await.unwrap() {
+            match skilj_core::db::read_blob(&pool, store, &args[4], &args[5], Some(&ks)).await.unwrap() {
                 None => println!("none"),
                 Some((_, mut stream)) => {
                     let mut out = Vec::new();

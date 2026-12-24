@@ -19,15 +19,16 @@
             [clojure.tools.logging :as log]
             [skilj.access :as access]
             [skilj.db :as db]
+            [skilj.graphql.federation :as federation]
             [skilj.graphql.limits :as limits]
             [skilj.json :as json]
             [skilj.rest :as rest])
   (:import (graphql ExecutionInput GraphQL GraphQLError GraphqlErrorBuilder)
            (graphql.execution DataFetcherExceptionHandler DataFetcherExceptionHandlerResult ResultPath)
-           (graphql.language Definition Document FieldDefinition ListType NonNullType ObjectTypeDefinition
-                             InputObjectTypeDefinition InputValueDefinition TypeName UnionTypeDefinition
-                             EnumTypeDefinition ScalarTypeDefinition)
-           (graphql.schema DataFetcher DataFetchingEnvironment GraphQLSchema TypeResolver)
+           (graphql.language ArrayValue BooleanValue Definition Document FieldDefinition FloatValue IntValue
+                             NonNullType NullValue ObjectField ObjectTypeDefinition ObjectValue StringValue
+                             UnionTypeDefinition VariableReference)
+           (graphql.schema Coercing DataFetcher DataFetchingEnvironment GraphQLScalarType GraphQLSchema TypeResolver)
            (graphql.schema.idl RuntimeWiring SchemaGenerator SchemaParser TypeDefinitionRegistry
                                TypeRuntimeWiring)
            (graphql.schema.idl TypeRuntimeWiring$Builder)
@@ -111,13 +112,14 @@
 (defn- object-from-schema
   "skilj-graphql's `object_from_schema_value`: `{:sdl [type definitions]
   :fields {graphql-name {:key json-key :kind ..}} :nested {type-name ..}}`,
-  or nil when the schema has no properties."
-  [type-name schema root depth]
+  or nil when the schema has no properties. `entity?` adds the federation
+  entity key."
+  [type-name schema root depth & [entity?]]
   (let [properties (get schema "properties")]
     (when (and (map? properties) (seq properties))
       (let [required (set (get schema "required"))
             definitions (or (get root "$defs") (get root "definitions"))
-            taken (atom (if (zero? depth) #{"_key"} #{}))
+            taken (atom (if (zero? depth) #{federation/projection-key-field} #{}))
             extra (atom [])
             fields (atom [])]
         (doseq [[field-name field-schema] (sort-by key properties)
@@ -152,15 +154,17 @@
                             :else [(wrap-type nullable "String" false) {:kind :json}])]
             (swap! fields conj [gql ty (assoc kind :key field-name)])))
         (let [fields (cond-> @fields
-                       (and (zero? depth) (not (@taken "asOfSequence"))) (conj ["asOfSequence" "Int" {:kind :as-of}]))]
+                       (and (zero? depth) (not (@taken "asOfSequence"))) (conj ["asOfSequence" "Int" {:kind :as-of}])
+                       entity? (conj [federation/projection-key-field "String!" {:kind :key}]))]
           {:sdl (into [(str "type " type-name " {\n" (str/join "\n" (map (fn [[n t]] (str "  " n ": " t)) fields)) "\n}")]
                       @extra)
            :fields (into {} (map (fn [[n _ k]] [n k])) fields)})))))
 
 (defn- projection-types
   "The generated type of each projection the caller may see: `{:sdl [..]
-  :types {type-name {:context :projection :fields ..}}}`."
-  [ds vis]
+  :types {type-name {:context :projection :fields ..}}}`, named under the
+  `federation`'s prefix and entities with one."
+  [ds vis federation]
   (let [contexts (map :name (db/query ds ["SELECT name FROM bounded_contexts ORDER BY name"]))
         taken (atom #{})]
     (reduce
@@ -169,10 +173,10 @@
          acc
          (reduce
           (fn [acc {:keys [name schema requires_capability]}]
-            (let [type-name (str context "_" name)
+            (let [type-name (federation/type-name (:prefix federation) (str context "_" name))
                   root (try (json/read-str schema) (catch Exception _ nil))
                   obj (when (and (admits-projection? vis context requires_capability) (map? root))
-                        (object-from-schema type-name root root 0))
+                        (object-from-schema type-name root root 0 (some? federation)))
                   names (when obj (map #(second (re-find #"^(?:type|enum) (\S+)" %)) (:sdl obj)))]
               (if (and obj (every? valid-name? names) (not-any? @taken names) (apply distinct? names))
                 (do (swap! taken into names)
@@ -194,63 +198,111 @@
               (remove #(str/starts-with? % "#"))
               (str/join "\n"))))
 
-(defn- type-name-of [t]
-  (cond (instance? NonNullType t) (type-name-of (.getType ^NonNullType t))
-        (instance? ListType t) (type-name-of (.getType ^ListType t))
-        :else (.getName ^TypeName t)))
+(def ^:private names-under
+  "What one prefix makes of the catalogue: `:registry` its definitions,
+  `:base` each root field's own name by its prefixed one, `:published?`
+  whether a (prefixed) root field is one a read or write grant faces, and
+  `:hidden` the types no published one reaches."
+  (memoize
+   (fn [prefix]
+     (let [registry (.buildRegistry (SchemaParser.)
+                                    (federation/prefixed prefix (.parseDocument (graphql.parser.Parser.) ^String @catalogue)))
+           base (into {} (map (fn [f] [(federation/root-name prefix f) f])) (keys tiers))
+           published? (fn [field] (= :read (tiers (base field))))]
+       {:registry registry :base base :published? published?
+        :hidden (set (remove (federation/reachable registry published?) (keys (.types registry))))}))))
 
 (defn- prune
   "The registry with only the types reachable from the root types."
   [^TypeDefinitionRegistry registry]
-  (let [defs (into {} (map (fn [[k v]] [k v])) (.types registry))
-        refs (fn [d]
-               (cond
-                 (instance? ObjectTypeDefinition d)
-                 (mapcat (fn [^FieldDefinition f]
-                           (cons (type-name-of (.getType f))
-                                 (map #(type-name-of (.getType ^InputValueDefinition %)) (.getInputValueDefinitions f))))
-                         (.getFieldDefinitions ^ObjectTypeDefinition d))
-                 (instance? InputObjectTypeDefinition d)
-                 (map #(type-name-of (.getType ^InputValueDefinition %)) (.getInputValueDefinitions ^InputObjectTypeDefinition d))
-                 (instance? UnionTypeDefinition d)
-                 (map type-name-of (.getMemberTypes ^UnionTypeDefinition d))
-                 :else []))
-        reachable (loop [todo ["Query" "Mutation" "Subscription"] seen #{}]
-                    (if-let [[n & more] (seq todo)]
-                      (if (or (seen n) (not (defs n)))
-                        (recur more seen)
-                        (recur (concat more (refs (defs n))) (conj seen n)))
-                      seen))]
-    (doseq [[n d] defs :when (not (reachable n))]
+  (let [reachable (federation/reachable registry (constantly true))]
+    (doseq [[n d] (into {} (.types registry)) :when (not (reachable n))]
       (.remove registry ^Definition d))
     registry))
 
-(defn- root-with [^ObjectTypeDefinition d keep?]
+(defn- with-fields [^ObjectTypeDefinition d fields]
   (.transform d (reify java.util.function.Consumer
                   (accept [_ b]
-                    (.fieldDefinitions ^graphql.language.ObjectTypeDefinition$Builder b
-                                       (vec (filter keep? (.getFieldDefinitions d))))))))
+                    (.fieldDefinitions ^graphql.language.ObjectTypeDefinition$Builder b (vec fields))))))
+
+(def ^:private any-definition
+  "async-graphql's `_Any`, as it describes it."
+  (str "\"\"\"\nThe `_Any` scalar is used to pass representations of entities from external\n"
+       "services into the root `_entities` field for execution.\n\"\"\"\nscalar _Any\n"))
+
+(defn- subgraph-registry
+  "What a federation subgraph adds: `Query`'s `_service`, and `_entities`
+  over the projection types when there are any."
+  ^TypeDefinitionRegistry [types]
+  (.parse (SchemaParser.)
+          (str "type _Service { sdl: String }\n"
+               "type Query {\n  _service: _Service!\n"
+               (when (seq types) "  _entities(representations: [_Any!]!): [_Entity]!\n")
+               "}\n"
+               any-definition
+               (when (seq types) (str "union _Entity = " (str/join " | " (sort (keys types))) "\n")))))
 
 (defn- registry-for
   "The caller's type definitions: the catalogue's root fields it may reach,
-  and its projection types."
-  [vis {:keys [sdl types]}]
-  (let [base (.parse (SchemaParser.) ^String @catalogue)
+  and its projection types; `_service` and `_entities` too in a federation
+  subgraph."
+  [vis {:keys [sdl types]} federation]
+  (let [{:keys [base] ^TypeDefinitionRegistry catalogue :registry} (names-under (:prefix federation ""))
         registry (TypeDefinitionRegistry.)
-        has-projections (seq types)]
-    (doseq [[n d] (.types base)]
+        has-projections (seq types)
+        subgraph (when federation (subgraph-registry types))
+        subgraph-types (when subgraph (into {} (.types subgraph)))
+        served? (fn [^FieldDefinition f]
+                  (let [fname (base (.getName f))]
+                    (and (admits? (:reach vis) (tiers fname :read))
+                         (or has-projections (not (#{"projection" "projectionUpdates"} fname))))))]
+    (doseq [[n d] (.types catalogue)]
       (.add registry
             ^Definition (if (#{"Query" "Mutation" "Subscription"} n)
-                          (root-with d (fn [^FieldDefinition f]
-                                         (let [fname (.getName f)]
-                                           (and (admits? (:reach vis) (tiers fname :read))
-                                                (or has-projections (not (#{"projection" "projectionUpdates"} fname)))))))
+                          (with-fields d (concat (filter served? (.getFieldDefinitions ^ObjectTypeDefinition d))
+                                                 (when (and subgraph (= "Query" n))
+                                                   (.getFieldDefinitions ^ObjectTypeDefinition (subgraph-types "Query")))))
                           d)))
-    (when-let [schema-def (.orElse (.schemaDefinition base) nil)] (.add registry schema-def))
+    (doseq [[_ d] (dissoc subgraph-types "Query")] (.add registry ^Definition d))
+    (when (and subgraph has-projections) (.add registry ^Definition (get (.scalars subgraph) "_Any")))
+    (when-let [schema-def (.orElse (.schemaDefinition catalogue) nil)] (.add registry schema-def))
     (when has-projections
-      (.merge registry (.parse (SchemaParser.) (str (str/join "\n\n" sdl) "\n\nunion ProjectionResult = "
+      (.merge registry (.parse (SchemaParser.) (str (str/join "\n\n" sdl) "\n\nunion "
+                                                    (federation/type-name (:prefix federation) "ProjectionResult") " = "
                                                     (str/join " | " (sort (keys types)))))))
     (prune registry)))
+
+(defn- executable
+  "`registry` as requests are executed on it: with every root field nullable,
+  so one that fails is left out and the others keep their answers, as in
+  async-graphql; and with `_Any` known to a subgraph's schema even when it
+  has no entities. Introspection answers from `registry` itself."
+  [^TypeDefinitionRegistry registry federation]
+  (let [execution (TypeDefinitionRegistry.)]
+    (.merge execution registry)
+    (doseq [root ["Query" "Mutation"]
+            :let [d (get (into {} (.types registry)) root)] :when d]
+      (.remove execution ^Definition d)
+      (.add execution
+            ^Definition (with-fields d (map (fn [^FieldDefinition f]
+                                              (let [t (.getType f)]
+                                                (if (instance? NonNullType t)
+                                                  (.transform f (reify java.util.function.Consumer
+                                                                  (accept [_ b]
+                                                                    (.type ^graphql.language.FieldDefinition$Builder b
+                                                                           (.getType ^NonNullType t)))))
+                                                  f)))
+                                            (.getFieldDefinitions ^ObjectTypeDefinition d)))))
+    (when (and federation (not (contains? (set (keys (.scalars execution))) "_Any")))
+      (.add execution ^Definition (get (.scalars (subgraph-registry nil)) "_Any")))
+    execution))
+
+(defn- registry-sdl
+  "The federation SDL of `registry`; `subscription?` adds the Subscription
+  type."
+  [registry {:keys [types]} federation subscription?]
+  (federation/sdl registry (assoc (select-keys (names-under (:prefix federation)) [:published? :hidden])
+                                  :entities (set (keys types)) :subscription? subscription?)))
 
 ;; --- resolvers and errors ------------------------------------------------------------
 
@@ -270,9 +322,16 @@
   [message]
   (ex-info message {::message message ::uncoded true}))
 
+(defn omit-field
+  "What a resolver throws for a root field the answer leaves out, without an
+  error."
+  []
+  (ex-info "omitted" {::omit true}))
+
 (defn error-of [^Throwable t]
   (let [data (ex-data t)]
     (cond
+      (::omit data) [nil "omitted"]
       (::uncoded data) [nil (::message data)]
       (::code data) [(::code data) (::message data)]
       (:skilj/error data) (let [[_ code message] (rest/core-error t)] [code message])
@@ -289,6 +348,7 @@
                             (.location (.getSourceLocation params))
                             (.path (.getPath params)))
                   code (.extensions (java.util.LinkedHashMap. ^java.util.Map (error-extensions code)))
+                  (::omit (ex-data t)) (.extensions {"omit" true})
                   true (.build))]
         (CompletableFuture/completedFuture
          (-> (DataFetcherExceptionHandlerResult/newResult) (.error ^GraphQLError err) (.build)))))))
@@ -301,11 +361,40 @@
                   (fn [_ _ _] (throw (coded-error "unsupported" (str "skilj-clj doesn't serve " field " yet")))))]
         (f ctx (into {} (.getArguments env)) env)))))
 
-(def ^:private typename-resolver
+(defn- typename-resolver
+  "Resolves a union's member by the `__typename` a resolver gave the object,
+  skilj's own name for the type, under `prefix`."
+  [prefix]
   (reify TypeResolver
     (getType [_ env]
       (let [obj (.getObject env)]
-        (.getObjectType (.getSchema env) (str (get obj "__typename")))))))
+        (.getObjectType (.getSchema env) (federation/type-name prefix (str (get obj "__typename"))))))))
+
+(defn- literal
+  "A literal in the query as the value it writes. An enum's name stays its
+  AST node: `_Any` takes it, but it is no string."
+  [v ^java.util.Map variables]
+  (condp instance? v
+    StringValue (.getValue ^StringValue v)
+    IntValue (let [n (.getValue ^IntValue v)] (if (< (.bitLength n) 64) (.longValue n) n))
+    FloatValue (.doubleValue (.getValue ^FloatValue v))
+    BooleanValue (.isValue ^BooleanValue v)
+    NullValue nil
+    ArrayValue (mapv #(literal % variables) (.getValues ^ArrayValue v))
+    ObjectValue (into {} (map (fn [^ObjectField f] [(.getName f) (literal (.getValue f) variables)]))
+                      (.getObjectFields ^ObjectValue v))
+    VariableReference (get variables (.getName ^VariableReference v))
+    v))
+
+(def ^:private any-scalar
+  "Federation's `_Any`: whatever a router sends."
+  (-> (GraphQLScalarType/newScalar)
+      (.name "_Any")
+      (.coercing (reify Coercing
+                   (serialize [_ v _ _] v)
+                   (parseValue [_ v _ _] v)
+                   (parseLiteral [_ v variables _ _] (literal v (.toMap variables)))))
+      (.build)))
 
 (defn- projection-fetchers
   "Field fetchers of the generated projection types: `{type {field fetcher}}`."
@@ -327,8 +416,9 @@
                             [gql (reify DataFetcher
                                    (get [_ env]
                                      (let [src (.getSource ^DataFetchingEnvironment env)]
-                                       (if (= :as-of (:kind kind))
-                                         (get src "__asOfSequence")
+                                       (case (:kind kind)
+                                         :as-of (get src "__asOfSequence")
+                                         :key (get src "__key")
                                          (render kind (get (get src "__state") (:key kind)))))))]))
                   fields))
           (nested [type-name fields]
@@ -339,35 +429,89 @@
                     e)))]
     (into {} (mapcat (fn [[t {:keys [fields]}]] (nested t fields))) types)))
 
-(defn- build-schema [vis projections]
-  (let [registry (registry-for vis projections)
-        types (.types registry)
-        wiring (RuntimeWiring/newRuntimeWiring)]
+(defn- build-schema [^TypeDefinitionRegistry registry projections prefix]
+  (let [types (.types registry)
+        base (:base (names-under prefix))
+        by-typename (typename-resolver prefix)
+        wiring (.scalar (RuntimeWiring/newRuntimeWiring) any-scalar)]
     (doseq [root ["Query" "Mutation" "Subscription"]
             :let [d (get types root)] :when d]
       (.type wiring (reduce (fn [^TypeRuntimeWiring$Builder b ^FieldDefinition f]
-                              (.dataFetcher b (.getName f) ^DataFetcher (root-fetcher (.getName f))))
+                              (.dataFetcher b (.getName f) ^DataFetcher (root-fetcher (base (.getName f) (.getName f)))))
                             (TypeRuntimeWiring/newTypeWiring root)
                             (.getFieldDefinitions ^ObjectTypeDefinition d))))
     (doseq [[t fs] (projection-fetchers (:types projections)) :when (get types t)]
       (.type wiring (reduce (fn [^TypeRuntimeWiring$Builder b [n f]] (.dataFetcher b n ^DataFetcher f))
                             (TypeRuntimeWiring/newTypeWiring t) fs)))
     (doseq [[n d] types :when (instance? UnionTypeDefinition d)]
-      (.type wiring (.typeResolver (TypeRuntimeWiring/newTypeWiring n) ^TypeResolver typename-resolver)))
+      (.type wiring (.typeResolver (TypeRuntimeWiring/newTypeWiring n) ^TypeResolver by-typename)))
     (.makeExecutableSchema (SchemaGenerator.) registry (.build wiring))))
 
 (defonce ^:private schemas (atom {}))
 
 (defn schema-for
   "The caller's schema, cached by its visibility and the projections it
-  shows. Also returns the projection types, for the projection resolvers."
-  [ds vis]
-  (let [projections (projection-types ds vis)
-        k [vis (:sdl projections)]]
+  shows: `:schema` to execute on, `:introspection` (a delay) to answer
+  introspection from. Also the projection types, for the projection
+  resolvers, and the schema's own federation SDL (a delay)."
+  [ds vis federation]
+  (let [projections (projection-types ds vis federation)
+        k [vis (:sdl projections) (:prefix federation)]]
     (or (get @schemas k)
-        (let [built {:schema (build-schema vis projections) :projections (:types projections)}]
+        (let [registry (registry-for vis projections federation)
+              prefix (:prefix federation "")
+              built {:schema (build-schema (executable registry federation) projections prefix)
+                     :introspection (delay (build-schema registry projections prefix))
+                     :projections (:types projections)
+                     :sdl (delay (registry-sdl registry projections federation false))}]
           (swap! schemas (fn [m] (assoc (if (> (count m) 256) {} m) k built)))
           built))))
+
+;; --- the published description -----------------------------------------------------
+
+(defonce ^:private descriptions (atom {}))
+
+(defn published-sdl
+  "The description a router composes: the federation SDL for the bounded
+  contexts `engine` publishes, without any made from a template or no
+  longer there, nor a projection requiring a capability. Nil when
+  `/graphql` isn't a subgraph."
+  [{:keys [ds] federation :graphql-federation}]
+  (when federation
+    (let [vis {:reach :all :all-contexts false :capabilities #{}
+               :contexts (into #{} (comp (map :name) (filter (:published federation)))
+                               (db/query ds ["SELECT name FROM bounded_contexts WHERE template IS NULL"]))}
+          projections (projection-types ds vis federation)
+          k [(:prefix federation) (:sdl projections)]]
+      (or (get @descriptions k)
+          (let [sdl (registry-sdl (registry-for vis projections federation) projections federation true)]
+            (swap! descriptions (fn [m] (assoc (if (> (count m) 16) {} m) k sdl)))
+            sdl)))))
+
+(defn warn-unpublishable!
+  "Logs each bounded context `engine` publishes that its description leaves
+  out, as skilj's `build()` does: one that doesn't exist yet, or one made
+  from a template."
+  [{:keys [ds] federation :graphql-federation}]
+  (when federation
+    (let [existing (into {} (map (juxt :name identity)) (db/query ds ["SELECT name, template FROM bounded_contexts"]))]
+      (doseq [context (sort (:published federation))
+              :let [row (existing context)]]
+        (cond
+          (nil? row) (log/warn (str "skilj: bounded context " context " is published to the federation supergraph, but "
+                                    "doesn't exist (yet) - left out of the published description until it does"))
+          (:template row) (log/warn (str "skilj: bounded context " context " is published to the federation supergraph, "
+                                         "but made from a template - tenants are never published, so it is left out")))))))
+
+(def ^:private service-schema
+  "The one-field schema a `_service` request is answered from."
+  (delay (.makeExecutableSchema (SchemaGenerator.)
+                                (.parse (SchemaParser.) "type Query { _service: _Service! } type _Service { sdl: String }")
+                                (-> (RuntimeWiring/newRuntimeWiring)
+                                    (.type (.dataFetcher (TypeRuntimeWiring/newTypeWiring "Query") "_service"
+                                                         ^DataFetcher (reify DataFetcher
+                                                                        (get [_ env] {"sdl" (.getRoot env)}))))
+                                    (.build)))))
 
 ;; --- executing ---------------------------------------------------------------------
 
@@ -431,12 +575,18 @@
 
 (defn- ordered
   "An ExecutionResult as async-graphql writes it: data, then errors. As in
-  async-graphql, a root field's error leaves no data at all."
+  async-graphql, a root field that failed is left out, and with none left
+  there is no data at all."
   [schema spec & [subscription?]]
   (let [spec (into {} spec)
-        errors (get spec "errors")
-        root-error? (some #(= 1 (count (get (into {} %) "path"))) errors)]
-    (cond-> (array-map "data" (when-not root-error? (get spec "data")))
+        errors (map #(into {} %) (get spec "errors"))
+        failed (keep #(let [path (get % "path")] (when (= 1 (count path)) (first path))) errors)
+        data (when-let [data (get spec "data")]
+               (let [kept (java.util.LinkedHashMap. ^java.util.Map data)]
+                 (doseq [k failed] (.remove kept k))
+                 (when-not (.isEmpty kept) kept)))
+        errors (remove #(get-in % ["extensions" "omit"]) errors)]
+    (cond-> (array-map "data" data)
       (seq errors) (assoc "errors" (mapv #(plain-error schema % subscription?) errors)))))
 
 (def ^:private load-resolvers (delay (require 'skilj.graphql.resolvers 'skilj.graphql.registration 'skilj.graphql.parked
@@ -463,9 +613,11 @@
   [engine caller connection {:keys [query variables operation-name]}]
   @load-resolvers
   (let [ds (:ds engine)
-        vis (visibility ds caller)]
+        vis (visibility ds caller)
+        federation (:graphql-federation engine)]
     (when-not (and (nil? caller) (introspects? query))
-      (let [{:keys [schema projections]} (schema-for ds vis)
+      (let [{:keys [schema introspection projections sdl]} (schema-for ds vis federation)
+            schema (if (introspects? query) @introspection schema)
             gql (-> (GraphQL/newGraphQL ^GraphQLSchema schema)
                     (.defaultDataFetcherExceptionHandler exception-handler)
                     (.build))
@@ -473,32 +625,48 @@
                       (.query (or query ""))
                       (.operationName operation-name)
                       (.variables (or variables {}))
-                      (.root {:engine engine :caller caller :projections projections :connection connection})
+                      (.root {:engine engine :caller caller :projections projections :connection connection
+                             :sdl sdl})
                       (.build))]
         [schema (.execute gql input)]))))
 
 (defn- limit-refusal
-  "The answer to a request breaking one of the engine's `GraphqlLimits`, or
-  nil: no data, and the error without a location, as async-graphql answers
-  a request refused before it is validated."
-  [engine query]
-  (when-let [[code message] (limits/violation (limits/of engine) query)]
+  "The answer to a request breaking one of `limits` (an engine's
+  `GraphqlLimits`), or nil: no data, and the error without a location, as
+  async-graphql answers a request refused before it is validated."
+  [limits query]
+  (when-let [[code message] (limits/violation limits query)]
     (array-map "data" nil
                "errors" [(cond-> (array-map "message" message)
                            code (assoc "extensions" (error-extensions code)))])))
 
+(defn- execute-service
+  "Answers a request for `_service` alone with the published description."
+  [engine {:keys [query variables operation-name]}]
+  (or (limit-refusal federation/service-limits query)
+      (let [gql (.build (GraphQL/newGraphQL ^GraphQLSchema @service-schema))
+            input (-> (ExecutionInput/newExecutionInput)
+                      (.query query) (.operationName operation-name) (.variables (or variables {}))
+                      (.root (published-sdl engine))
+                      (.build))]
+        (ordered @service-schema (.toSpecification (.execute gql ^ExecutionInput input))))))
+
 (defn execute
   "Executes a GraphQL request `{:query :variables :operation-name}` for
   `caller` (a Role, or nil). Returns the response as a map, ready for JSON.
-  A subscription needs a WebSocket, as in skilj."
+  A subscription needs a WebSocket, as in skilj. In a federation subgraph, a
+  request for `_service` alone gets the published description, whoever
+  asks."
   [engine caller {:keys [query operation-name] :as request}]
-  (if-let [refusal (limit-refusal engine query)]
-    refusal
-  (if (subscription-operation? query operation-name)
-    (array-map "data" nil "errors" [(array-map "message" "Subscriptions are not supported on this transport.")])
-    (if-let [[schema result] (run engine caller nil request)]
-      (ordered schema (.toSpecification ^graphql.ExecutionResult result))
-      (array-map "data" nil)))))
+  (if (and (:graphql-federation engine) (federation/service-request? query operation-name))
+    (execute-service engine request)
+    (if-let [refusal (limit-refusal (limits/of engine) query)]
+      refusal
+      (if (subscription-operation? query operation-name)
+        (array-map "data" nil "errors" [(array-map "message" "Subscriptions are not supported on this transport.")])
+        (if-let [[schema result] (run engine caller nil request)]
+          (ordered schema (.toSpecification ^graphql.ExecutionResult result))
+          (array-map "data" nil))))))
 
 (defn- stream-error
   "The response a subscription stream ends with when it fails: no data, and
@@ -518,7 +686,7 @@
   for a query or mutation, one per item for a subscription), then `on-done`
   is called. Returns a function that cancels a running subscription."
   [engine caller connection request on-next on-done]
-  (if-let [refusal (limit-refusal engine (:query request))]
+  (if-let [refusal (limit-refusal (limits/of engine) (:query request))]
     (do (on-next refusal) (on-done) (fn []))
   (let [[schema ^graphql.ExecutionResult result] (run engine caller connection request)
         data (when result (.getData result))

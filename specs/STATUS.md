@@ -128,6 +128,17 @@ listed here as a gap.
   `connection_init` timeout and ping interval. Checked against the Rust demo server's answers
   (`scripts/graphql-conformance.sh`), which also compares the `content-type` skilj answers
   with (`application/graphql-response+json`).
+- The `FederatedSubgraph` (skilj-graphql's `FederationOptions`, docs/architecture.md §194,
+  §275): `:graphql-federation {:prefix :publish}`, an invalid prefix refused
+  (`invalid_federation_options`) before connecting and an unpublishable bounded context
+  logged. Types and root fields named under the prefix, the expensive-field budget with them;
+  projection types keyed by `projectionKey` (reserved without federation too) and `_entities`
+  resolved per caller, grouped by projection and capped at `:max-events-per-read`; `_service`
+  alone answered with the published description to anyone, within depth 3 and complexity 4, and
+  next to other fields with the caller's own schema; `skilj/federation-sdl`. The description is
+  byte for byte skilj's: checked against its recorded fixtures (`test/skilj/federation_test.clj`)
+  and, with the schemas and answers, against the Rust demo server as a subgraph
+  (`scripts/graphql-conformance.sh`).
 - Command approval (§221): a submission of a type with an approval policy - in process,
   over REST or over GraphQL - is stored as a pending proposal (`ProposeCommand`, its payload
   encrypted like a command's, one per idempotency key), approved (claimed, decided as the
@@ -228,6 +239,18 @@ listed here as a gap.
   (`test/skilj/vault_test.clj`), and against skilj-core's own provider on the same Vault,
   each side reading what the other wrapped, rotated, rewrapped, moved and retired
   (`scripts/encryption-interop.sh`).
+- The S3 blob store (skilj-blob-s3's `S3BlobStore`, docs/architecture.md §239):
+  `skilj.s3/s3-blob-store` and `s3-blob-store-from-env`, on S3 or anything S3-compatible.
+  Objects are keyed (`<prefix>/<bounded context>/<blob id>`, encoded as object_store's
+  `Path`), addressed (path style unless virtual-hosted, `us-east-1` by default) and signed
+  (SigV4, with the payload's SHA-256) as object_store does it, from the same `AWS_*`
+  variables; an upload goes up in object_store's 10 MiB parts, aborted when it fails or
+  passes the limit, and requests are retried as object_store retries them. Checked against
+  object_store's signing vectors, against S3Mock 4.11.0 and Versity Gateway v1.12.0 (which
+  checks signatures) in containers (`test/skilj/s3_test.clj`), and against skilj-blob-s3
+  itself on the same bucket, each side reading what the other uploaded, plain, sealed for a
+  subject and in parts, and an erasure ending both sides' reads
+  (`scripts/encryption-interop.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -236,9 +259,10 @@ listed here as a gap.
 
 ## Not yet
 
-- The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
-  subscribed to without access checks.
-- An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
+- MCP (`AgentToolCall`). In-process, events are read and subscribed to without access checks.
+- A projection's subject key (`SUBJECT_KEY`, `SensitiveFieldsStayProtected`): sensitive
+  fields a projection keeps in its state are never decrypted when it is read, where skilj
+  decrypts them for a reader entitled to the instance's subject.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 
@@ -262,6 +286,11 @@ listed here as a gap.
   1009 (message too big); how skilj's axum socket ends it isn't compared. A `POST /graphql`
   body more than 1 KiB over the limit (and over 8 MiB and the blob limit) is cut off by
   http-kit with its own plain 413, where skilj answers `request body exceeds N bytes`.
+- The S3 blob store fetches only static credentials itself, from its config or the `AWS_*`
+  variables. object_store's `from_env` also finds a web identity, ECS container credentials
+  and the instance metadata service, and reads its server-side encryption, request payer,
+  S3 Express and unsigned payload settings; skilj-clj takes other credentials through a
+  `:credentials` function and doesn't send those settings.
 - A JSON Schema is checked against its draft's meta-schema with networknt's validator, where
   skilj uses the `jsonschema` crate; unusual schemas may be judged differently.
 - The `missedOccurrencePolicy` of an unscheduled event type is null over GraphQL; skilj
