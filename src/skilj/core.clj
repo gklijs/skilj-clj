@@ -104,6 +104,12 @@
                                   a java.time.Duration (default 5 minutes)
     :key-provider                 encrypts sensitive fields: (skilj.encryption/key-file-provider path),
                                   the key file skilj (Rust) instances on the database use too
+    :legacy-encryption-master-key the raw master key (32 bytes, or 64 hex digits) a version of skilj
+                                  before key providers wrapped data keys under, skilj's
+                                  legacy_encryption_master_key: read only to unwrap those until the
+                                  worker has rewrapped them with the :key-provider, after which it can
+                                  be removed. Startup refuses to start without it while such data
+                                  keys are stored (encryption_legacy_master_key_required)
     :master-key-rotation          skilj's MasterKeyRotation, each key over its default: :every (a
                                   java.time.Duration; nil, the default, rotates only on request),
                                   :retire-after (30 days: how long after the rewrap the versions below
@@ -177,7 +183,7 @@
       ;; The master-key trail lives in the admin context, which skilj's
       ;; startup always ensures.
       (when (or identity-provider key-provider) (access/ensure-admin! ds))
-      (let [key-service (some-> key-provider enc/key-service)]
+      (let [key-service (some-> key-provider (enc/key-service (:legacy-encryption-master-key options)))]
         (when key-service
           ;; Refuses data keys this process could not read, then records the
           ;; default key's version in use.

@@ -264,3 +264,61 @@
           (skilj/stop! (start (enc/in-memory-provider material))))
         (finally
           (.delete file))))))
+
+(defn- make-legacy!
+  "Stores every active data key of the clinic as a version of skilj before
+  key providers did: wrapped by the raw master key `legacy`, its nonce in
+  `wrap_nonce`, naming no provider or version."
+  [ks ^bytes legacy]
+  (let [ds (db/datasource *url*)]
+    (try
+      (doseq [row (db/query ds ["SELECT id, wrapped_key, wrap_nonce, key_provider, master_key_version
+                                 FROM bc_clinic.encryption_keys WHERE status = 'active'"])]
+        (let [data-key (enc/unwrap-stored ks ds row false)
+              nonce (enc/random-bytes 12)]
+          (db/execute! ds ["UPDATE bc_clinic.encryption_keys SET key_provider = NULL, master_key_version = NULL,
+                            wrapped_key = ?, wrap_nonce = ? WHERE id = ?"
+                           (enc/seal legacy nonce data-key) nonce (:id row)])))
+      (finally (db/close-datasource ds)))))
+
+(deftest data-keys-from-before-key-providers-are-read-with-the-legacy-master-key
+  (when-db
+    (let [material (enc/random-bytes 32)
+          legacy (enc/random-bytes 32)
+          hex (fn [^bytes b] (apply str (map #(format "%02x" (bit-and % 0xff)) b)))
+          app (start (enc/in-memory-provider material))]
+      (register! app "p1" "Ada")
+      (register! app "p2" "Grace")
+      (skilj/stop! app)
+      (make-legacy! (enc/key-service (enc/in-memory-provider material)) legacy)
+      (testing "without the legacy master key, the start is refused"
+        (is (= :encryption-legacy-master-key-required (error-of #(start (enc/in-memory-provider material))))))
+      (testing "another legacy master key unwraps none of them"
+        (is (= :encryption-legacy-master-key-changed
+               (error-of #(start (enc/in-memory-provider material)
+                                 :legacy-encryption-master-key (enc/random-bytes 32))))))
+      (testing "a legacy master key that isn't 32 bytes is refused"
+        (is (= :invalid-config (error-of #(start (enc/in-memory-provider material)
+                                                 :legacy-encryption-master-key "abcd")))))
+      (let [app (start (enc/in-memory-provider material) :legacy-encryption-master-key (hex legacy))]
+        (try
+          (testing "with it, they read, and new data keys are the provider's"
+            (is (= ["Ada" "Grace"] (names app)))
+            (register! app "p3" "Hedy")
+            (is (= [{:subject_value "p1" :key_provider nil :master_key_version nil :marked false}
+                    {:subject_value "p2" :key_provider nil :master_key_version nil :marked false}
+                    {:subject_value "p3" :key_provider "in-memory" :master_key_version 1 :marked false}]
+                   (key-rows app))))
+          (testing "the check rewraps them with the provider"
+            (skilj/run-master-keys! app)
+            (is (= ["in-memory" "in-memory" "in-memory"] (mapv :key_provider (key-rows app))))
+            (is (= [nil nil nil] (mapv :wrap_nonce (q app "SELECT wrap_nonce FROM bc_clinic.encryption_keys"))))
+            (is (= ["EncryptionDataKeysRewrapped" {"provider" "in-memory" "version" 1 "bounded_context" "clinic"
+                                                   "rewrapped" 2 "unreadable" 0 "retiring_provider" nil}]
+                   (last (trail app))))
+            (is (= ["Ada" "Grace" "Hedy"] (names app))))
+          (finally (skilj/stop! app))))
+      (testing "once rewrapped, the legacy master key can be removed"
+        (let [app (start (enc/in-memory-provider material))]
+          (try (is (= ["Ada" "Grace" "Hedy"] (names app)))
+               (finally (skilj/stop! app))))))))

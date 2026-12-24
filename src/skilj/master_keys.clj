@@ -184,6 +184,11 @@
   unwrap, to tell the key's material apart from another with its name."
   5)
 
+(def ^:private legacy-probes
+  "How many of a bounded context's newest legacy data keys startup tries the
+  legacy master key on."
+  5)
+
 (defn- stored-providers
   "skilj's `stored_providers`: the distinct keys named on the context's
   active data keys, one index probe per key, and whether any is from before
@@ -230,7 +235,9 @@
   `encryption_key_material_changed` when a key answers to the right name but
   unwraps none of the newest data keys it is recorded on there, and with
   `encryption_legacy_master_key_required` when data keys from before key
-  providers are stored (skilj-clj has no legacy master key). Call
+  providers are stored and no legacy master key is configured, and with
+  `encryption_legacy_master_key_changed` when it unwraps none of the newest
+  five of them. Call
   `enc/register-known-keys!` first.
 
   `settled` (an atom of key names) holds the keys already checked this
@@ -269,11 +276,26 @@
                 {:bounded-context context})
           ;; Only retired ones, or none: nothing told; another context may.
           :else nil)))
+    ;; Several of the newest, not just one: a single corrupt row must not
+    ;; read as the wrong key and keep every instance from starting.
     (when legacy
-      (fail :encryption-legacy-master-key-required
-            (str "data keys wrapped before key providers are stored: configure the master key they were "
-                 "wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped")
-            {:bounded-context context}))
+      (let [newest (db/query ds [(str "SELECT wrapped_key, wrap_nonce FROM " schema ".encryption_keys"
+                                      " WHERE status = 'active' AND key_provider IS NULL AND wrapped_key IS NOT NULL"
+                                      " AND unreadable_since IS NULL ORDER BY id DESC LIMIT " legacy-probes)])]
+        (when-not (some (fn [{:keys [wrapped_key wrap_nonce]}]
+                          (try (enc/unwrap-stored ks ds {:wrapped_key wrapped_key :wrap_nonce wrap_nonce} false)
+                               true
+                               (catch clojure.lang.ExceptionInfo e
+                                 (if (= :encryption-decrypt-failed (:skilj/error (ex-data e)))
+                                   false
+                                   (throw (ex-info (ex-message e) (assoc (ex-data e) :bounded-context context) e))))))
+                        newest)
+          (fail :encryption-legacy-master-key-changed
+                (str "the legacy encryption master key unwraps none of " context "'s newest data keys "
+                     "from before key providers: configure the master key they were wrapped under")
+                {:bounded-context context}))
+        (log/infof "skilj: data keys from before key providers are stored in %s; they are rewrapped in the background"
+                   context)))
     nil))
 
 (defn check-encryption-keys!

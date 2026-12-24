@@ -10,7 +10,9 @@
   blind_tags rows, their rotation and their erasure, each side after the other.
 
   With a database, also checks the keys themselves: a data key Clojure
-  provisions is the one Rust finds for the subject, and the other way round."
+  provisions is the one Rust finds for the subject, and the other way round;
+  and data keys from before key providers, read with the legacy master key
+  and rewrapped by either side."
   (:require [clojure.java.shell :as sh]
             [skilj.core :as skilj]
             [clojure.string :as str]
@@ -299,5 +301,67 @@
             (check "the address is free for Clojure" :accepted
                    (:outcome (skilj/submit! app "crm" "Register" {:customer "c4" :email "alice@example.com"})))
             (finally (skilj/stop! app))))))
+    (when url
+      ;; Data keys from before key providers, wrapped by skilj-core's own
+      ;; legacy wrap: each side reads them with the legacy master key,
+      ;; rewraps a context's with the provider, and reads what the other
+      ;; rewrapped without it.
+      (let [legacy (apply str (repeat 32 "5a"))
+            unhex (fn [^String h] (byte-array (map #(unchecked-byte (Integer/parseInt (apply str %) 16)) (partition 2 h))))
+            with-legacy (fn [& args]
+                          (let [{:keys [exit out err]} (apply sh/sh binary (concat args [:env (into {"SKILJ_PROBE_LEGACY_KEY" legacy}
+                                                                                                    (System/getenv))]))]
+                            (when-not (zero? exit) (throw (ex-info err {:args args})))
+                            (str/trim out)))
+            contexts {"heirloom" {:event-types [{:name "Noted" :schema {"type" "object"}}]}
+                      "relic" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}
+            start (fn [& {:as opts}]
+                    (skilj/start! (merge {:database-url url :background? false :key-provider provider :contexts contexts} opts)))
+            _ (skilj/stop! (start))
+            ds (skilj.db/datasource url)
+            store-legacy! (fn [ctx subject plaintext]
+                            (let [{:strs [wrapped nonce ciphertext]} (json/read-str (probe binary "legacy-wrap" legacy plaintext))]
+                              (skilj.db/execute! ds [(str "INSERT INTO bc_" ctx ".encryption_keys (subject_key, subject_value, status,"
+                                                          " created_at, wrapped_key, wrap_nonce) VALUES ('customer', ?, 'active', now(), ?, ?)")
+                                                     subject (unhex wrapped) (unhex nonce)])
+                              ciphertext))
+            rows (fn [ctx] (vec (skilj.db/query ds [(str "SELECT key_provider, master_key_version, wrap_nonce IS NULL AS no_nonce FROM bc_"
+                                                          ctx ".encryption_keys WHERE status = 'active'")])))
+            old-1 (store-legacy! "heirloom" "a1" "old secret 1")
+            old-2 (store-legacy! "relic" "b1" "old secret 2")]
+        (try
+          (check "Clojure refuses to start without the legacy master key" :encryption-legacy-master-key-required
+                 (try (skilj/stop! (start)) nil (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))
+          (check "Rust reads a legacy data key with it" "old secret 1"
+                 (with-legacy key-file "db-decrypt" url "heirloom" "customer" "a1" old-1))
+          (let [app (start :legacy-encryption-master-key legacy)
+                ks (:key-service app)]
+            (try
+              (check "Clojure reads them with it" ["old secret 1" "old secret 2"]
+                     [(enc/decrypt-leaf (enc/active-data-key ks ds "heirloom" "customer" "a1") old-1)
+                      (enc/decrypt-leaf (enc/active-data-key ks ds "relic" "customer" "b1") old-2)])
+              (check "Rust rewraps one context's with the provider" "1 0" (with-legacy key-file "db-rewrap" url "relic"))
+              ;; As a first start with a key provider leaves the default key:
+              ;; its rewrap pending.
+              (skilj.db/execute! ds ["UPDATE encryption_master_keys SET rewrapped_at = NULL WHERE provider = 'file'"])
+              (skilj/run-master-keys! app)
+              (check "Clojure rewraps the other's" [(first (rows "relic"))] (rows "heirloom"))
+              (check "both under the provider, with no nonce" "file" (:key_provider (first (rows "relic"))))
+              (check "both rewraps recorded alike"
+                     [{"bounded_context" "relic" "rewrapped" 1 "unreadable" 0 "retiring_provider" nil}
+                      {"bounded_context" "heirloom" "rewrapped" 1 "unreadable" 0 "retiring_provider" nil}]
+                     (->> (skilj.db/query ds ["SELECT payload FROM bc_admin.events WHERE event_type_name = 'EncryptionDataKeysRewrapped'
+                                               ORDER BY sequence"])
+                          (map #(dissoc (json/read-str (:payload %)) "provider" "version" "actor_role_id"))
+                          (filter #(#{"heirloom" "relic"} (get % "bounded_context")))))
+              (finally (skilj/stop! app))))
+          (check "Rust reads the data key Clojure rewrapped, without the legacy master key" "old secret 1"
+                 (probe binary key-file "db-decrypt" url "heirloom" "customer" "a1" old-1))
+          (let [app (start)]
+            (try
+              (check "Clojure starts without it, and reads the one Rust rewrapped" "old secret 2"
+                     (enc/decrypt-leaf (enc/active-data-key (:key-service app) ds "relic" "customer" "b1") old-2))
+              (finally (skilj/stop! app))))
+          (finally (skilj.db/close-datasource ds)))))
     (println @failures "differ")
     (System/exit (if (zero? @failures) 0 1))))

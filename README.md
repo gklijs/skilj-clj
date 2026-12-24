@@ -212,6 +212,11 @@ history decrypted; projections and REST reads see the stored ciphertext, as in s
 As skilj's does, `start!` refuses to start when stored data keys were wrapped by a key it
 doesn't know (`encryption_key_provider_changed`), or by other key material under the same
 name, such as a key file recreated at its path (`encryption_key_material_changed`).
+Data keys a version of skilj before key providers wrapped under its raw master key are read
+with `:legacy-encryption-master-key` (32 bytes, or 64 hex digits). The worker rewraps them
+with the key provider, after which the option can be removed. Until then `start!` refuses to
+start without it (`encryption_legacy_master_key_required`), or with a key that opens none of
+them (`encryption_legacy_master_key_changed`).
 
 **Retractions and doubts.** A decision can say an earlier event is no longer endorsed, or
 under investigation, by appending skilj's built-in `EventRetracted`, `EventDoubted` or
@@ -374,7 +379,7 @@ stored or registered, and the steps run in the order given.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |

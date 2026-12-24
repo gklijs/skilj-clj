@@ -15,7 +15,9 @@
 # uploaded, plain and sealed in frames for a subject, and an erasure ends both
 # sides' reads. And the master keys' lifecycle: each side reads the data keys
 # the other rewrapped, Rust's rewrap waits for Clojure's lock, and a
-# retirement by either holds for both.
+# retirement by either holds for both. And data keys from before key
+# providers (skilj-core's legacy wrap): each side reads them with the legacy
+# master key, and reads without it what the other rewrapped.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"

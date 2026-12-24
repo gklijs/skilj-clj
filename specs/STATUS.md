@@ -204,9 +204,15 @@ listed here as a gap.
   know wrapped one (`encryption_key_provider_changed`), when a key with the right name
   unwraps none of the newest five it is recorded on there (`encryption_key_material_changed`:
   a key file recreated at its path), or when data keys from before key providers are stored
-  (`encryption_legacy_master_key_required`). Only a refused ciphertext counts against a key;
-  one under a retired version doesn't, a provider that doesn't answer is logged, and each key
-  is checked once per start.
+  and no legacy master key reads them (`encryption_legacy_master_key_required`,
+  `encryption_legacy_master_key_changed` when it unwraps none of the newest five). Only a
+  refused ciphertext counts against a key; one under a retired version doesn't, a provider
+  that doesn't answer is logged, and each key is checked once per start.
+- The legacy master key (`legacy_encryption_master_key`, docs/architecture.md §230,
+  `:legacy-encryption-master-key`): data keys stored before key providers, wrapped by a raw
+  master key with their own nonce, read with it (never cached) and rewrapped with the
+  provider by the background rewrap. Checked against skilj-core's own legacy wrap and its
+  rewrap, each side reading what the other rewrapped (`scripts/encryption-interop.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -217,8 +223,7 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- **Private fields and keys:** the Vault transit key provider and the legacy master key
-  (data keys from before key providers refuse the start, as skilj does without one).
+- **Private fields and keys:** the Vault transit key provider.
 - An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.

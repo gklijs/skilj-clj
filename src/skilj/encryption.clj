@@ -244,14 +244,29 @@
 
 ;; --- the key service ---------------------------------------------------------
 
+(defn legacy-master-key
+  "skilj's `EncryptionMasterKey`: the raw 32-byte master key (bytes, or 64
+  hex digits) a version of skilj before key providers wrapped data keys
+  under, or throws `:invalid-config`."
+  ^bytes [k]
+  (let [b (cond (bytes? k) k
+                (string? k) (unhex k))]
+    (when-not (and b (= 32 (alength ^bytes b)))
+      (fail :invalid-config "the legacy encryption master key must be 32 bytes, or 64 hex digits"))
+    b))
+
 (defn key-service
   "What the engine keeps for a key provider: the provider, every provider
-  named so far (a bounded context's own keys), and a cache of unwrapped data
-  keys."
-  [provider]
-  {:provider provider
-   :providers (atom {(:name provider) provider})
-   :cache (atom {})})
+  named so far (a bounded context's own keys), a cache of unwrapped data
+  keys and, while a deployment still has them, the legacy master key that
+  wrapped data keys before key providers (skilj's
+  `KeyService::with_legacy_master_key`)."
+  ([provider] (key-service provider nil))
+  ([provider legacy]
+   {:provider provider
+    :providers (atom {(:name provider) provider})
+    :legacy (some-> legacy legacy-master-key)
+    :cache (atom {})}))
 
 (defn clear-cache!
   "Forgets every unwrapped data key, as skilj does after a retirement or a
@@ -278,27 +293,46 @@
 (defn- cache-key [provider-name ^bytes ciphertext]
   (str provider-name ":" (hex (.digest (MessageDigest/getInstance "SHA-256") ciphertext))))
 
-(defn unwrap-stored
-  "The data key of an `encryption_keys` row (`key_provider`,
-  `master_key_version`, `wrapped_key`, `wrap_nonce`), through the provider
-  that wrapped it; from the cache when `cache?`."
-  [{:keys [providers cache] :as ks} connectable {:keys [key_provider master_key_version wrapped_key wrap_nonce]} cache?]
-  (when (or wrap_nonce (nil? key_provider))
+(defn- unwrap-legacy
+  "skilj's `unwrap_data_key`: the data key a legacy row holds, AES-256-GCM
+  of it under the legacy master key with the row's 12-byte nonce."
+  [legacy wrapped nonce]
+  (when-not legacy
     (fail :encryption-legacy-master-key-required
           (str "data keys wrapped before key providers are stored: configure the master key they were "
                "wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped")))
-  (let [ck (cache-key key_provider wrapped_key)
+  (when-not (and nonce wrapped (= 12 (alength ^bytes nonce)))
+    (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
+  (let [opened (open legacy nonce wrapped)]
+    (when-not (= 32 (alength opened))
+      (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
+    opened))
+
+(defn- unwrap-provided [{:keys [providers cache] :as ks} connectable key-provider version wrapped cache?]
+  (let [ck (cache-key key-provider wrapped)
         hit (when cache? (get @cache ck))]
     (if (and hit (< (- (System/currentTimeMillis) (:at hit)) cache-ttl-ms))
       (:data-key hit)
-      (let [p (or (get @providers key_provider)
-                  (do (register-known-keys! ks connectable) (get @providers key_provider))
+      (let [p (or (get @providers key-provider)
+                  (do (register-known-keys! ks connectable) (get @providers key-provider))
                   (fail :encryption-key-provider-changed
-                        (str "data keys are wrapped by key provider " key_provider ", but "
+                        (str "data keys are wrapped by key provider " key-provider ", but "
                              (get-in ks [:provider :name]) " is configured: configure the provider, and the key, that wrapped them")))
-            data-key ((:unwrap p) {:version master_key_version :ciphertext wrapped_key})]
+            data-key ((:unwrap p) {:version version :ciphertext wrapped})]
         (when cache? (swap! cache assoc ck {:data-key data-key :at (System/currentTimeMillis)}))
         data-key))))
+
+(defn unwrap-stored
+  "The data key of an `encryption_keys` row (`key_provider`,
+  `master_key_version`, `wrapped_key`, `wrap_nonce`), through the provider
+  that wrapped it; from the cache when `cache?`. A row naming no provider or
+  no version is from before key providers: it is unwrapped by the legacy
+  master key, with its own nonce, and never cached, as skilj does it
+  (`encryption_legacy_master_key_required` without one)."
+  [{:keys [legacy] :as ks} connectable {:keys [key_provider master_key_version wrapped_key wrap_nonce]} cache?]
+  (if (or (nil? key_provider) (nil? master_key_version))
+    (unwrap-legacy legacy wrapped_key wrap_nonce)
+    (unwrap-provided ks connectable key_provider master_key_version wrapped_key cache?)))
 
 (defn- readable-after-all!
   "skilj's `unwrap_row` for a row a rewrap marked unreadable that unwraps

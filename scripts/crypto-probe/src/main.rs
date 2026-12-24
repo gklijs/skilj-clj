@@ -38,6 +38,12 @@
 //! crypto-probe <key file> db-blob-read <database url> <context> <id>
 //!   reads the blob with skilj's read_blob and prints its bytes in hex, or
 //!   "none" when there is no live blob, or "error: .." when its stream fails.
+//! crypto-probe legacy-wrap <legacy master key, hex> <plaintext>
+//!   generates a data key wrapped as skilj did before key providers
+//!   (try_generate_and_wrap_data_key) and prints {"wrapped": "<hex>", "nonce":
+//!   "<hex>", "ciphertext": <the plaintext encrypted under it>}.
+//! With SKILJ_PROBE_LEGACY_KEY (hex) set, the key file modes' key service also
+//! reads data keys from before key providers (with_legacy_master_key).
 //! crypto-probe reserved-schemas
 //!   prints the JSON Schema texts skilj registers its reserved event types under
 //!   ({"EventRetracted": "<schema text>", ..}), which resources/skilj/reserved_event_types.json holds.
@@ -105,6 +111,13 @@ async fn main() {
         println!("{}", index.fingerprint(&args[3], &args[4], generation).unwrap());
         return;
     }
+    if args[1] == "legacy-wrap" {
+        let master = skilj_core::encryption::EncryptionMasterKey::from_bytes(unhex(&args[2]).try_into().unwrap());
+        let (data_key, wrapped, nonce) = skilj_core::encryption::try_generate_and_wrap_data_key(&master).unwrap();
+        println!("{}", serde_json::json!({"wrapped": hex(&wrapped), "nonce": hex(&nonce),
+                                          "ciphertext": skilj_core::encryption::encrypt_leaf(&data_key, &args[3])}));
+        return;
+    }
     if args[1] == "reserved-schemas" {
         let names = ["EventRetracted", "EventDoubted", "DoubtLifted"];
         // The schema text skilj registers each under (serde_json::to_string
@@ -120,6 +133,11 @@ async fn main() {
         return;
     }
     let ks = KeyService::new(KeyFileProvider::open(&args[1]).unwrap());
+    let ks = match std::env::var("SKILJ_PROBE_LEGACY_KEY") {
+        Ok(h) => ks.with_legacy_master_key(skilj_core::encryption::EncryptionMasterKey::from_bytes(
+            unhex(&h).try_into().unwrap())),
+        Err(_) => ks,
+    };
     if args[2] == "db-rotate" {
         let pool = skilj_core::db::connect(&args[3]).await.unwrap();
         let provider = KeyFileProvider::open(&args[1]).unwrap();
