@@ -532,6 +532,15 @@ same, down to the plain-text answers to malformed JSON. `scripts/rest-conformanc
 the same 156 requests to the Rust demo server and to skilj-clj on one database and compares
 the answers.
 
+skilj's broker bridges (skilj-kafka, skilj-amqp and skilj-nats) talk to skilj only through
+these routes, so they work against skilj-clj unchanged. Point a bridge's skilj base URL at
+skilj-clj's REST server. `scripts/bridge-conformance.sh` runs the bridges' own code, with a
+fake broker in place of the real one, against the Rust demo server and against skilj-clj on
+one database. It covers each bridge's inbound messages, with their redeliveries, idempotency
+keys and dedupe watermarks, plus batches, parked deliveries, blob offload and the outbound
+cycle, partitioned and with a failing broker. It then compares what each server answered and
+what each run stored.
+
 ```clojure
 (def server (skilj/start-rest-server! app {:port 8080}))   ; on http-kit
 ((:stop server))
@@ -770,10 +779,11 @@ steps.
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: broker bridges, skilj's upgrade
-preflight with its explicit migration step (the doctor's preflight is skilj-clj's own, smaller
-one), and local mode's embedded Postgres. The tables for all of these exist, since the schema is
-skilj's, and Rust instances keep using them. `specs/STATUS.md` has the details, by the
+The Rust library is much larger than this port. Not here: skilj's upgrade preflight with its
+explicit migration step (the doctor's preflight is skilj-clj's own, smaller one), and local
+mode's embedded Postgres. The tables for both exist, since the schema is skilj's, and Rust
+instances keep using them. skilj's broker bridges need no port: they run against skilj-clj's
+REST surface as they are (see "The REST surface"). `specs/STATUS.md` has the details, by the
 specification's rule names.
 
 ## Building and testing
@@ -799,6 +809,10 @@ scripts/rest-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 
 # encryption against skilj-core's own code (builds scripts/crypto-probe with cargo)
 scripts/encryption-interop.sh $SKILJ_TEST_DATABASE_URL
+
+# skilj's broker bridges against the Rust demo server and skilj-clj (builds
+# scripts/bridge-probe with cargo, or takes one built as BRIDGE_PROBE)
+scripts/bridge-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 
 # the GraphQL surface, caller by caller against the Rust demo server's, on its own and as
 # a federation subgraph (CONFORMANCE_PART=direct or federated for one of them)

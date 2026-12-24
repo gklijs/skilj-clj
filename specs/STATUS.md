@@ -334,6 +334,16 @@ listed here as a gap.
   (`scripts/encryption-interop.sh`): each side fetches what the other stored, granted, rotated
   and revoked, both list the same metadata, and skilj's change of a secret waits for the lock
   skilj-clj holds on it.
+- skilj's message-broker bridges (skilj-kafka, skilj-amqp and skilj-nats, docs/architecture.md
+  §165, outside the spec) need no port. They talk to skilj only over skilj-rest's routes, through
+  skilj-bridge, and run against skilj-clj as they are. Checked with the bridges' own code against
+  the Rust demo server and skilj-clj on one database (`scripts/bridge-conformance.sh`), with a
+  fake broker in place of the real one. The check covers each bridge's `dispatch_inbound_message`
+  with its bodies, idempotency keys and dedupe watermarks, redeliveries included; skilj-bridge's
+  batches, with `batch_too_large` halving one; parked-delivery reports and their permanent
+  refusals; blob offload; and the outbound cycle, plain, partitioned, with a failing broker,
+  with a token for another type and in another epoch. Both servers answer alike, and each
+  stores the same events, parked deliveries and read cursors.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).

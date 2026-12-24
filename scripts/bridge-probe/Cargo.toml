@@ -1,0 +1,22 @@
+# Drives the skilj side of skilj's message-broker bridges against a skilj
+# server's REST surface: each bridge's own dispatch_inbound_message
+# (skilj-kafka, skilj-amqp, skilj-nats) and skilj-bridge's batching, parking,
+# blob offload and outbound cycle, with a fake broker. scripts/bridge-conformance.sh
+# builds and runs it:
+#   CARGO_TARGET_DIR=<a target dir> cargo build --manifest-path scripts/bridge-probe/Cargo.toml
+# The skilj checkout path is fixed below; edit it if yours lives elsewhere.
+[package]
+name = "bridge-probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+skilj-bridge = { path = "../../../skilj/skilj-bridge" }
+skilj-retry = { path = "../../../skilj/skilj-retry" }
+skilj-kafka = { path = "../../../skilj/skilj-kafka" }
+skilj-amqp = { path = "../../../skilj/skilj-amqp" }
+skilj-nats = { path = "../../../skilj/skilj-nats" }
+fe2o3-amqp-types = "0.18"
+reqwest = { version = "0.13", default-features = false }
+tokio = { version = "1", features = ["full"] }
+jiff = "0.2"
+serde_json = "1"
