@@ -198,6 +198,15 @@ listed here as a gap.
   grace (at the provider when skilj created it), each with skilj's trail event. Checked
   against skilj-core's own rewrap and retirement, each after the other
   (`scripts/encryption-interop.sh`).
+- Startup's check of the stored data keys against the key provider (`check_encryption_keys`
+  and `check_data_key_wraps`, docs/architecture.md §230), before the default key's version
+  is recorded in use: every bounded context's data keys refused when a key the engine doesn't
+  know wrapped one (`encryption_key_provider_changed`), when a key with the right name
+  unwraps none of the newest five it is recorded on there (`encryption_key_material_changed`:
+  a key file recreated at its path), or when data keys from before key providers are stored
+  (`encryption_legacy_master_key_required`). Only a refused ciphertext counts against a key;
+  one under a retired version doesn't, a provider that doesn't answer is logged, and each key
+  is checked once per start.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -208,11 +217,8 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- **Private fields and keys:** the Vault transit key provider and the legacy master key.
-  Startup's check of the stored data keys against the configured provider (skilj's
-  `check_data_key_wraps`: `encryption_key_provider_changed`,
-  `encryption_key_material_changed`) isn't made; a data key wrapped by an unknown key fails
-  when it is read.
+- **Private fields and keys:** the Vault transit key provider and the legacy master key
+  (data keys from before key providers refuse the start, as skilj does without one).
 - An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.

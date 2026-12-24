@@ -217,3 +217,50 @@
   (is (= :invalid-master-key-configuration
          (error-of #(mk/rotation-config {:every Duration/ZERO}))))
   (is (= (Duration/ofDays 30) (:retire-after (mk/rotation-config nil)))))
+
+(deftest startup-refuses-data-keys-it-could-not-read
+  (when-db
+    (let [file (java.io.File/createTempFile "skilj-key" ".json")
+          material (enc/random-bytes 32)
+          _ (.delete file)
+          app (start (enc/key-file-provider (.getPath file)))]
+      (try
+        (register! app "p1" "Ada")
+        (register! app "p2" "Grace")
+        (skilj/stop! app)
+        (testing "data keys wrapped by another provider"
+          (is (= :encryption-key-provider-changed (error-of #(start (enc/in-memory-provider))))))
+        (testing "the key file recreated at its path: the same name, other material"
+          (let [original (slurp file)]
+            (.delete file)
+            (is (= :encryption-key-material-changed (error-of #(start (enc/key-file-provider (.getPath file))))))
+            (spit file original)))
+        (testing "the right key starts, and records nothing new"
+          (let [app (start (enc/key-file-provider (.getPath file)))]
+            (try (is (= ["Ada" "Grace"] (names app)))
+                 (is (= 1 (count (trail app))))
+                 (finally (skilj/stop! app)))))
+        (testing "a data key under a retired version says nothing about the material"
+          (let [ds (db/datasource *url*)]
+            (try (db/execute! ds ["UPDATE bc_clinic.encryption_keys SET master_key_version = 7"])
+                 (finally (db/close-datasource ds))))
+          (let [app (start (enc/key-file-provider (.getPath file)))]
+            (skilj/stop! app)))
+        (testing "a key nothing records is another provider's"
+          (let [ds (db/datasource *url*)]
+            (try (db/execute! ds ["UPDATE bc_clinic.encryption_keys SET master_key_version = 1,
+                                   key_provider = 'file:elsewhere' WHERE subject_value = 'p2'"])
+                 (finally (db/close-datasource ds))))
+          (is (= :encryption-key-provider-changed (error-of #(start (enc/key-file-provider (.getPath file)))))))
+        (testing "data keys from before key providers need the legacy master key"
+          (let [ds (db/datasource *url*)]
+            (try (db/execute! ds ["UPDATE bc_clinic.encryption_keys SET key_provider = NULL, master_key_version = NULL"])
+                 (finally (db/close-datasource ds))))
+          (is (= :encryption-legacy-master-key-required (error-of #(start (enc/key-file-provider (.getPath file)))))))
+        (testing "marked unreadable, they are left to the rewrap"
+          (let [ds (db/datasource *url*)]
+            (try (db/execute! ds ["UPDATE bc_clinic.encryption_keys SET unreadable_since = now()"])
+                 (finally (db/close-datasource ds))))
+          (skilj/stop! (start (enc/in-memory-provider material))))
+        (finally
+          (.delete file))))))

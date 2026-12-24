@@ -209,6 +209,9 @@ provider, and each field AES-256-GCM encrypted in skilj's format. Point skilj (R
 instances at the same key file and either side reads what the other wrote, which
 `scripts/encryption-interop.sh` checks against skilj-core's own code. `decide` sees the
 history decrypted; projections and REST reads see the stored ciphertext, as in skilj.
+As skilj's does, `start!` refuses to start when stored data keys were wrapped by a key it
+doesn't know (`encryption_key_provider_changed`), or by other key material under the same
+name, such as a key file recreated at its path (`encryption_key_material_changed`).
 
 **Retractions and doubts.** A decision can say an earlier event is no longer endorsed, or
 under investigation, by appending skilj's built-in `EventRetracted`, `EventDoubted` or

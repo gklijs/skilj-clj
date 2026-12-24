@@ -13,8 +13,7 @@
     (skilj/submit! app \"wallet\" \"Withdraw\" {:wallet_id \"w1\" :amount 10})
 
   See README.md for defining a bounded context."
-  (:require [clojure.tools.logging :as log]
-            [skilj.access :as access]
+  (:require [skilj.access :as access]
             [skilj.adapters :as adapters]
             [skilj.blind :as blind]
             [skilj.blobs :as blobs]
@@ -180,13 +179,9 @@
       (when (or identity-provider key-provider) (access/ensure-admin! ds))
       (let [key-service (some-> key-provider enc/key-service)]
         (when key-service
-          ;; skilj's check_encryption_keys records the default key's version
-          ;; in use; a provider that doesn't answer is logged, and the worker
-          ;; records it once it does.
-          (try (enc/register-known-keys! key-service ds)
-               (master-keys/record-key-in-use! ds key-provider nil)
-               (catch Exception e
-                 (log/error e "skilj: the key provider did not answer at startup; sensitive writes fail until it does"))))
+          ;; Refuses data keys this process could not read, then records the
+          ;; default key's version in use.
+          (master-keys/check-encryption-keys! ds key-service))
       (let [subscriptions (atom {})
             engine {:ds ds
                     :owns-datasource? (nil? datasource)

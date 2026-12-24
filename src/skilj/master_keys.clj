@@ -175,6 +175,125 @@
       (log/infof "skilj: encryption master key %s version %d recorded as in use (%s)" (:name provider) version reason))
     version))
 
+(defn- missing-schema? [^SQLException e] (contains? #{"42P01" "3F000"} (.getSQLState e)))
+
+;; --- startup's check of the stored data keys ---------------------------------------
+
+(def ^:private key-probes
+  "How many of a bounded context's newest data keys per key startup tries to
+  unwrap, to tell the key's material apart from another with its name."
+  5)
+
+(defn- stored-providers
+  "skilj's `stored_providers`: the distinct keys named on the context's
+  active data keys, one index probe per key, and whether any is from before
+  key providers."
+  [ds context]
+  (let [schema (db/schema-ident context)]
+    [(mapv :provider
+           (db/query ds [(str "WITH RECURSIVE named(provider) AS ("
+                              " (SELECT key_provider FROM " schema ".encryption_keys"
+                              "  WHERE status = 'active' AND key_provider IS NOT NULL"
+                              "  AND unreadable_since IS NULL"
+                              "  ORDER BY key_provider LIMIT 1)"
+                              " UNION ALL"
+                              " SELECT (SELECT k.key_provider FROM " schema ".encryption_keys k"
+                              "         WHERE k.status = 'active' AND k.key_provider > named.provider"
+                              "         AND k.unreadable_since IS NULL"
+                              "         ORDER BY k.key_provider LIMIT 1)"
+                              " FROM named WHERE named.provider IS NOT NULL"
+                              ") SELECT provider FROM named WHERE provider IS NOT NULL")]))
+     (:legacy (db/query-one ds [(str "SELECT EXISTS (SELECT 1 FROM " schema ".encryption_keys"
+                                     " WHERE status = 'active' AND key_provider IS NULL AND wrapped_key IS NOT NULL"
+                                     " AND unreadable_since IS NULL) AS legacy")]))]))
+
+(defn- probe
+  "One startup unwrap of a stored data key: `:read`, `:refused` (the
+  ciphertext refused: other key material), `:retired` (says nothing about
+  the material) or `:no-verdict` (the provider didn't answer)."
+  [provider {:keys [wrapped_key master_key_version]}]
+  (try ((:unwrap provider) {:version master_key_version :ciphertext wrapped_key})
+       :read
+       (catch clojure.lang.ExceptionInfo e
+         (case (:skilj/error (ex-data e))
+           :encryption-decrypt-failed :refused
+           :encryption-key-version-retired :retired
+           (do (log/warnf "skilj: could not check the data keys of key %s at startup: %s"
+                          (:name provider) (.getMessage e))
+               :no-verdict)))))
+
+(defn check-data-key-wraps!
+  "skilj's `check_data_key_wraps` (docs/architecture.md §230), startup's
+  check of one bounded context's active data keys: refused with
+  `encryption_key_provider_changed` when one was wrapped by a key the key
+  service doesn't know (another provider, or a key nothing records), with
+  `encryption_key_material_changed` when a key answers to the right name but
+  unwraps none of the newest data keys it is recorded on there, and with
+  `encryption_legacy_master_key_required` when data keys from before key
+  providers are stored (skilj-clj has no legacy master key). Call
+  `enc/register-known-keys!` first.
+
+  `settled` (an atom of key names) holds the keys already checked this
+  startup - verified, or with no verdict because the provider didn't answer
+  - so each key costs a few unwraps once per startup, not once per bounded
+  context."
+  [ds ks context settled]
+  (let [[providers legacy] (stored-providers ds context)
+        known @(:providers ks)
+        schema (db/schema-ident context)]
+    (when-let [stored (first (remove #(contains? known %) providers))]
+      (fail :encryption-key-provider-changed
+            (str "data keys are wrapped by key provider " stored ", but " (get-in ks [:provider :name])
+                 " is configured: configure the provider, and the key, that wrapped them")))
+    ;; The same name doesn't prove the same key: a key file recreated at the
+    ;; same path names its key alike. Only a refused ciphertext counts
+    ;; against the key: a data key under a retired version says nothing
+    ;; about the material, and a provider that can't answer is no verdict.
+    (doseq [provider-name providers
+            :when (not (contains? @settled provider-name))]
+      (let [provider (get known provider-name)
+            newest (db/query ds [(str "SELECT wrapped_key, master_key_version FROM " schema ".encryption_keys"
+                                      " WHERE status = 'active' AND key_provider = ? AND wrapped_key IS NOT NULL"
+                                      " AND unreadable_since IS NULL ORDER BY id DESC LIMIT " key-probes)
+                                 provider-name])
+            verdicts (reduce (fn [seen row]
+                               (let [v (probe provider row)]
+                                 (if (#{:read :no-verdict} v) (reduced (conj seen :settled)) (conj seen v))))
+                             [] newest)]
+        (cond
+          (some #{:settled} verdicts) (swap! settled conj provider-name)
+          (some #{:refused} verdicts)
+          (fail :encryption-key-material-changed
+                (str "key " provider-name " unwraps none of " context "'s newest data keys: it is not the key "
+                     "that wrapped them (a key file recreated, another Vault cluster?) - restore that key")
+                {:bounded-context context})
+          ;; Only retired ones, or none: nothing told; another context may.
+          :else nil)))
+    (when legacy
+      (fail :encryption-legacy-master-key-required
+            (str "data keys wrapped before key providers are stored: configure the master key they were "
+                 "wrapped under with SkiljBuilder::legacy_encryption_master_key until they are rewrapped")
+            {:bounded-context context}))
+    nil))
+
+(defn check-encryption-keys!
+  "skilj's `check_encryption_keys` (docs/architecture.md §230), at every
+  start with a key provider: the recorded keys made known to the key
+  service, then every bounded context's stored data keys checked
+  (`check-data-key-wraps!`, refusing the start at the first problem), then
+  the default key's version recorded in use (`adopted`). A provider that
+  doesn't answer then is logged, not refused: the worker records the version
+  once it answers, and writes that need a key fail until then."
+  [ds ks]
+  (enc/register-known-keys! ks ds)
+  (let [settled (atom #{})]
+    (doseq [{:keys [name]} (db/query ds ["SELECT name FROM bounded_contexts ORDER BY name COLLATE \"C\""])]
+      (try (check-data-key-wraps! ds ks name settled)
+           (catch SQLException e (when-not (missing-schema? e) (throw e))))))
+  (try (record-key-in-use! ds (:provider ks) nil)
+       (catch Exception e
+         (log/error e "skilj: the key provider did not answer at startup; sensitive writes fail until it does"))))
+
 (defn- mark-rewrapped!
   "skilj's `mark_data_keys_rewrapped`: done, when `version` is still the one
   in use and no assignment came since `epoch` was read."
@@ -188,8 +307,6 @@
   (db/execute! ds ["UPDATE encryption_master_keys SET rewrapped_at = NULL WHERE provider = ?" provider]))
 
 ;; --- what the data keys are wrapped under ----------------------------------------
-
-(defn- missing-schema? [^SQLException e] (contains? #{"42P01" "3F000"} (.getSQLState e)))
 
 (def ^:private readable-since
   "A data key that still counts: not marked unreadable, or marked before the
