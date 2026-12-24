@@ -103,7 +103,9 @@
     :read-cursor-checkout-lease   how long a manual-ack read cursor's served batch stays claimed,
                                   a java.time.Duration (default 5 minutes)
     :key-provider                 encrypts sensitive fields: (skilj.encryption/key-file-provider path),
-                                  the key file skilj (Rust) instances on the database use too
+                                  the key file skilj (Rust) instances on the database use too, or
+                                  (skilj.vault/vault-transit-provider-from-env key), the Vault or
+                                  OpenBao Transit key they use
     :legacy-encryption-master-key the raw master key (32 bytes, or 64 hex digits) a version of skilj
                                   before key providers wrapped data keys under, skilj's
                                   legacy_encryption_master_key: read only to unwrap those until the

@@ -206,12 +206,28 @@ its subject, so forgetting the subject makes them unreadable everywhere at once:
 
 The encryption is skilj's: a data key per subject in `encryption_keys`, wrapped by the key
 provider, and each field AES-256-GCM encrypted in skilj's format. Point skilj (Rust)
-instances at the same key file and either side reads what the other wrote, which
+instances at the same key file, or the same Vault key, and either side reads what the other
+wrote, which
 `scripts/encryption-interop.sh` checks against skilj-core's own code. `decide` sees the
 history decrypted; projections and REST reads see the stored ciphertext, as in skilj.
 As skilj's does, `start!` refuses to start when stored data keys were wrapped by a key it
 doesn't know (`encryption_key_provider_changed`), or by other key material under the same
 name, such as a key file recreated at its path (`encryption_key_material_changed`).
+To keep the master key out of the process, use skilj's Vault Transit provider instead. It
+works with HashiCorp Vault or OpenBao:
+
+```clojure
+(require '[skilj.vault :as vault])
+(skilj/start! {... :key-provider (vault/vault-transit-provider-from-env "skilj")})
+;; or (vault/vault-transit-provider "https://vault:8200" "skilj" token
+;;      :mount "transit" :token-file "/vault/agent/token" :namespace "team")
+```
+
+Vault wraps and unwraps the data keys, and a rotation's rewrap happens inside Vault with
+Transit's batch `rewrap`. A retirement raises the key's `min_decryption_version`, so Vault
+itself refuses the old versions. A bounded context's own key is the Transit key of that name
+on the same mount. `test/skilj/vault_test.clj` checks it against Vault 1.17 and OpenBao 2.1.0
+in containers.
 Data keys a version of skilj before key providers wrapped under its raw master key are read
 with `:legacy-encryption-master-key` (32 bytes, or 64 hex digits). The worker rewraps them
 with the key provider, after which the option can be removed. Until then `start!` refuses to
@@ -506,7 +522,7 @@ existing events only when this engine declares it (its fold lives in code). Type
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; the Vault key provider; broker
+The Rust library is much larger than this port. Not here: the MCP endpoint; an S3 blob store; broker
 bridges. The tables for all of these exist, since the schema is skilj's, and Rust instances
 keep using them. `specs/STATUS.md` has the
 details, by the specification's rule names.

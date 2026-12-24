@@ -18,7 +18,8 @@
     skilj.blobs-test
     skilj.snapshots-test
     skilj.upcast-test
-    skilj.master-keys-test])
+    skilj.master-keys-test
+    skilj.vault-test])
 
 (defn run [& _]
   (apply require test-namespaces)

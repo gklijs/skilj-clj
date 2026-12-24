@@ -21,7 +21,14 @@
     first random key when missing - skilj's `KeyFileProvider`. A bounded
     context assigned a key of its own uses `<stem>-<key>.json` beside it.
   - `(in-memory-provider bytes)`: a fixed 32-byte key, for tests -
-    skilj's `InMemoryKeyProvider`."
+    skilj's `InMemoryKeyProvider`.
+  - `skilj.vault/vault-transit-provider`: a Vault or OpenBao Transit key -
+    skilj's `VaultTransitProvider`.
+
+  A provider is a map of functions: `:name`, `:wrap`, `:unwrap`, `:versions`,
+  `:rotate`, `:retire-below`, `:key`, `:create` and `:delete`, and optionally
+  the batch operations `:wrap-batch`, `:unwrap-batch` and `:rewrap`
+  (`wrap-batch`, `unwrap-batch` and `rewrap-batch` give the defaults)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [next.jdbc :as jdbc]
@@ -154,7 +161,10 @@
       (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
     opened))
 
-(defn- valid-key-name! [key]
+(defn valid-key-name!
+  "Refuses a key name skilj refuses: 1 to 64 ASCII letters, digits, `-` and
+  `_`, since it ends up in a Vault path and a file name."
+  [key]
   (when-not (and (string? key) (<= 1 (count key) 64) (re-matches #"[A-Za-z0-9_-]+" key))
     (fail :encryption-key-provider-refused
           (str "key provider skilj refused: key name " (pr-str key)
@@ -308,16 +318,23 @@
       (fail :encryption-decrypt-failed "AEAD decryption failed - corrupted or tampered ciphertext, or the wrong key"))
     opened))
 
-(defn- unwrap-provided [{:keys [providers cache] :as ks} connectable key-provider version wrapped cache?]
+(defn- known-provider
+  "The provider named `key-provider` the key service knows, after making the
+  recorded keys known once more if it doesn't, or throws
+  `encryption_key_provider_changed`."
+  [{:keys [providers] :as ks} connectable key-provider]
+  (or (get @providers key-provider)
+      (do (register-known-keys! ks connectable) (get @providers key-provider))
+      (fail :encryption-key-provider-changed
+            (str "data keys are wrapped by key provider " key-provider ", but "
+                 (get-in ks [:provider :name]) " is configured: configure the provider, and the key, that wrapped them"))))
+
+(defn- unwrap-provided [{:keys [cache] :as ks} connectable key-provider version wrapped cache?]
   (let [ck (cache-key key-provider wrapped)
         hit (when cache? (get @cache ck))]
     (if (and hit (< (- (System/currentTimeMillis) (:at hit)) cache-ttl-ms))
       (:data-key hit)
-      (let [p (or (get @providers key-provider)
-                  (do (register-known-keys! ks connectable) (get @providers key-provider))
-                  (fail :encryption-key-provider-changed
-                        (str "data keys are wrapped by key provider " key-provider ", but "
-                             (get-in ks [:provider :name]) " is configured: configure the provider, and the key, that wrapped them")))
+      (let [p (known-provider ks connectable key-provider)
             data-key ((:unwrap p) {:version version :ciphertext wrapped})]
         (when cache? (swap! cache assoc ck {:data-key data-key :at (System/currentTimeMillis)}))
         data-key))))
@@ -333,6 +350,81 @@
   (if (or (nil? key_provider) (nil? master_key_version))
     (unwrap-legacy legacy wrapped_key wrap_nonce)
     (unwrap-provided ks connectable key_provider master_key_version wrapped_key cache?)))
+
+;; --- batches (docs/architecture.md §246) -------------------------------------
+;;
+;; A batch operation answers one result per input, in order: the value, or
+;; the `ExceptionInfo` refusing that one input. One that throws fails the
+;; whole batch (a provider that doesn't answer, a token without the right).
+
+(defn- refusal? [r] (instance? Throwable r))
+
+(defn- sized [provider expected results]
+  (when-not (= expected (count results))
+    (fail :encryption-key-provider-refused
+          (str "key provider " provider " refused: answered " (count results) " results for " expected " inputs")))
+  (vec results))
+
+(defn unwrap-batch
+  "skilj's `KeyProvider::unwrap_batch`: the provider's own `:unwrap-batch`
+  (one request for the batch), else its `:unwrap` on each wrap."
+  [provider wrapped]
+  (sized (:name provider) (count wrapped)
+         (if-let [f (:unwrap-batch provider)]
+           (f (vec wrapped))
+           (mapv #(try ((:unwrap provider) %) (catch clojure.lang.ExceptionInfo e e)) wrapped))))
+
+(defn wrap-batch
+  "skilj's `KeyProvider::wrap_batch`: each data key wrapped under the latest
+  version; any failure fails the batch."
+  [provider data-keys]
+  (sized (:name provider) (count data-keys)
+         (if-let [f (:wrap-batch provider)]
+           (f (vec data-keys))
+           (mapv (:wrap provider) data-keys))))
+
+(defn rewrap-batch
+  "skilj's `KeyProvider::rewrap`: each wrap wrapped anew under the latest
+  version, one the key refuses not failing the rest. The provider's own
+  `:rewrap` (Vault's, the data keys never leaving it), else `unwrap-batch`
+  then `wrap-batch` of the data keys that unwrapped."
+  [provider wrapped]
+  (if-let [f (:rewrap provider)]
+    (sized (:name provider) (count wrapped) (f (vec wrapped)))
+    (let [unwrapped (unwrap-batch provider wrapped)
+          rewrapped (wrap-batch provider (remove refusal? unwrapped))]
+      (first (reduce (fn [[out more] r]
+                       (if (refusal? r) [(conj out r) more] [(conj out (first more)) (rest more)]))
+                     [[] rewrapped] unwrapped)))))
+
+(defn unwrap-stored-batch
+  "skilj's `KeyService::unwrap_batch`: the data key each of `rows` (as
+  `unwrap-stored` takes them) holds, one result per row, in order, for the
+  rows of a rewrap batch. The ones a key wrapped go to that key in one
+  `unwrap-batch`; a legacy one is unwrapped here. A cached data key is
+  answered from the cache, but nothing is added to it: what was read is
+  about to be stored under another wrap. A batch its key couldn't answer has
+  that error on each of its items."
+  [{:keys [legacy cache] :as ks} connectable rows]
+  (let [rows (vec rows)
+        now (System/currentTimeMillis)
+        answered (volatile! (vec (repeat (count rows) nil)))
+        batches (volatile! (sorted-map))]
+    (doseq [[i {:keys [key_provider master_key_version wrapped_key wrap_nonce]}] (map-indexed vector rows)]
+      (if (or (nil? key_provider) (nil? master_key_version))
+        (vswap! answered assoc i (try (unwrap-legacy legacy wrapped_key wrap_nonce)
+                                      (catch clojure.lang.ExceptionInfo e e)))
+        (let [hit (get @cache (cache-key key_provider wrapped_key))]
+          (if (and hit (< (- now (:at hit)) cache-ttl-ms))
+            (vswap! answered assoc i (:data-key hit))
+            (vswap! batches update key_provider (fnil conj [])
+                    [i {:version master_key_version :ciphertext wrapped_key}])))))
+    (doseq [[provider-name items] @batches]
+      (let [results (try (unwrap-batch (known-provider ks connectable provider-name) (mapv second items))
+                         (catch clojure.lang.ExceptionInfo e (repeat (count items) e)))]
+        (doseq [[[i] r] (map vector items results)]
+          (vswap! answered assoc i r))))
+    @answered))
 
 (defn- readable-after-all!
   "skilj's `unwrap_row` for a row a rewrap marked unreadable that unwraps

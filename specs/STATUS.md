@@ -213,6 +213,21 @@ listed here as a gap.
   master key with their own nonce, read with it (never cached) and rewrapped with the
   provider by the background rewrap. Checked against skilj-core's own legacy wrap and its
   rewrap, each side reading what the other rewrapped (`scripts/encryption-interop.sh`).
+- The Vault Transit key provider (`VaultTransitProvider`, docs/architecture.md §230, §246,
+  §250): `skilj.vault/vault-transit-provider` and `vault-transit-provider-from-env` (`VAULT_ADDR`,
+  `VAULT_TOKEN` or `VAULT_TOKEN_FILE`, `VAULT_NAMESPACE`), a mount, a namespace and an HTTP client
+  of one's own. It uses Transit's batch `encrypt` and `decrypt`, and batch `rewrap` with
+  `partial_failure_response_code`. Refusals are told apart as skilj does: a per-item error, or
+  a 400 saying `encryption key not found`, is the key refusing the data key (retired for
+  "too old"); any other 400, a 403 or a 404 is Vault refusing the request; a 5xx, a 429 or no
+  answer is unavailable. A context's own key is created only after a 404 on reading it,
+  retired with `min_decryption_version` and deleted with `deletion_allowed`. The rewrap
+  batches as skilj's does (§246): data keys already under the target key go through its
+  `rewrap`, so with Vault they never leave it, and the others are unwrapped in one batch per
+  key and wrapped in one batch. Checked against Vault 1.17 and OpenBao 2.1.0 in containers
+  (`test/skilj/vault_test.clj`), and against skilj-core's own provider on the same Vault,
+  each side reading what the other wrapped, rotated, rewrapped, moved and retired
+  (`scripts/encryption-interop.sh`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -223,7 +238,6 @@ listed here as a gap.
 
 - The `FederatedSubgraph`, and MCP (`AgentToolCall`). In-process, events are read and
   subscribed to without access checks.
-- **Private fields and keys:** the Vault transit key provider.
 - An S3 blob store (skilj-blob-s3); the `skilj.blobs/BlobStore` protocol takes one.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.

@@ -4,7 +4,7 @@
   payloads that Rust reveals, and Rust protects payloads that Clojure
   reveals. Run by scripts/encryption-interop.sh.
 
-    clojure -M:test -m interop.crypto-roundtrip <crypto-probe binary> <scratch dir> [<database url>]
+    clojure -M:test -m interop.crypto-roundtrip <crypto-probe binary> <scratch dir> [<database url> [<database url for Vault>]]
 
   Blind tags too: the hashes and key fingerprints, and with a database the
   blind_tags rows, their rotation and their erasure, each side after the other.
@@ -12,7 +12,12 @@
   With a database, also checks the keys themselves: a data key Clojure
   provisions is the one Rust finds for the subject, and the other way round;
   and data keys from before key providers, read with the legacy master key
-  and rewrapped by either side."
+  and rewrapped by either side.
+
+  With a second database and VAULT_ADDR and VAULT_TOKEN set (a Transit
+  engine at `transit` with a key `skilj`), the Vault Transit provider too:
+  each side reads the data keys the other wrapped, rotated, rewrapped, moved
+  and retired there."
   (:require [clojure.java.shell :as sh]
             [skilj.core :as skilj]
             [clojure.string :as str]
@@ -46,7 +51,7 @@
     (when-not (zero? exit) (throw (ex-info err {:args args})))
     (str/trim out)))
 
-(defn -main [binary dir & [url]]
+(defn -main [binary dir & [url vault-url]]
   (let [key-file (str dir "/master.json")
         provider (enc/key-file-provider key-file)
         fields-json (json/write-str (enc/->json fields))
@@ -363,5 +368,61 @@
                      (enc/decrypt-leaf (enc/active-data-key (:key-service app) ds "relic" "customer" "b1") old-2))
               (finally (skilj/stop! app))))
           (finally (skilj.db/close-datasource ds)))))
+    (when (and vault-url (System/getenv "VAULT_ADDR"))
+      ;; The Vault Transit provider, in a database of its own (one whose data
+      ;; keys a key file wrapped refuses to start under Vault): each side reads
+      ;; the data keys the other wrapped, rotated, rewrapped inside Vault, moved
+      ;; to a context's own Transit key and back, and retired.
+      (let [vault-key "skilj"
+            vaulted (fn [& args]
+                      (let [{:keys [exit out err]} (apply sh/sh binary (concat [key-file] args
+                                                                               [:env (into {"SKILJ_PROBE_VAULT_KEY" vault-key}
+                                                                                           (System/getenv))]))]
+                        (when-not (zero? exit) (throw (ex-info err {:args args})))
+                        (str/trim out)))
+            provider ((requiring-resolve 'skilj.vault/vault-transit-provider-from-env) vault-key)
+            pname "vault-transit:transit/skilj"
+            start #(skilj/start! {:database-url vault-url :background? false :key-provider provider
+                                  :contexts {"ledger" {:event-types [{:name "Noted" :schema {"type" "object"}}]}}})
+            app (start)
+            ks (:key-service app)
+            ds (:ds app)
+            tick! (requiring-resolve 'skilj.master-keys/tick!)
+            rows #(skilj.db/query ds ["SELECT key_provider, master_key_version, count(*) AS n FROM bc_ledger.encryption_keys
+                                       WHERE status = 'active' GROUP BY 1, 2 ORDER BY 1, 2"])
+            clj-read (fn [subject ct] (enc/decrypt-leaf (enc/active-data-key ks ds "ledger" "customer" subject) ct))
+            rust-read (fn [subject plaintext]
+                        (vaulted "db-decrypt" vault-url "ledger" "customer" subject
+                                 (enc/encrypt-leaf (enc/active-data-key ks ds "ledger" "customer" subject) plaintext)))]
+        (try
+          (enc/provision! ks ds "ledger" "customer" "v-clojure")
+          (check "Rust reads through Vault the data key Clojure wrapped there" "vault 1" (rust-read "v-clojure" "vault 1"))
+          (let [ct (vaulted "db-encrypt" vault-url "ledger" "customer" "v-rust" "vault 2")]
+            (check "Clojure reads through Vault the one Rust wrapped" "vault 2" (clj-read "v-rust" ct)))
+          (check "both stored as Transit's ciphertext, under the key's name" [{:key_provider pname :master_key_version 1 :n 2}]
+                 (rows))
+          (check "Rust rotates the Transit key" "2" (vaulted "db-rotate" vault-url))
+          (check "Clojure rotates after it" 3 ((requiring-resolve 'skilj.master-keys/rotate!) ds provider nil {}))
+          (tick! ds ks {:retire-after (java.time.Duration/ofDays 1)})
+          (check "Clojure rewraps them inside Vault to its version" [{:key_provider pname :master_key_version 3 :n 2}] (rows))
+          (check "Rust reads the data keys Clojure rewrapped" "vault 3" (rust-read "v-rust" "vault 3"))
+          (check "Rust gives the context its own Transit key" (str pname "-ledger")
+                 (vaulted "db-assign" vault-url "ledger" "skilj-ledger"))
+          (check "Rust moves the data keys to it" "2 0" (vaulted "db-rewrap" vault-url "ledger"))
+          (check "Clojure reads the data keys Rust moved" "vault 4"
+                 (do (enc/clear-cache! ks) (clj-read "v-clojure" (enc/encrypt-leaf (enc/active-data-key ks ds "ledger" "customer" "v-clojure") "vault 4"))))
+          ((requiring-resolve 'skilj.master-keys/assign!) ds ks "ledger" nil false nil)
+          (tick! ds ks {:retire-after (java.time.Duration/ofDays 1)})
+          (check "Clojure moves them back to the default key" [{:key_provider pname :master_key_version 3 :n 2}] (rows))
+          (check "Rust reads the data keys Clojure moved" "vault 5" (rust-read "v-clojure" "vault 5"))
+          (check "Rust retires the default key's old versions at Vault" "true" (vaulted "db-retire" vault-url "-"))
+          (check "Clojure still reads after the retirement" "vault 6"
+                 (do (enc/clear-cache! ks) (clj-read "v-rust" (enc/encrypt-leaf (enc/active-data-key ks ds "ledger" "customer" "v-rust") "vault 6"))))
+          (finally (skilj/stop! app)))
+        (let [app (start)]
+          (try
+            (check "Clojure's startup check passes on the data keys both wrapped" 2
+                   (count (keep #(enc/active-data-key (:key-service app) (:ds app) "ledger" "customer" %) ["v-clojure" "v-rust"])))
+            (finally (skilj/stop! app))))))
     (println @failures "differ")
     (System/exit (if (zero? @failures) 0 1))))

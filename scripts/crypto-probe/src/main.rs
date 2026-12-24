@@ -42,6 +42,9 @@
 //!   generates a data key wrapped as skilj did before key providers
 //!   (try_generate_and_wrap_data_key) and prints {"wrapped": "<hex>", "nonce":
 //!   "<hex>", "ciphertext": <the plaintext encrypted under it>}.
+//! With SKILJ_PROBE_VAULT_KEY set, the key file modes use skilj-core's
+//! VaultTransitProvider on that Transit key instead (VaultTransitProvider::from_env:
+//! VAULT_ADDR and VAULT_TOKEN), and ignore the key file.
 //! With SKILJ_PROBE_LEGACY_KEY (hex) set, the key file modes' key service also
 //! reads data keys from before key providers (with_legacy_master_key).
 //! crypto-probe reserved-schemas
@@ -132,7 +135,13 @@ async fn main() {
         println!("{}", serde_json::Value::Object(schemas));
         return;
     }
-    let ks = KeyService::new(KeyFileProvider::open(&args[1]).unwrap());
+    // With SKILJ_PROBE_VAULT_KEY, the key service is skilj-core's
+    // VaultTransitProvider on that Transit key (VAULT_ADDR, VAULT_TOKEN), and
+    // the key file argument is ignored.
+    let ks = match std::env::var("SKILJ_PROBE_VAULT_KEY") {
+        Ok(key) => KeyService::new(skilj_core::encryption::VaultTransitProvider::from_env(key).unwrap()),
+        Err(_) => KeyService::new(KeyFileProvider::open(&args[1]).unwrap()),
+    };
     let ks = match std::env::var("SKILJ_PROBE_LEGACY_KEY") {
         Ok(h) => ks.with_legacy_master_key(skilj_core::encryption::EncryptionMasterKey::from_bytes(
             unhex(&h).try_into().unwrap())),
@@ -140,9 +149,8 @@ async fn main() {
     };
     if args[2] == "db-rotate" {
         let pool = skilj_core::db::connect(&args[3]).await.unwrap();
-        let provider = KeyFileProvider::open(&args[1]).unwrap();
         let version = skilj_core::db::rotate_master_key(
-            &pool, &provider, None,
+            &pool, ks.provider(), None,
             skilj_core::db::Rotation::Rotate(skilj_core::encryption::trail::RotationReason::Requested),
             false, None, None,
         ).await.unwrap();

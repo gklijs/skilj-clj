@@ -17,7 +17,11 @@
 # the other rewrapped, Rust's rewrap waits for Clojure's lock, and a
 # retirement by either holds for both. And data keys from before key
 # providers (skilj-core's legacy wrap): each side reads them with the legacy
-# master key, and reads without it what the other rewrapped.
+# master key, and reads without it what the other rewrapped. And the Vault
+# Transit provider, against a Vault dev server in a container (skipped when
+# Docker can't start one): each side reads the data keys the other wrapped,
+# rotated, rewrapped inside Vault, moved to a context's own key and back, and
+# retired there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 admin="${1:-}"
@@ -30,11 +34,36 @@ if [ -z "$cp" ]; then
 fi
 scratch=$(mktemp -d)
 url=""
+vault_url=""
+vault=""
+cleanup() {
+  rm -rf "$scratch"
+  if [ -n "$vault" ]; then docker stop "$vault" >/dev/null; fi
+  if [ -n "$admin" ]; then
+    for d in "$db" "${db}_vault"; do
+      docker run --rm --network host postgres:19 psql "$admin" -qc "DROP DATABASE IF EXISTS $d WITH (FORCE)"
+    done
+  fi
+}
+trap cleanup EXIT
 if [ -n "$admin" ]; then
   db="skilj_encryption_interop_$$"; url="${admin%/*}/$db"
   docker run --rm --network host postgres:19 psql "$admin" -qc "CREATE DATABASE $db"
-  trap 'rm -rf "$scratch"; docker run --rm --network host postgres:19 psql "$admin" -qc "DROP DATABASE IF EXISTS $db WITH (FORCE)"' EXIT
-else
-  trap 'rm -rf "$scratch"' EXIT
+  # The Vault Transit provider, against Vault's dev server, in a database of its own.
+  if vault=$(docker run -d --rm -p 127.0.0.1::8200 -e VAULT_DEV_ROOT_TOKEN_ID=myroot \
+               -e VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200 hashicorp/vault:1.17); then
+    export VAULT_ADDR="http://$(docker port "$vault" 8200 | head -1)" VAULT_TOKEN=myroot
+    for _ in $(seq 240); do
+      curl -sf -o /dev/null "$VAULT_ADDR/v1/sys/health" && break
+      sleep 0.25
+    done
+    curl -sf -H "X-Vault-Token: myroot" -d '{"type":"transit"}' "$VAULT_ADDR/v1/sys/mounts/transit"
+    curl -sf -H "X-Vault-Token: myroot" -d '{"type":"aes256-gcm96"}' "$VAULT_ADDR/v1/transit/keys/skilj" >/dev/null
+    vault_url="${admin%/*}/${db}_vault"
+    docker run --rm --network host postgres:19 psql "$admin" -qc "CREATE DATABASE ${db}_vault"
+  else
+    vault=""
+    echo "skipping the Vault Transit provider: starting a Vault container failed"
+  fi
 fi
-java -cp "src:resources:test:$cp" clojure.main -m interop.crypto-roundtrip "$target/debug/crypto-probe" "$scratch" $url 2>&1 | grep -v SLF4J
+java -cp "src:resources:test:$cp" clojure.main -m interop.crypto-roundtrip "$target/debug/crypto-probe" "$scratch" $url $vault_url 2>&1 | grep -v SLF4J

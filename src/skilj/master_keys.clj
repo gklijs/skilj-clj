@@ -432,19 +432,42 @@
         (when (= target (:name (enc/provider-for ks key)))
           (:generation row))))))
 
-(defn- rewrap-row
-  "One behind data key, rewrapped by `target`: `[:done id old wrapped]`,
-  or `[:unreadable id old]` when no configured key unwraps it. Throws for
-  any other failure, ending the run."
-  [ds ks target {:keys [id wrapped_key] :as row}]
-  (let [data-key (try (enc/unwrap-stored ks ds row false)
-                      (catch clojure.lang.ExceptionInfo e
-                        (if (definitively-unreadable (:skilj/error (ex-data e)))
-                          (do (log/warnf "skilj: data key %d unreadable, marked: %s" id (ex-message e)) nil)
-                          (throw e))))]
-    (if data-key
-      [:done id wrapped_key ((:wrap target) data-key)]
-      [:unreadable id wrapped_key])))
+(defn- unreadable-or-throw
+  "A refusal of one data key: nil, logged, when no configured key can unwrap
+  it; thrown, ending the run, for any other failure."
+  [id ^Throwable e]
+  (if (definitively-unreadable (:skilj/error (ex-data e)))
+    (do (log/warnf "skilj: data key %d unreadable, marked: %s" id (ex-message e)) nil)
+    (throw e)))
+
+(defn- rewrap-rows
+  "A batch of behind data keys, rewrapped by `target`: per row `[:done id
+  old wrapped]`, or `[:unreadable id old]` when no configured key unwraps
+  it. Throws for any other failure, ending the run. As skilj's
+  `rewrap_data_keys` does it (docs/architecture.md §246): the ones `target`
+  wrapped go to its `rewrap` in one batch - Vault rewraps them without the
+  data keys leaving it - and the others are unwrapped in one batch per key
+  that wrapped them and wrapped in one batch by `target`."
+  [ds ks target rows]
+  (let [{same true moving false} (group-by #(= (:name target) (:key_provider %)) rows)
+        moved (when (seq moving)
+                (let [pairs (mapv vector moving (enc/unwrap-stored-batch ks ds moving))
+                      {refused true readable false} (group-by #(instance? Throwable (second %)) pairs)
+                      _ (doseq [[{:keys [id]} e] refused] (unreadable-or-throw id e))
+                      wrapped (enc/wrap-batch target (mapv second readable))]
+                  (concat (map (fn [[{:keys [id wrapped_key]}] w] [:done id wrapped_key w]) readable wrapped)
+                          (map (fn [[{:keys [id wrapped_key]}]] [:unreadable id wrapped_key]) refused))))
+        rewrapped (when (seq same)
+                    (let [results (enc/rewrap-batch target (mapv (fn [{:keys [master_key_version wrapped_key]}]
+                                                                    {:version (or master_key_version 0)
+                                                                     :ciphertext wrapped_key})
+                                                                  same))]
+                      (map (fn [{:keys [id wrapped_key]} r]
+                             (if (instance? Throwable r)
+                               (do (unreadable-or-throw id r) [:unreadable id wrapped_key])
+                               [:done id wrapped_key r]))
+                           same results)))]
+    (vec (concat moved rewrapped))))
 
 (defn rewrap!
   "skilj's `rewrap_data_keys`: every active data key of `context` not
@@ -481,7 +504,7 @@
                 ;; What the last batch saw behind it was taken away meanwhile.
                 (when (changed?) (jdbc/with-transaction [tx ds] (record-outcome! tx)))
                 (let [last-id (:id (peek rows))
-                      results (mapv #(rewrap-row ds ks target %) rows)
+                      results (rewrap-rows ds ks target rows)
                       done (filterv #(= :done (first %)) results)
                       unreadable (filterv #(= :unreadable (first %)) results)
                       step
