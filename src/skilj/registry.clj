@@ -491,6 +491,36 @@
                                             (into-array String names)]))]
     (vec (remove stored (sort names)))))
 
+(declare event-types)
+
+(defn private-fields-consumed
+  "Every `[event-type field]` among the stored event types a projection
+  consuming `consumes` folds in plaintext - skilj's `private_fields_consumed`
+  (docs/architecture.md §177): private fields are redacted when an event is
+  read, not before a projection folds it."
+  [connectable context consumes]
+  (let [consumes (distinct (seq consumes))
+        types (event-types connectable context consumes)]
+    (vec (for [t consumes
+               :let [et (get types t)]
+               :when et
+               {:keys [field]} (decl/private-fields-of (:private_fields et))]
+           [t field]))))
+
+(defn- report-private-fields!
+  "skilj's `ReportPrivateFieldProjections`: startup reports a projection
+  whose consumed event types have private fields, since whatever of them it
+  keeps in its state every reader of the projection sees. It changes
+  nothing."
+  [connectable context {:keys [name consumes requires-capability]}]
+  (when-let [private (seq (private-fields-consumed connectable context consumes))]
+    (log/warnf (str "skilj: projection %s/%s consumes event types with private fields (%s) - they reach its"
+                    " fold unredacted, and anything of them it keeps in its state is visible to every reader of"
+                    " the projection, whatever their private-field grants (requires capability: %s). Leave them"
+                    " out of the state, or gate the projection with :requires-capability")
+               context name (str/join ", " (map (fn [[t f]] (str t "." f)) private))
+               (or requires-capability "none"))))
+
 (defn- check-active!
   "Startup registers into an active bounded context only, as skilj's
   reconciliation does (`require_active_bounded_context`): an archived one
@@ -540,7 +570,8 @@
                                                           " skipping it")
                                                      context (:name d) (vec missing))
                                           false)
-                                      (register-projection! tx context d app-version)))))]
+                                      (do (report-private-fields! tx context d)
+                                          (register-projection! tx context d app-version))))))]
                     (boolean (some true? results))))]
     (when changed (db/notify-registration-changed! ds))
     changed))

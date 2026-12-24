@@ -762,7 +762,7 @@
      {:raw-payload payload :client-id (:id caller) :idempotency-key idempotencyKey
       :correlation-id correlationId :causation-id causationId
       :instance-id (get-in ctx [:engine :instance-id]) :key-service (get-in ctx [:engine :key-service]) :blind-index (get-in ctx [:engine :blind-index])
-      :payload-limits (get-in ctx [:engine :payload-limits])
+      :payload-limits (get-in ctx [:engine :payload-limits]) :slow-warnings (get-in ctx [:engine :slow-warnings])
       :sync-projections (into {} (map (juxt :name identity)) (filter :sync projs))})))
 
 (defn- submit-one

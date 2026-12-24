@@ -137,6 +137,13 @@ retraction and what it retracts are passed over, and a state holding an event re
 is refolded. `:owner-tag-key` names the owner dimension `inspectSnapshot` scopes by, and
 `:partition-count` splits the catch-up as a projection's does.
 
+**Slow commands.** As skilj does (docs/architecture.md §203), a command whose read before the
+lock takes over 250 ms, or whose decide takes over 10 ms, is logged with what to narrow. A
+decide again under the lock after a conflict counts too, since every other writer to the
+bounded context waits for it. Each command type warns at most once a minute per kind, then says
+how many slow ones it skipped. `start!`'s `:slow-command-read-warning` and
+`:slow-command-decide-warning` (`java.time.Duration`s, `nil` never warns) set the thresholds.
+
 **Changing definitions.** A type's or projection's schema may only change backwards
 compatibly, as in skilj: a field stays, keeps its `type`, may only become optional, and a new
 one is optional. Tag mapping keys are additive-only. A type's schema version counts its schema
@@ -321,7 +328,9 @@ them; `(skilj/run-routes! app)` runs them by hand.
 as written; REST reads show them as `null`, and GraphQL shows them to their default reader
 (`:own`: the record's creator; `:addressed`: the Role its `:addressee-field` names;
 `:capability`: a grant holding the capability) and to Roles given a private field grant.
-An external event of such a type keeps `[redacted]` as its source message.
+An external event of such a type keeps `[redacted]` as its source message. A projection folds
+them unredacted, so `start!` logs each projection consuming such a type, as skilj does: keep
+them out of its state, or put it behind `:requires-capability`.
 
 ```clojure
 {:name "Noted" :schema noted-schema
@@ -459,7 +468,7 @@ stored or registered, and the steps run in the order given.
 
 | | |
 |---|---|
-| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`), `:graphql-federation` (`{:prefix :publish}`, see [Federation](#federation)) and `:agent-endpoint` (`true` or `{:url}`, see [Commands as AI-agent tools](#commands-as-ai-agent-tools)). |
+| `(skilj/start! config)` | Connects, migrates, creates and registers the contexts, starts the background worker. Config: `:database-url` (a `postgres://` or `jdbc:` URL) or `:datasource`, `:contexts`, `:client-id`, `:application-version`, `:background?`, `:poll-interval-ms`, `:scheduler-interval-ms`, `:max-items-per-batch`, `:max-events-per-read`, `:key-provider`, `:legacy-encryption-master-key`, `:identity-provider` (enables GraphQL), `:master-key-rotation` (`{:every :retire-after :check-interval}`, `java.time.Duration`s; skilj's `MasterKeyRotation`), `:max-payload-bytes`, `:warn-payload-bytes`, `:route-retry`, `:deadline-retry`, `:idempotency-key-retention` and `:deadline-retention` (`java.time.Duration`s, default 48 hours and 30 days, `nil` keeps forever), `:slow-command-read-warning` and `:slow-command-decide-warning` (`java.time.Duration`s, default 250 ms and 10 ms, `nil` never warns), `:blob-store`, `:max-blob-bytes` (64 MiB), `:blob-orphan-grace` (24 hours) and `:graphql-limits` (skilj's `GraphqlLimits`: body size, depth, complexity, expensive fields and websocket bounds; see `skilj.graphql.limits/defaults`), `:graphql-federation` (`{:prefix :publish}`, see [Federation](#federation)) and `:agent-endpoint` (`true` or `{:url}`, see [Commands as AI-agent tools](#commands-as-ai-agent-tools)). |
 | `(skilj/start-rest-server! app opts?)`, `(skilj/rest-handler app)` | The REST surface, and `/graphql` with an identity provider, served or as a handler. See below. |
 | `(skilj/forget-subject! app ctx subject-key subject-value)` | Erases a subject: its unencrypted copies, then its data key. |
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |

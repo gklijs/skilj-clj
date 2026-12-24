@@ -27,6 +27,9 @@ listed here as a gap.
   stored shape that is an evolution of the declared one (§101); and an archived bounded
   context refusing the start (`bounded_context_archived`). A projection consuming an event type
   nothing registers is skipped, as skilj skips it.
+- `ReportPrivateFieldProjections`: at start, each declared projection consuming event types with
+  private fields is logged once, with those fields and its required capability, as skilj's
+  `reconcile_projections` logs it (docs/architecture.md §177). Nothing changes.
 - A `CommandApprovalPolicy` declared in code (`:requires-approval`, `:approval-role`,
   `:approval-deadline-seconds`, `:approval-allows-self-approval`, skilj's
   `CommandType::requires_approval` and the rest): set at every start that registers the type,
@@ -307,6 +310,13 @@ listed here as a gap.
   registers, §103), the stored blind tags and data keys with the reading halves of startup's
   checks, and the preflight. skilj's findings, codes, messages, hints and guides, as text and
   as JSON laid out as skilj's.
+- skilj's warnings for a slow command (`slow_command`, docs/architecture.md §203, outside the
+  spec): the read before the lock, the first decide and a decide again under the lock, timed as
+  skilj times them, logged over `:slow-command-read-warning` (250 ms) and
+  `:slow-command-decide-warning` (10 ms), at most once a minute per command type and kind with
+  the count in between. Timed where skilj's command batcher times them (GraphQL, REST triggers,
+  the agent endpoint, parked delivery retries) and on in-process `submit!` and `trigger!`; not
+  a deadline's, a route's or an approval's command, as in skilj.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).

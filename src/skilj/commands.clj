@@ -9,7 +9,8 @@
   4. Insert the command and its events with the next gapless sequences, fold
      them into the sync projections, record the idempotency key, commit, and
      send `skilj_events` notifications."
-  (:require [next.jdbc :as jdbc]
+  (:require [clojure.tools.logging :as log]
+            [next.jdbc :as jdbc]
             [skilj.db :as db]
             [skilj.approvals :as approvals]
             [skilj.blind :as blind]
@@ -23,6 +24,7 @@
             [skilj.query :as q]
             [skilj.registry :as registry]
             [skilj.schema :as schema]
+            [skilj.slow-commands :as slow]
             [skilj.snapshots :as snapshots]
             [skilj.stances :as stances]))
 
@@ -277,11 +279,12 @@
   `{:decide (fn [payload matching-events ctx] decision) :consistency-query
   [item-mappings]}`. `opts`: `:client-id` (who submits it), `:correlation-id`,
   `:causation-id`, `:idempotency-key`, `:instance-id`, `:sync-projections`
-  (the declared projections by name), and `:authorise`, called with what
+  (the declared projections by name), `:authorise`, called with what
   `prepare` returns before anything is read, to refuse the submission by
-  throwing. A command type with an approval policy is stored as a pending
-  proposal instead of being decided (see `skilj.approvals`), unless
-  `:approved` (an approval's own submission).
+  throwing, and `:slow-warnings`, the engine's `skilj.slow-commands/warnings`
+  for the paths skilj warns on (§203). A command type with an approval
+  policy is stored as a pending proposal instead of being decided (see
+  `skilj.approvals`), unless `:approved` (an approval's own submission).
 
   Returns `{:outcome :accepted :command {..} :events [..]}`, `{:outcome
   :rejected :kind .. :reason .. :matching-events [..]}`, `{:outcome
@@ -323,7 +326,7 @@
                                    snapshot-defs parsed blinder]}
    definition
    {:keys [client-id correlation-id causation-id idempotency-key instance-id sync-projections
-           key-service payload-limits deadline blind-index]
+           key-service payload-limits deadline blind-index slow-warnings]
     :or {client-id "skilj-clj" instance-id ""}}]
   (let [causation-id (ids/present causation-id)
         schema (db/schema-ident context)
@@ -334,11 +337,22 @@
         stored-command (encrypt-row key-service ds context command-fields payload-json)
         ;; Inside the write's transaction, everything goes through its own
         ;; connection: waiting on the pool for a second one could exhaust it.
+        ;; The decision, and how long decide itself took, without decrypting
+        ;; the history it is handed (docs/architecture.md §203).
         decide-on (fn [connectable matching states]
-                    (run-decide decide payload (history-for-decide connectable context key-service matching) states
-                                command-type context now deadline))
+                    (let [history (history-for-decide connectable context key-service matching)
+                          started (System/nanoTime)
+                          decision (run-decide decide payload history states command-type context now deadline)]
+                      [decision (- (System/nanoTime) started)]))
+        read-started (System/nanoTime)
         {:keys [covered states] read-events :events} (read-for-decision ds context query snapshot-defs)
-        initial (decide-on ds (q/select-matching decided-on read-events) states)
+        initial-matching (q/select-matching decided-on read-events)
+        read-nanos (- (System/nanoTime) read-started)
+        [initial decide-nanos] (decide-on ds initial-matching states)
+        _ (log/debugf "skilj: command optimistic read in %s: %s read %d events in %d us, decided in %d us"
+                      context command-type (count read-events) (quot read-nanos 1000) (quot decide-nanos 1000))
+        _ (slow/note-resolved! slow-warnings context command-type read-nanos (count read-events)
+                               decide-nanos (count initial-matching))
         correlation-id (or (ids/present correlation-id) (ids/token-id))
         result
         (jdbc/with-transaction [tx ds]
@@ -377,7 +391,16 @@
                     boundary (let [b (q/boundary query history) sb (snapshots/states-boundary states)]
                                (if (and b sb) (max b sb) (or b sb)))
                     matching (q/select-matching decided-on history)
-                    decision (with-stances tx context ct tags (if (seq delta) (decide-on tx matching states) initial))]
+                    decision (with-stances tx context ct tags
+                               (if (seq delta)
+                                 ;; Every other command in the bounded context
+                                 ;; waits for this one (§203).
+                                 (let [[d nanos] (decide-on tx matching states)]
+                                   (log/debugf "skilj: command decide under lock in %s: %s decided on %d events in %d us"
+                                               context command-type (count matching) (quot nanos 1000))
+                                   (slow/note-decide! slow-warnings context command-type nanos (count matching) true)
+                                   d)
+                                 initial))]
                 (if-let [{:keys [kind reason]} (:rejected decision)]
                   {:outcome :rejected :kind kind :reason reason :matching-events matching}
                   (let [rows (mapv (fn [row]

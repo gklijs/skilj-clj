@@ -247,7 +247,8 @@
             ((requiring-resolve 'skilj.commands/submit!)
              ds target_bounded_context target_command_type nil (definition! ctx target_bounded_context target_command_type)
              (merge (engine-opts ctx target_bounded_context)
-                    {:raw-payload payload-json :client-id client :idempotency-key key})))))
+                    {:raw-payload payload-json :client-id client :idempotency-key key
+                     :slow-warnings (get-in ctx [:engine :slow-warnings])})))))
 
       "external_event"
       (let [token (let [t (some->> access_token_id ((requiring-resolve 'skilj.tokens/token) ds))]
@@ -281,6 +282,7 @@
            ds context (:command-type token) payload (definition! ctx context (:command-type token))
            (merge (engine-opts ctx context)
                   {:client-id (:id token) :correlation-id correlationId :causation-id causationId
+                   :slow-warnings (get-in ctx [:engine :slow-warnings])
                    :idempotency-key (or idempotencyKey (str "skilj-parked-delivery:" id))
                    :authorise ((requiring-resolve 'skilj.adapters/owner-scope-check) token)})))))))
 

@@ -12,6 +12,7 @@
     skilj.filters-test
     skilj.rest-body-test
     skilj.timestamp-test
+    skilj.slow-commands-test
     skilj.integration-test
     skilj.graphql-test
     skilj.graphql-limits-test

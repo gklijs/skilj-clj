@@ -41,6 +41,7 @@
             [skilj.rest :as rest]
             [skilj.retention :as retention]
             [skilj.scheduler :as scheduler]
+            [skilj.slow-commands :as slow]
             [skilj.snapshots :as snapshots]
             [skilj.tokens :as tokens]
             [skilj.upcast :as upcast]
@@ -143,7 +144,13 @@
                                   in every bounded context, as skilj does
     :deadline-retention           how long a resolved deadline (fired, cancelled, parked or forgotten)
                                   is kept, a java.time.Duration (default 30 days); nil keeps them
-    :blob-store                   where blob bytes are kept, a skilj.blobs/BlobStore (default the
+    :slow-command-read-warning    a command's read before the lock taking longer than this, a
+                                  java.time.Duration (default 250 ms), is logged; nil never logs
+    :slow-command-decide-warning  a decide taking longer than this, before the lock or again under it,
+                                  a java.time.Duration (default 10 ms), is logged; nil never logs. Each
+                                  command type warns at most once a minute per kind (see
+                                  skilj.slow-commands for which submissions are timed)
+    :blob-store                  where blob bytes are kept, a skilj.blobs/BlobStore (default the
                                   bounded context's own blob_bytes table, as skilj's PostgresBlobStore;
                                   skilj.s3/s3-blob-store keeps them in S3, as skilj-blob-s3)
     :max-blob-bytes               the most bytes one blob may hold (default 64 MiB)
@@ -219,6 +226,7 @@
                     :master-key-rotation rotation
                     :blind-index blind-index
                     :payload-limits (pl/base options)
+                    :slow-warnings (slow/warnings options)
                     :route-retry (:route-retry options)
                     :deadline-retry (:deadline-retry options)
                     :retention (retention-options options)
@@ -334,6 +342,7 @@
                        (merge {:client-id (:client-id engine)
                                :instance-id (:instance-id engine)
                                :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
+                               :slow-warnings (:slow-warnings engine)
                                :sync-projections (by-name (filter :sync projs))}
                               opts)))))
 
@@ -389,6 +398,7 @@
                                :instance-id (:instance-id engine)
                                :sync-projections (by-name (filter :sync projs))
                                :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
+                               :slow-warnings (:slow-warnings engine)
                                :authorise (adapters/owner-scope-check token)})))))
 
 (defn trigger-batch!

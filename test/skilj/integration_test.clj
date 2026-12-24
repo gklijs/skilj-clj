@@ -4,6 +4,7 @@
   Every test gets a fresh database, dropped afterwards."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [clojure.tools.logging.test :as log-test]
             [next.jdbc :as jdbc]
             [skilj.core :as skilj]
             [skilj.db :as db]
@@ -152,6 +153,66 @@
           (is (= 1 @calls) "no new decision for another wallet's event"))
         (finally (skilj/stop! a))))))
 
+(defn- slow-warnings-logged
+  "The slow-command warnings (§203) `f` logs, as `[kind command-type
+  under-lock?]`, oldest first."
+  [f]
+  (log-test/with-log
+    (f)
+    (vec (for [{:keys [level message]} (log-test/the-log)
+               :when (= :warn level)
+               :let [[_ kind] (re-find #"a command's (read before the lock|decide) was slow" message)]
+               :when kind]
+           [(if (= "decide" kind) :decide :read)
+            (second (re-find #"\) in [^:]+: (\S+) took" message))
+            (str/includes? message "under the lock")]))))
+
+(deftest a-slow-read-or-decide-warns-once-per-command-type-and-interval
+  (when-db
+    (testing "with both warnings off, nothing is logged"
+      (let [app (start {"wallet" wallet/context} :background? false
+                       :slow-command-read-warning nil :slow-command-decide-warning nil)]
+        (try
+          (is (= [] (slow-warnings-logged
+                     #(dotimes [_ 2] (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1})))))
+          (finally (skilj/stop! app)))))
+    (testing "with zero thresholds, one warning of each kind per command type a minute"
+      (let [app (start {"wallet" wallet/context} :background? false
+                       :slow-command-read-warning java.time.Duration/ZERO
+                       :slow-command-decide-warning java.time.Duration/ZERO)]
+        (try
+          (is (= [[:read "Deposit" false] [:decide "Deposit" false] [:read "Withdraw" false] [:decide "Withdraw" false]]
+                 (slow-warnings-logged
+                  #(do (dotimes [_ 2] (skilj/submit! app "wallet" "Deposit" {:wallet_id "w1" :amount 1}))
+                       (skilj/submit! app "wallet" "Withdraw" {:wallet_id "w1" :amount 1})))))
+          (finally (skilj/stop! app)))))))
+
+(deftest a-slow-decide-again-under-the-lock-warns
+  (when-db
+    (let [app (promise)
+          calls (atom 0)
+          context (wallet-with-hook
+                   (fn [{:keys [amount]}]
+                     (when (= 80 amount)
+                       (case (swap! calls inc)
+                         ;; another writer withdraws from the same wallet between the
+                         ;; optimistic read and the lock
+                         1 @(future (skilj/submit! @app "wallet" "Withdraw" {:wallet_id "w1" :amount 50}))
+                         ;; Under the lock: the other writer's decide used up Withdraw's
+                         ;; minute, so it starts over for this one.
+                         2 (reset! (:warned (:slow-warnings @app)) {})
+                         nil))))
+          a (start {"wallet" context} :background? false
+                   :slow-command-read-warning nil :slow-command-decide-warning java.time.Duration/ZERO)]
+      (deliver app a)
+      (try
+        (is (= [[:decide "Deposit" false] [:decide "Withdraw" false] [:decide "Withdraw" true]]
+               (slow-warnings-logged
+                #(do (skilj/submit! a "wallet" "Deposit" {:wallet_id "w1" :amount 100})
+                     (is (= :rejected (:outcome (skilj/submit! a "wallet" "Withdraw" {:wallet_id "w1" :amount 80}))))))))
+        (is (= 2 @calls) "decided optimistically and again under the lock")
+        (finally (skilj/stop! a))))))
+
 (def ^:private open-schema "{\"type\":\"object\"}")
 
 (def ^:private course-schema
@@ -293,6 +354,27 @@
                                                                       [{:field "who" :kind :own}])}
                                                     :background? false)
                                              (catch clojure.lang.ExceptionInfo e e)))))))
+        (finally (skilj/stop! app))))))
+
+(deftest startup-reports-a-projection-folding-private-fields
+  ;; skilj's ReportPrivateFieldProjections: once per start, changing nothing.
+  (when-db
+    (let [notes (assoc noted-context :projections
+                       [{:name "NotesByWho" :consumes ["Noted"] :initial {:count 0}
+                         :schema "{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}}}"
+                         :keys (fn [e] [(-> e :payload :who)]) :project (fn [s _] (update s :count inc))
+                         :requires-capability "staff"}])
+          reported #(vec (for [{:keys [level message]} (log-test/the-log)
+                               :when (and (= :warn level) (str/includes? message "consumes event types with private fields"))]
+                           message))
+          [app logged] (log-test/with-log
+                         (let [a (start {"notes" notes "wallet" wallet/context} :background? false)]
+                           [a (reported)]))]
+      (try
+        (is (= 1 (count logged)) "the wallet's Balance folds no private field")
+        (is (str/starts-with? (first logged) "skilj: projection notes/NotesByWho consumes event types with private fields (Noted.note)"))
+        (is (str/includes? (first logged) "(requires capability: staff)"))
+        (is (= ["NotesByWho"] (map :name (q app "SELECT name FROM bc_notes.projections"))))
         (finally (skilj/stop! app))))))
 
 (deftest concurrent-withdrawals-never-overdraw
