@@ -210,6 +210,21 @@ instances at the same key file, or the same Vault key, and either side reads wha
 wrote, which
 `scripts/encryption-interop.sh` checks against skilj-core's own code. `decide` sees the
 history decrypted; projections and REST reads see the stored ciphertext, as in skilj.
+
+A projection that keeps a sensitive field stores that ciphertext in its state. Declare whose
+it is, and GraphQL decrypts it for readers entitled to that subject:
+
+```clojure
+{:name "PatientProfile" :subject-key "patient"          ; skilj's SUBJECT_KEY
+ :keys (fn [event] [(-> event :payload :patient_id)])   ; the instance key is the subject's value
+ ..}
+```
+
+Those are grants with `canReadSensitive`, and the Role that is the subject itself. Everyone
+else sees ciphertext. So does every reader when the projection declares no `:subject-key`, or
+once the subject is forgotten. Only that one subject's key is tried. `skilj/projection`, in-process, returns the
+state as stored.
+
 As skilj's does, `start!` refuses to start when stored data keys were wrapped by a key it
 doesn't know (`encryption_key_provider_changed`), or by other key material under the same
 name, such as a key file recreated at its path (`encryption_key_material_changed`).

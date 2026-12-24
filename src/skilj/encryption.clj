@@ -534,6 +534,36 @@
   [ks connectable context subject-key subject-value]
   (some->> (active-key-row connectable context subject-key subject-value) (unwrap-row ks connectable context)))
 
+;; --- projection state --------------------------------------------------------
+
+(defn decrypt-leaves
+  "The parsed JSON `value` with every string in it, at any depth, that
+  decrypts under `data-key` replaced by its plaintext - skilj's
+  `decrypt_ciphertext_leaves`. Any other string, plain or encrypted for
+  another subject, stays as it is."
+  [data-key value]
+  (cond (string? value) (try (decrypt-leaf data-key value) (catch Exception _ value))
+        (map? value) (reduce-kv (fn [m k v] (assoc m k (decrypt-leaves data-key v))) value value)
+        (sequential? value) (mapv #(decrypt-leaves data-key %) value)
+        :else value))
+
+(defn reveal-projection-state
+  "A projection instance's state (parsed JSON) for a reader entitled to its
+  subject: decrypted under the active data key of `subject-key` (the
+  projection's declared one) and the instance `key`, and no other subject's.
+  Left as it is without such a key, for a forgotten subject, or when
+  `subject-key` is reserved - skilj's `projection_subject_data_key` and
+  `read_projection`. A key stored while there is no key service throws
+  `:encryption-master-key-not-configured`."
+  [ks connectable context subject-key key state]
+  (if-let [row (when (and subject-key (not= reserved-subject-key subject-key))
+                 (active-key-row connectable context subject-key key))]
+    (do (when (nil? ks)
+          (fail :encryption-master-key-not-configured
+                "a projection's subject has a data key, but no key provider was configured"))
+        (decrypt-leaves (unwrap-row ks connectable context row) state))
+    state))
+
 ;; --- sensitive fields --------------------------------------------------------
 
 (defn sensitive-fields

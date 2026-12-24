@@ -9,6 +9,7 @@
             [next.jdbc :as jdbc]
             [skilj.core :as skilj]
             [skilj.db :as db]
+            [skilj.graphql.federation]
             [skilj.ids :as ids]
             [skilj.json :as json]
             [interop.graphql-ws :as ws]
@@ -439,3 +440,100 @@
       (is (= "grant_scope_mismatch" (get-in (inspect "scoped" "w2") ["errors" 0 "extensions" "code"])))
       (is (= "grant_scope_mismatch" (get-in (inspect "scoped" "w3") ["errors" 0 "extensions" "code"]))
           "an untouched value fails closed for a scoped grant"))))
+
+(def ^:private clinic
+  "A profile per patient keeping the encrypted email, at the top and nested;
+  the same without a subject key; and one keyed by patient but declaring
+  another kind of subject."
+  (let [schema {"type" "object" "properties" {"patient" {"type" "string"} "email" {"type" "string"}}
+                "required" ["patient" "email"]}
+        profile {:sync true :consumes #{"Registered"} :initial {:email "" :seen []}
+                 :schema {"type" "object"
+                          "properties" {"email" {"type" "string"}
+                                        "seen" {"type" "array" "items" {"type" "object"
+                                                                        "properties" {"email" {"type" "string"}
+                                                                                      "note" {"type" "string"}}}}}}
+                 :keys (fn [event] [(-> event :payload :patient)])
+                 :project (fn [state {:keys [payload]}]
+                            (-> state (assoc :email (:email payload))
+                                (update :seen conj {:email (:email payload) :note "plain"})))}]
+    {:event-types [{:name "Registered" :schema schema :tag-mappings [{:key "patient" :field "patient"}]
+                    :sensitive-fields [{:field "email" :subject-key "patient" :subject-field "patient"}]}]
+     :command-types [{:name "Register" :schema schema :tag-mappings [{:key "patient" :field "patient"}]
+                      :sensitive-fields [{:field "email" :subject-key "patient" :subject-field "patient"}]
+                      :consistency-query [(skilj/nothing)]
+                      :decide (fn [p _ _] (skilj/accept (skilj/event "Registered" p)))}]
+     :projections [(assoc profile :name "Profile" :subject-key "patient")
+                   (assoc profile :name "Undeclared")
+                   (assoc profile :name "Misdeclared" :subject-key "doctor")
+                   (assoc profile :name "Reserved" :subject-key "secret")]}))
+
+(deftest projection-subject-keys
+  (with-app [app h {:contexts {"wallet" wallet/context "clinic" clinic}
+                    :key-provider (skilj.encryption/in-memory-provider)}]
+    (let [role (fn [sub sensitive?]
+                 (let [id (get-in (gql h "super" (str "mutation { createRole(name: \"" sub "\", superadmin: false, externalSubject: \""
+                                                      sub "\") { id } }"))
+                                  ["data" "createRole" "id"])]
+                   (gql h "super" (str "mutation { grantRoleAccessMapping(roleId: \"" id "\", boundedContext: \"clinic\","
+                                       " level: ADMIN, canReadSensitive: " sensitive? ") { level } }"))))
+          ask (fn [h sub projection key]
+                (gql h sub (str "{ projection(boundedContext: \"clinic\", name: \"" projection "\", key: \"" key
+                                "\") { ... on clinic_" projection " { email seen } } }")))
+          read-as (fn [sub projection key] (some-> (get-in (ask h sub projection key) ["data" "projection"])
+                                                (update "seen" #(cond-> % (string? %) json/read-str))))
+          plain (fn [email] {"email" email "seen" [{"email" email "note" "plain"}]})]
+      (role "plain" false)
+      (role "trusted" true)
+      (role "p1" false)
+      (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient "p1" :email "p1@example.com"}))))
+      (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient "p2" :email "p2@example.com"}))))
+      (let [stored (get-in (skilj/projection app "clinic" "Profile" "p1") [:state :email])]
+        (is (string? stored))
+        (is (not= "p1@example.com" stored) "the state holds ciphertext")
+        (is (= (plain stored) (read-as "plain" "Profile" "p1")) "neither grant: as stored")
+        (is (= (plain "p1@example.com") (read-as "trusted" "Profile" "p1")) "can read sensitive fields, nested ones too")
+        (is (= (plain "p1@example.com") (read-as "p1" "Profile" "p1")) "the subject itself")
+        (is (not= "p2@example.com" (get (read-as "p1" "Profile" "p2") "email")) "but not another subject")
+        (is (= {"email" "" "seen" []} (read-as "trusted" "Profile" "nobody")) "an instance without a row or a key")
+        (doseq [projection ["Undeclared" "Misdeclared" "Reserved"]]
+          (is (not (str/includes? (str (read-as "trusted" projection "p1")) "@example.com")) projection))
+        (testing "a subscription's first answer and its updates"
+          (let [server (skilj/start-rest-server! app {:host "127.0.0.1"})]
+            (try
+              (let [t (ws/run (str "ws://127.0.0.1:" (:port server) "/graphql")
+                        [[:open "graphql-transport-ws"]
+                         [:send {"type" "connection_init" "payload" {"Authorization" (str "Bearer " (jwt "trusted"))}}]
+                         [:recv 1]
+                         [:send {"type" "subscribe" "id" "p"
+                                 "payload" {"query" (str "subscription { projectionUpdates(boundedContext: \"clinic\", name: \"Profile\","
+                                                         " key: \"p3\") { ... on clinic_Profile { email } } }")}}]
+                         [:recv 1]
+                         [:do #(skilj/submit! app "clinic" "Register" {:patient "p3" :email "p3@example.com"})]
+                         [:recv 1]
+                         [:close]])]
+                (is (= ["" "p3@example.com"] (keep #(get-in % ["payload" "data" "projectionUpdates" "email"]) t))))
+              (finally ((:stop server))))))
+        (testing "a Role whose identity is another kind of subject doesn't match"
+          (db/execute! (:ds app) ["UPDATE roles SET identity_subject_key = 'doctor' WHERE external_subject = 'p1'"])
+          (is (= (plain stored) (read-as "p1" "Profile" "p1"))))
+        (testing "_entities answers alike"
+          (let [h (skilj/rest-handler (assoc app :graphql-federation (skilj.graphql.federation/options
+                                                                      {:prefix "med" :publish ["clinic"]})))
+                entity (fn [sub]
+                         (get-in (gql h sub (str "{ _entities(representations: [{__typename: \"Medclinic_Profile\", projectionKey: \"p1\"}])"
+                                                 " { ... on Medclinic_Profile { email } } }"))
+                                 ["data" "_entities" 0 "email"]))]
+            (is (= "p1@example.com" (entity "trusted")))
+            (is (= stored (entity "plain")))))
+        (testing "a forgotten subject's state is ciphertext for everyone, and a new key doesn't open the old"
+          (skilj/forget-subject! app "clinic" "patient" "p1")
+          (is (= (plain stored) (read-as "trusted" "Profile" "p1")))
+          (is (= :accepted (:outcome (skilj/submit! app "clinic" "Register" {:patient "p1" :email "new@example.com"}))))
+          (is (= {"email" "new@example.com" "seen" [{"email" stored "note" "plain"} {"email" "new@example.com" "note" "plain"}]}
+                 (read-as "trusted" "Profile" "p1"))))
+        (testing "a stored key without a key provider is an error, for an entitled reader only"
+          (let [h (skilj/rest-handler (assoc app :key-service nil))]
+            (is (= "encryption_master_key_not_configured"
+                   (get-in (ask h "trusted" "Profile" "p2") ["errors" 0 "extensions" "code"])))
+            (is (nil? (get (ask h "plain" "Profile" "p2") "errors")))))))))

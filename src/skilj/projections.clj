@@ -13,11 +13,18 @@
      :keys (fn [event] [(-> event :payload :account_id)])  ; default: [\"\"]
      :project (fn [state event] new-state)
      :owner-tag-key nil
+     :subject-key nil                 ; see below
      :partition-count 1               ; see below
      :live-fold-compatible false}     ; see below
 
   The same projection declared by a Rust and a Clojure instance must fold
   the same way: both write the rows, and either may fold a given event.
+
+  Sensitive state. Folds see stored ciphertext, and the state keeps it.
+  With `:subject-key \"customer\"`, the instance key is the value of that
+  subject, and a GraphQL reader entitled to it reads the state decrypted
+  under that subject's data key. Without it the state stays encrypted for
+  every reader. It isn't registered, so changing it needs no rebuild.
 
   Rebuilds. A changed definition that can't be applied to what was already
   folded is staged as a pending rebuild (`projection_rebuilds`), and only

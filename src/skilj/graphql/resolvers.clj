@@ -916,11 +916,18 @@
 (defn- projection-instance
   "skilj-graphql's `projection_instance`: the instance `key`, `stored` its
   row (nil without one), as its ProjectionResult object, for the grant
-  `gr`."
+  `gr`: decrypted when the projection declares a `:subject-key` and the
+  grant may read that subject (it can read sensitive data, or the Role is
+  the subject)."
   [ctx gr context name key [row cap] stored caught-up?]
-  (let [state-json (or (:state stored)
-                       (some-> (:initial (declared-projection ctx context name)) json/write-str)
-                       "{}")]
+  (let [{:keys [initial subject-key]} (declared-projection ctx context name)
+        stored-state (json/read-str (or (:state stored) (some-> initial json/write-str) "{}"))
+        state (if (and subject-key
+                       (or (:can-read-sensitive gr)
+                           (identity-of? (access/role (ds ctx) (:role-id gr)) subject-key key)))
+                ((requiring-resolve 'skilj.encryption/reveal-projection-state)
+                 (get-in ctx [:engine :key-service]) (ds ctx) context subject-key key stored-state)
+                stored-state)]
     (when (and (:owner_tag_key row) (:scope gr) (not= (:scope gr) (:owner stored)))
       (throw (ex-info "scope" {:skilj/error :grant-scope-mismatch})))
     (when (and cap (not (contains? (:capabilities gr) cap)))
@@ -929,7 +936,7 @@
       (throw (ex-info "timed out" {:skilj/error :projection-caught-up-timed-out})))
     {"__typename" (str context "_" name)
      "__key" key
-     "__state" (json/read-str state-json)
+     "__state" state
      "__asOfSequence" (let [a (:as_of_sequence stored)] (when (and a (>= a 0)) a))}))
 
 (defn fetch-projection

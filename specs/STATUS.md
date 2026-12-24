@@ -105,6 +105,11 @@ listed here as a gap.
   - `AuthoriseCommandSubmission`, `SubmitCommandBatch`, `DryRunCommand`;
   - projections: the list, schemas, `QueryProjection` (with `waitForSequence`),
     `RebuildProjection`, `DiscardProjectionRebuild`;
+  - a projection's subject key (`:subject-key`, skilj's `SUBJECT_KEY`,
+    `SensitiveFieldsStayProtected`): the ciphertext in an instance's state decrypted, on
+    `projection`, `projectionUpdates` and `_entities`, for a grant that can read sensitive
+    fields or the Role that is the subject, under the key of that namespace and the instance
+    key only; an undeclared, reserved or forgotten subject's state stays encrypted;
   - private field grants (grant for an event or a command, revoke, list);
   - `ForgetSubject`; parked deliveries listed (scoped like skilj), discarded and retried
     (`RetryParkedDelivery`: an external event, a command trigger, a cross-context route's or a
@@ -260,9 +265,11 @@ listed here as a gap.
 ## Not yet
 
 - MCP (`AgentToolCall`). In-process, events are read and subscribed to without access checks.
-- A projection's subject key (`SUBJECT_KEY`, `SensitiveFieldsStayProtected`): sensitive
-  fields a projection keeps in its state are never decrypted when it is read, where skilj
-  decrypts them for a reader entitled to the instance's subject.
+- A projection's `:requires-capability`, declared in code, isn't stored when it is registered
+  (`projections.requires_capability`), where skilj stores it. This instance's own reads refuse
+  a grant without it, but its GraphQL schema still shows the type, `capabilityOverview`
+  doesn't list it, and an instance that doesn't declare the projection doesn't enforce it.
+  One registered over GraphQL is stored.
 - A projection's owner tag key and required capability are enforced over GraphQL only;
   in-process reads have no access checks.
 
