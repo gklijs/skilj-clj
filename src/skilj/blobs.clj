@@ -815,12 +815,19 @@
 
 ;; --- who may read -------------------------------------------------------------------
 
+(def ^:private access-page
+  "How many references `readable?` looks through per round trip, as skilj's
+  `ACCESS_PAGE`."
+  100)
+
 (defn reference-page
   "One page of where blob `id` is referenced, after reference row `after`:
-  `[{:id :event_sequence :command_id}]`."
+  `[{:id :event_sequence :command_id}]`, by id. One row more than a page
+  when another page follows, so the last page needs no empty read after it."
   [connectable context id after]
   (db/query connectable [(str "SELECT id, event_sequence, command_id FROM " (db/schema-ident context)
-                              ".blob_references WHERE blob_id = ? AND id > ? ORDER BY id LIMIT 100") id after]))
+                              ".blob_references WHERE blob_id = ? AND id > ? ORDER BY id LIMIT ?")
+                         id after (inc access-page)]))
 
 (defn shows-blob?
   "Whether a rendered payload's text still shows a reference to blob `id`."
@@ -828,15 +835,24 @@
   (boolean (some #(= id (get-in % [:reference "$blob"])) (rendered-refs text))))
 
 (defn readable?
-  "Whether some record referencing blob `id` shows it once rendered:
-  `render-reference` is `(fn [{:keys [event_sequence command_id]}] text-or-nil)`,
-  the payload the reader is shown, nil when it can't read that record."
-  [connectable context id render-reference]
+  "Whether some record referencing blob `id` shows it once rendered, looked
+  through a page of references at a time, as skilj's `blob_access_for_*` do
+  (docs/architecture.md §279). `load` is `(fn [conn page] loaded)`: what the
+  page's references need, read on `conn` in a few statements for all of
+  them. `render-reference` is `(fn [loaded {:keys [event_sequence
+  command_id]}] text-or-nil)`: the payload the reader is shown, nil when it
+  can't read that record. A page holds its connection only while it reads,
+  not while its references are rendered."
+  [ds context id load render-reference]
   (loop [after -1]
-    (let [page (reference-page connectable context id after)]
+    (let [[page more? loaded] (with-open [conn (jdbc/get-connection ds)]
+                                (let [rows (reference-page conn context id after)
+                                      page (vec (take access-page rows))]
+                                  [page (> (count rows) access-page) (when (seq page) (load conn page))]))]
       (cond (empty? page) false
-            (some #(when-let [text (render-reference %)] (shows-blob? text id)) page) true
-            :else (recur (:id (peek page)))))))
+            (some #(when-let [text (render-reference loaded %)] (shows-blob? text id)) page) true
+            more? (recur (:id (peek page)))
+            :else false))))
 
 ;; --- parking ------------------------------------------------------------------------
 

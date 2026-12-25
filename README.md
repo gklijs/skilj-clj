@@ -418,7 +418,11 @@ parked delivery holds the blobs it will replay.
 
 The bytes are kept in the bounded context's own `blob_bytes` table by default, as skilj's
 `PostgresBlobStore` keeps them; `:blob-store` takes another `skilj.blobs/BlobStore`. Rust
-and Clojure read and collect each other's blobs.
+and Clojure read and collect each other's blobs. As in skilj, the column is `STORAGE
+EXTERNAL`, so Postgres doesn't compress the bytes and each megabyte a read takes is sliced
+off directly. A context made before that gets it at startup, from either runtime: a brief
+`ACCESS EXCLUSIVE` lock on `blob_bytes`, once, changing only the column's metadata. Blobs
+stored before stay compressed, and so slower to read, until uploaded again.
 
 To keep the bytes out of Postgres, use the S3 store, skilj-blob-s3's `S3BlobStore`, on S3 or
 anything S3-compatible:
@@ -752,9 +756,9 @@ SIGTERM stops the server it started and exits 130, as skilj's does.
 
 It differs from skilj's where skilj-clj's startup does. skilj-clj registers as the system, with
 no reconciliation role, so no grant is checked. Its preflight is skilj-clj's own: the global
-migrations and schema level `start!` applies, and the declared bounded contexts it refuses as
-outdated, with skilj's codes and wording, but not skilj's full inventory of its own upgrade
-steps.
+migrations and schema level `start!` applies, the bounded contexts whose blob storage it sets,
+and the declared bounded contexts it refuses as outdated, with skilj's codes and wording, but
+not skilj's full inventory of its own upgrade steps.
 
 ## Local mode: an embedded Postgres
 
@@ -858,7 +862,8 @@ tool's own code against each deployment, and the script compares what the tool s
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
 - A context provisioned by an older skilj is refused (`:outdated-bounded-context`) until a
-  current skilj has started against it once and patched it.
+  current skilj has started against it once and patched it. The one patch skilj-clj applies
+  itself is the blob storage above.
 
 ## Not ported (yet)
 

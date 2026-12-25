@@ -191,9 +191,15 @@ listed here as a gap.
   deleted blobs' bytes (`RemoveBlobBytes`), those of deleted bounded contexts too. A subject
   blob is sealed in frames under the subject's data key and erased by `ForgetSubject`;
   GraphQL lists a rendered payload's `blobs`. The bytes are kept in skilj's
-  `PostgresBlobStore` table, or a `BlobStore` of the application's. Checked against
-  skilj-core's own upload and read (`scripts/encryption-interop.sh`) and against the Rust
-  demo server's REST and GraphQL answers.
+  `PostgresBlobStore` table, or a `BlobStore` of the application's. Its `bytes` column is
+  `STORAGE EXTERNAL` (docs/architecture.md §279): provisioned so, and set so at startup on a
+  context skilj-clj ensures (the declared ones, and the admin context) that predates it,
+  changing only the column's metadata, as skilj's `ensure_blob_tables` does. A download's
+  access check reads the records of a page of 100 references together, as skilj's
+  `blob_access_for_mapping` and `blob_access_for_token` do. Checked against skilj-core's own
+  upload and read (`scripts/encryption-interop.sh`) and against the Rust demo server's REST and
+  GraphQL answers; skilj's preflight finds the contexts skilj-clj provisions or patches up to
+  date (checked by hand on PostgreSQL 17 and 19).
 - `config.idempotency_key_retention`: recorded idempotency keys, of commands and of external
   messages, deleted after the retention (`:idempotency-key-retention`, 48 hours, or kept
   forever), and resolved deadlines after skilj's deadline retention (30 days), in every
@@ -426,8 +432,9 @@ listed here as a gap.
 - The doctor checks no grant: skilj-clj registers as the system, with no reconciliation role,
   so nothing is `skipped_no_access` for want of one, and skilj's notes on grants not checked
   aren't given. Its preflight is skilj-clj's own: the global migrations and schema level
-  `start!` applies (`migration_failed`, `migration_checksum_mismatch`, `schema_too_new`) and the
-  declared bounded contexts it refuses as outdated (`outdated_bounded_context`), with skilj's
+  `start!` applies (`migration_failed`, `migration_checksum_mismatch`, `schema_too_new`), the
+  bounded contexts it patches (only the blob storage of §279, of the contexts it ensures), and
+  the declared bounded contexts it refuses as outdated (`outdated_bounded_context`), with skilj's
   verdicts and summary wording, but not skilj's inventory of its own upgrade steps (§249); the
   report's `preflight` is `{verdict, refusals, summary}` where skilj's is its full
   `PreflightReport`. There is no `configure` step to fail (`configuration_failed`), and no

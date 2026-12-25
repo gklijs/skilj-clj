@@ -6,6 +6,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc]
+            [skilj.access :as access]
             [skilj.blobs :as blobs]
             [skilj.core :as skilj]
             [skilj.db :as db]
@@ -319,6 +320,65 @@
                                          :headers (merge (bearer writer) {"content-type" "application/json"})
                                          :body (json/write-str {"payload" {"id" "d2" "customer" "c1" "scan" s}})))))
           (is (= 404 (:status (rest-call app "GET" (str "/v1/blobs/docs/" (get s "$blob")) :headers (bearer reader))))))))))
+
+(deftest blob-access-looks-through-references-a-page-at-a-time
+  ;; skilj's blob_access_batches_page_lookups (docs/architecture.md §279): a
+  ;; page's records are read together, and the answers stay those of looking
+  ;; at each reference in turn, by reference id, past a full page.
+  (with-app [app :contexts {"docs" (update docs-context :event-types conj
+                                           (assoc (first (:event-types docs-context)) :name "OtherFiled"))}]
+    (let [ds (:ds app)
+          r (skilj/upload-blob! app "docs" "text/plain" "paged")
+          id (get r "$blob")
+          _ (skilj/submit! app "docs" "File" {:id "d1" :contract r})
+          {writer :credential} (skilj/create-direct-creation-token! app "docs" "OtherFiled")
+          _ (rest-call app "POST" "/v1/events/direct"
+                       :headers {"authorization" (str "Bearer " writer) "content-type" "application/json"}
+                       :body (json/write-str {"payload" {"id" "d2" "contract" r}}))
+          ref-of (fn [where] (first (q app (str "SELECT event_sequence, command_id FROM bc_docs.blob_references"
+                                                " WHERE blob_id = ? AND " where) id)))
+          by-filed (ref-of "event_sequence = (SELECT sequence FROM bc_docs.events WHERE event_type_name = 'Filed')")
+          by-other (ref-of "event_sequence = (SELECT sequence FROM bc_docs.events WHERE event_type_name = 'OtherFiled')")
+          by-command (ref-of "command_id IS NOT NULL")
+          references! (fn [& runs]
+                        (q app "DELETE FROM bc_docs.blob_references WHERE blob_id = ? RETURNING id" id)
+                        (doseq [[n {:keys [event_sequence command_id]}] (partition 2 runs), _ (range n)]
+                          (q app "INSERT INTO bc_docs.blob_references (blob_id, event_sequence, command_id, field)
+                                  VALUES (?, ?, ?, 'contract') RETURNING id" id event_sequence command_id)))
+          {reader :credential} (skilj/create-event-read-token! app "docs" "Filed")
+          token-reads? #(= 200 (:status (rest-call app "GET" (str "/v1/blobs/docs/" id)
+                                                   :headers {"authorization" (str "Bearer " reader)})))
+          role-with (fn [level]
+                      (let [role-id (ids/token-id)]
+                        (q app "INSERT INTO roles (id, external_subject, name, superadmin, status, created_at)
+                                VALUES (?, ?, ?, false, 'active', now()) RETURNING id" role-id role-id (name level))
+                        (q app "INSERT INTO role_access_mappings (role_id, bounded_context, level, can_read_sensitive,
+                                capabilities, delegable, status, created_at)
+                                VALUES (?, 'docs', ?, false, '{}', '{}', 'active', now()) RETURNING role_id"
+                           role-id (name level))
+                        role-id))
+          grant-reads? (fn [role-id]
+                         (#'skilj.rest/blob-readable-by-grant? app "docs" id (access/grant ds role-id "docs")
+                                                                (access/role ds role-id)))
+          reader-role (role-with :read)
+          admin-role (role-with :admin)]
+      (testing "a token reads through an event of its own type, past a full page of others"
+        (references! 100 by-other)
+        (is (not (token-reads?)) "exactly one page, none its type")
+        (references! 100 by-other 1 by-filed)
+        (is (token-reads?) "its type at reference 101")
+        (references! 1 by-filed 100 by-other)
+        (is (token-reads?) "its type at reference 1")
+        (references! 100 by-command)
+        (is (not (token-reads?)) "a command never shows a token the blob"))
+      (testing "only an admin grant reads through a command"
+        (references! 100 by-command)
+        (is (not (grant-reads? reader-role)))
+        (is (grant-reads? admin-role))
+        (references! 100 by-command 1 by-other)
+        (is (grant-reads? reader-role) "an event at reference 101")
+        (references! 101 by-command)
+        (is (not (grant-reads? reader-role)) "past a full page, still none it may read")))))
 
 (deftest an-external-event-with-a-subject-blob-field-has-its-source-redacted
   (with-app [app]

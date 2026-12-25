@@ -23,6 +23,7 @@
   skipped for want of one; and the report's `preflight` is skilj-clj's own,
   what its startup checks in the database (see `preflight`)."
   (:require [clojure.string :as str]
+            [skilj.access :as access]
             [skilj.approvals :as approvals]
             [skilj.blind :as blind]
             [skilj.context :as context]
@@ -403,25 +404,43 @@
 
 ;; --- what startup would change --------------------------------------------------------
 
+(defn- contexts-to-patch
+  "The bounded contexts startup would bring up to the shape it writes: of
+  those it ensures (the declared ones it can read, `states`, and the admin
+  context when `config` has it ensured), the ones whose `blob_bytes.bytes`
+  isn't on `STORAGE EXTERNAL` yet (§279). Sorted, as skilj lists them."
+  [ds {:keys [identity-provider key-provider]} states]
+  (let [admin access/admin-context
+        admin? (and (or identity-provider key-provider) (not (contains? states admin))
+                    (context/find-context ds admin)
+                    (try (context/check-shape! ds admin) true
+                         (catch clojure.lang.ExceptionInfo _ false)))]
+    (->> (concat (for [[bc [state]] states :when (= :stored state)] bc) (when admin? [admin]))
+         (filter #(context/blob-storage-outdated? ds %))
+         sort vec)))
+
 (defn preflight
   "What skilj-clj's startup would change or refuse in the database `ds`,
   found reading only - skilj-clj's counterpart of skilj's preflight
   (§249). skilj-clj applies the global migrations and records the schema
-  level, but upgrades no bounded context: a declared one that predates the
-  shape it writes is refused (`outdated_bounded_context`), for a current
-  skilj (Rust) instance to upgrade. `{:verdict :up-to-date|:upgrade-needed|
-  :refused :refusals [{:code :detail}] :summary}`, the summary worded as
-  skilj's."
-  [ds outdated]
+  level, but of skilj's bounded-context patches applies only the blob
+  storage one (§279), to `to-patch`: a declared context that predates the
+  shape it writes in any other way is refused (`outdated_bounded_context`),
+  for a current skilj (Rust) instance to upgrade. `{:verdict :up-to-date|
+  :upgrade-needed|:refused :refusals [{:code :detail}] :summary}`, the
+  summary worded as skilj's."
+  [ds outdated to-patch]
   (let [{:keys [refusals pending level-recorded? min-level-recorded?]} (migrate/inspect ds)
         refusals (into refusals (for [[_ detail] (sort-by key outdated)]
                                   {:code "outdated_bounded_context" :detail detail}))
-        upgrade? (or (seq pending) (not level-recorded?) (not min-level-recorded?))
+        upgrade? (or (seq pending) (not level-recorded?) (not min-level-recorded?) (seq to-patch))
         parts (concat (for [{:keys [code]} refusals] (str "refused: " code))
                       (when (seq pending) [(str (count pending) " global migration(s) pending")])
                       (when-not level-recorded? [(str "schema level " migrate/schema-level " not recorded yet")])
                       (when-not min-level-recorded?
-                        [(str "minimum compatible schema level " migrate/schema-level " not recorded yet")]))]
+                        [(str "minimum compatible schema level " migrate/schema-level " not recorded yet")])
+                      (when (seq to-patch)
+                        [(str (count to-patch) " bounded context(s) to patch: " (str/join ", " to-patch))]))]
     {:verdict (cond (seq refusals) :refused upgrade? :upgrade-needed :else :up-to-date)
      :refusals refusals
      :summary (if (seq parts) (str/join "; " parts) "nothing")}))
@@ -470,7 +489,7 @@
         findings (if nothing-stored? findings (reduce push findings (stored-blind-tag-findings ds config)))
         findings (if nothing-stored? findings (reduce push findings (data-key-findings ds config)))
         findings (reduce push findings (command-warnings contexts (if nothing-stored? {} (stored-tag-keys ds contexts states))))
-        report (preflight ds outdated)]
+        report (preflight ds outdated (if nothing-stored? [] (contexts-to-patch ds config states)))]
     [(reduce push findings (preflight-findings findings report)) report]))
 
 ;; --- the report -----------------------------------------------------------------------

@@ -639,6 +639,8 @@
                       :key-service (:key-service engine)})]
       (ok 201 reference))))
 
+(defn- by-key [k rows] (into {} (map (juxt k identity)) rows))
+
 (defn- blob-readable-by-grant?
   "skilj's `blob_access_for_mapping`: some event (or, for an admin grant,
   command) referencing the blob shows it rendered for the grant - owner
@@ -648,7 +650,7 @@
   (let [ds (:ds engine)
         blob ((requiring-resolve 'skilj.blobs/blob) ds context id)
         s ((requiring-resolve 'skilj.db/schema-ident) context)
-        q (requiring-resolve 'skilj.db/query-one)
+        query (requiring-resolve 'skilj.db/query)
         scoped? (fn [owner tags-text]
                   (or (nil? (:scope gr)) (nil? owner)
                       (some #(and (= owner (get % "key")) (= (:scope gr) (get % "value")))
@@ -662,26 +664,40 @@
                true)
          (let [render (requiring-resolve 'skilj.graphql.resolvers/render)
                grants ((requiring-resolve 'skilj.graphql.resolvers/grantee-grants) ds context (:role-id gr))
-               ctx {:engine (dissoc engine :key-service)}]
+               ctx {:engine (dissoc engine :key-service)}
+               admin? (= :admin (:level gr))]
            ((requiring-resolve 'skilj.blobs/readable?)
             ds context id
-            (fn [{:keys [event_sequence command_id]}]
+            ;; A page's events, and for an admin grant its commands, each in
+            ;; one statement, as skilj's batched lookup reads them (§279).
+            (fn [conn page]
+              (let [sequences (distinct (keep :event_sequence page))
+                    command-ids (when admin? (distinct (keep #(when-not (:event_sequence %) (:command_id %)) page)))]
+                {:events (by-key :sequence
+                                 (when (seq sequences)
+                                   (query conn [(str "SELECT e.sequence, e.payload, e.metadata_client_id, e.tags::text AS tags,"
+                                                     " t.owner_tag_key, t.sensitive_fields::text AS s, t.private_fields::text AS p"
+                                                     " FROM " s ".events e JOIN " s ".event_types t ON t.name = e.event_type_name"
+                                                     " WHERE e.sequence = ANY(?::bigint[])")
+                                                (into-array Long (map long sequences))])))
+                 :commands (by-key :id
+                                   (when (seq command-ids)
+                                     (query conn [(str "SELECT c.id, c.payload, c.metadata_client_id, c.consistency_tags::text AS tags,"
+                                                       " t.owner_tag_key, t.sensitive_fields::text AS s, t.private_fields::text AS p FROM "
+                                                       s ".commands c JOIN " s ".command_types t ON t.name = c.command_type_name"
+                                                       " WHERE c.id = ANY(?::bigint[])")
+                                                  (into-array Long (map long command-ids))])))}))
+            (fn [{:keys [events commands]} {:keys [event_sequence command_id]}]
               (cond
                 event_sequence
-                (when-let [e (q ds [(str "SELECT e.payload, e.metadata_client_id, e.tags::text AS tags, t.owner_tag_key,"
-                                         " t.sensitive_fields::text AS s, t.private_fields::text AS p FROM " s ".events e"
-                                         " JOIN " s ".event_types t ON t.name = e.event_type_name WHERE e.sequence = ?")
-                                    event_sequence])]
+                (when-let [e (get events event_sequence)]
                   (when (scoped? (:owner_tag_key e) (:tags e))
                     (render ctx gr role {:payload-json (:payload e) :sensitive-fields (json/read-str (:s e))
                                          :private-fields (json/read-str (:p e)) :client-id (:metadata_client_id e)
                                          :event-sequence event_sequence}
                             grants context)))
-                (and command_id (= :admin (:level gr)))
-                (when-let [c (q ds [(str "SELECT c.payload, c.metadata_client_id, c.consistency_tags::text AS tags,"
-                                         " t.owner_tag_key, t.sensitive_fields::text AS s, t.private_fields::text AS p FROM "
-                                         s ".commands c JOIN " s ".command_types t ON t.name = c.command_type_name"
-                                         " WHERE c.id = ?") command_id])]
+                (and command_id admin?)
+                (when-let [c (get commands command_id)]
                   (when (scoped? (:owner_tag_key c) (:tags c))
                     (render ctx gr role {:payload-json (:payload c) :sensitive-fields (json/read-str (:s c))
                                          :private-fields (json/read-str (:p c)) :client-id (:metadata_client_id c)
@@ -697,6 +713,7 @@
         blob ((requiring-resolve 'skilj.blobs/blob) ds context id)
         s ((requiring-resolve 'skilj.db/schema-ident) context)
         q (requiring-resolve 'skilj.db/query-one)
+        query (requiring-resolve 'skilj.db/query)
         t (q ds [(str "SELECT owner_tag_key, event_read_allowed, private_fields::text AS p FROM " s
                       ".event_types WHERE name = ?") (:event-type token)])
         private (keep #(get % "field") (json/read-str (or (:p t) "[]")))]
@@ -704,10 +721,16 @@
      (when (and blob (nil? (:subject blob)) (:event_read_allowed t))
        ((requiring-resolve 'skilj.blobs/readable?)
         ds context id
-        (fn [{:keys [event_sequence]}]
-          (when-let [e (and event_sequence
-                            (q ds [(str "SELECT payload, tags::text AS tags FROM " s ".events"
-                                        " WHERE sequence = ? AND event_type_name = ?") event_sequence (:event-type token)]))]
+        ;; A page's events of the token's type in one statement (§279).
+        (fn [conn page]
+          (let [sequences (distinct (keep :event_sequence page))]
+            (by-key :sequence
+                    (when (seq sequences)
+                      (query conn [(str "SELECT sequence, payload, tags::text AS tags FROM " s ".events"
+                                        " WHERE sequence = ANY(?::bigint[]) AND event_type_name = ?")
+                                   (into-array Long (map long sequences)) (:event-type token)])))))
+        (fn [events {:keys [event_sequence]}]
+          (when-let [e (and event_sequence (get events event_sequence))]
             (when (or (nil? (:scope token)) (nil? (:owner_tag_key t))
                       (some #(and (= (:owner_tag_key t) (get % "key")) (= (:scope token) (get % "value")))
                             (json/read-str (or (:tags e) "[]"))))

@@ -554,6 +554,7 @@ CREATE TABLE bc_@CONTEXT@.blob_bytes (
     storage_key text NOT NULL,
     bytes bytea NOT NULL
 );
+ALTER TABLE ONLY bc_@CONTEXT@.blob_bytes ALTER COLUMN bytes SET STORAGE EXTERNAL;
 
 --
 -- Name: blob_pins; Type: TABLE; Schema: bc_@CONTEXT@; Owner: -

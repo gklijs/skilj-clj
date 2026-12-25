@@ -62,10 +62,35 @@
                       {:skilj/error :outdated-bounded-context :bounded-context name
                        :missing (vec missing)})))))
 
+(defn blob-storage-outdated?
+  "Whether `name`'s `blob_bytes.bytes` isn't on `STORAGE EXTERNAL` yet: a
+  context provisioned before skilj set it (docs/architecture.md §279), whose
+  bytes Postgres compresses, so each megabyte a read slices off is
+  decompressed from the start again."
+  [connectable name]
+  (not (:e (db/query-one connectable
+                         ["SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(?)
+                             AND attname = 'bytes' AND attnum > 0 AND NOT attisdropped
+                             AND attstorage = 'e') AS e"
+                          (str (db/schema-ident name) ".blob_bytes")]))))
+
+(defn ensure-blob-storage!
+  "Sets `name`'s `blob_bytes.bytes` to `STORAGE EXTERNAL` when it isn't yet,
+  as skilj's `ensure_blob_tables` does at startup (§279). Only the column's
+  metadata changes: stored rows stay as they are, still readable, so the
+  `ACCESS EXCLUSIVE` lock it takes waits for the transactions on
+  `blob_bytes` and is released at once. A context already on it takes no
+  lock."
+  [ds name]
+  (when (blob-storage-outdated? ds name)
+    (db/execute! ds [(str "ALTER TABLE " (db/schema-ident name)
+                          ".blob_bytes ALTER COLUMN bytes SET STORAGE EXTERNAL")])))
+
 (defn ensure-context!
   "The bounded context `name`, created (by the system, as skilj's own startup
   creates the contexts an application declares, or by the superadmin Role
-  `creator-role-id`) when it doesn't exist."
+  `creator-role-id`) when it doesn't exist. One that exists is checked
+  against the shape this port writes, and its blob storage brought up to it."
   [ds name & [creator-role-id]]
   (when-not (db/valid-context-name? name)
     (throw (ex-info (str "invalid bounded context name " (pr-str name)
@@ -73,6 +98,7 @@
                     {:skilj/error :invalid-bounded-context-name :name name})))
   (or (when-let [existing (find-context ds name)]
         (check-shape! ds name)
+        (ensure-blob-storage! ds name)
         existing)
       (let [created (jdbc/with-transaction [tx ds]
                       (when (db/query-one tx ["INSERT INTO bounded_contexts

@@ -433,6 +433,38 @@
           (is (= "schema_too_new" (start-error {:database-url gt/*url* :contexts {"wallet" wallet/context}}))))
         (finally (db/close-datasource ds))))))
 
+(deftest startup-sets-the-blob-storage-the-preflight-reports
+  ;; skilj's blob_bytes_external_storage_patch_preflight_and_no_rewrite
+  ;; (docs/architecture.md §279).
+  (with-database
+    (skilj/stop! (start! {"wallet" wallet/context}))
+    (let [ds (db/datasource gt/*url*)
+          storage #(:s (db/query-one ds ["SELECT attstorage::text AS s FROM pg_attribute
+                                          WHERE attrelid = 'bc_wallet.blob_bytes'::regclass AND attname = 'bytes'"]))
+          files #(db/query-one ds ["SELECT c.relfilenode AS table_file, t.relfilenode AS toast_file FROM pg_class c
+                                    JOIN pg_class t ON t.oid = c.reltoastrelid WHERE c.oid = 'bc_wallet.blob_bytes'::regclass"])
+          old-row #(db/query-one ds ["SELECT octet_length(bytes) AS n, pg_column_compression(bytes) AS compression
+                                      FROM bc_wallet.blob_bytes WHERE storage_key = 'old'"])]
+      (try
+        (is (= "e" (storage)) "a new context's, as skilj provisions it")
+        (db/execute! ds ["ALTER TABLE bc_wallet.blob_bytes ALTER COLUMN bytes SET STORAGE EXTENDED"])
+        (db/execute! ds ["INSERT INTO bc_wallet.blob_bytes (storage_key, bytes)
+                          VALUES ('old', convert_to(repeat('skilj ', 10000), 'UTF8'))"])
+        (is (some? (:compression (old-row))) "a row stored before is compressed")
+        (let [report (online {"wallet" wallet/context})]
+          (is (= {:verdict :upgrade-needed :refusals [] :summary "1 bounded context(s) to patch: wallet"}
+                 (:preflight report)))
+          (is (= ["schema_upgrade_pending"] (map :code (:findings report))) (doctor/report-text report)))
+        (is (= "x" (storage)) "the doctor changes nothing")
+        (let [before (files)]
+          (skilj/stop! (start! {"wallet" wallet/context}))
+          (is (= "e" (storage)))
+          (is (= before (files)) "the table isn't rewritten")
+          (is (= {:n 60000} (select-keys (old-row) [:n])) "and the row stored before still reads")
+          (is (some? (:compression (old-row))) "as it was stored"))
+        (is (= {:verdict :up-to-date :refusals [] :summary "nothing"} (:preflight (online {"wallet" wallet/context}))))
+        (finally (db/close-datasource ds))))))
+
 (deftest doctor-writes-nothing
   (with-database
     (skilj/stop! (start! {"wallet" wallet/context}))
