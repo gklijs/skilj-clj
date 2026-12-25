@@ -20,8 +20,9 @@
 
   Where it differs from skilj's: skilj-clj registers as the system, with no
   reconciliation role, so no grant is checked and nothing is reported as
-  skipped for want of one; and the report's `preflight` is skilj-clj's own,
-  what its startup checks in the database (see `preflight`)."
+  skipped for want of one; and the report's `preflight` is the database's
+  inspection (`skilj.preflight/inspect`), without skilj's preview of the
+  registrations, which the findings cover."
   (:require [clojure.string :as str]
             [skilj.access :as access]
             [skilj.approvals :as approvals]
@@ -36,11 +37,11 @@
             [skilj.local :as local]
             [skilj.master-keys :as master-keys]
             [skilj.mcp :as mcp]
-            [skilj.migrate :as migrate]
             [skilj.refusals :as refusals]
             [skilj.registry :as registry]
             [skilj.schema :as schema]
             [skilj.snapshots :as snapshots]
+            [skilj.preflight :as preflight]
             [skilj.stances :as stances])
   (:import (java.io OutputStreamWriter Writer)
            (java.nio.charset StandardCharsets)
@@ -214,10 +215,7 @@
   [ds bc]
   (try
     (if-let [row (context/find-context ds bc)]
-      (try (context/check-shape! ds bc)
-           [[:stored row]]
-           (catch clojure.lang.ExceptionInfo e
-             [[:unreadable] (error "outdated_bounded_context" (ex-message e) :bounded-context bc)]))
+      [[:stored row]]
       [[:new]])
     (catch Exception e
       [[:unreadable]
@@ -404,57 +402,25 @@
 
 ;; --- what startup would change --------------------------------------------------------
 
-(defn- contexts-to-patch
-  "The bounded contexts startup would bring up to the shape it writes: of
-  those it ensures (the declared ones it can read, `states`, and the admin
-  context when `config` has it ensured), the ones whose `blob_bytes.bytes`
-  isn't on `STORAGE EXTERNAL` yet (§279). Sorted, as skilj lists them."
-  [ds {:keys [identity-provider key-provider]} states]
-  (let [admin access/admin-context
-        admin? (and (or identity-provider key-provider) (not (contains? states admin))
-                    (context/find-context ds admin)
-                    (try (context/check-shape! ds admin) true
-                         (catch clojure.lang.ExceptionInfo _ false)))]
-    (->> (concat (for [[bc [state]] states :when (= :stored state)] bc) (when admin? [admin]))
-         (filter #(context/blob-storage-outdated? ds %))
-         sort vec)))
-
-(defn preflight
-  "What skilj-clj's startup would change or refuse in the database `ds`,
-  found reading only - skilj-clj's counterpart of skilj's preflight
-  (§249). skilj-clj applies the global migrations and records the schema
-  level, but of skilj's bounded-context patches applies only the blob
-  storage one (§279), to `to-patch`: a declared context that predates the
-  shape it writes in any other way is refused (`outdated_bounded_context`),
-  for a current skilj (Rust) instance to upgrade. `{:verdict :up-to-date|
-  :upgrade-needed|:refused :refusals [{:code :detail}] :summary}`, the
-  summary worded as skilj's."
-  [ds outdated to-patch]
-  (let [{:keys [refusals pending level-recorded? min-level-recorded?]} (migrate/inspect ds)
-        refusals (into refusals (for [[_ detail] (sort-by key outdated)]
-                                  {:code "outdated_bounded_context" :detail detail}))
-        upgrade? (or (seq pending) (not level-recorded?) (not min-level-recorded?) (seq to-patch))
-        parts (concat (for [{:keys [code]} refusals] (str "refused: " code))
-                      (when (seq pending) [(str (count pending) " global migration(s) pending")])
-                      (when-not level-recorded? [(str "schema level " migrate/schema-level " not recorded yet")])
-                      (when-not min-level-recorded?
-                        [(str "minimum compatible schema level " migrate/schema-level " not recorded yet")])
-                      (when (seq to-patch)
-                        [(str (count to-patch) " bounded context(s) to patch: " (str/join ", " to-patch))]))]
-    {:verdict (cond (seq refusals) :refused upgrade? :upgrade-needed :else :up-to-date)
-     :refusals refusals
-     :summary (if (seq parts) (str/join "; " parts) "nothing")}))
-
 (defn- preflight-findings
-  "The preflight's refusals and verdict as findings, where no finding says
-  it already."
-  [findings {:keys [verdict refusals summary]}]
-  (concat
-   (for [{:keys [code detail]} refusals
-         :when (not (has-code? findings code))]
-     (error code (str "preflight: " detail)))
-   (when (= :upgrade-needed verdict)
-     [(info "schema_upgrade_pending" (str "startup upgrades the schema: " summary))])))
+  "skilj's `embed_preflight`: the inspection's refusals as errors where no
+  finding says it already, its unknowns as notes, and an upgrade it finds
+  as a note - an error when startup is configured to refuse it."
+  [findings {:keys [verdict refusals unknown] :as report} schema-changes]
+  (let [findings (reduce (fn [findings {:keys [code detail]}]
+                           (if (has-code? findings code)
+                             findings
+                             (conj findings (error code (str "preflight: " detail)))))
+                         findings refusals)
+        findings (into findings (for [{:keys [check reason]} unknown]
+                                  (info "not_checked" (str "preflight: " check ": " reason))))]
+    (cond-> findings
+      (and (= :upgrade-needed verdict) (= :refuse schema-changes))
+      (conj (error "schema_upgrade_required"
+                   (str "the schema needs upgrading and startup is configured not to change it"
+                        " (:schema-changes :refuse): " (preflight/summary report))))
+      (and (= :upgrade-needed verdict) (not= :refuse schema-changes))
+      (conj (info "schema_upgrade_pending" (str "startup upgrades the schema: " (preflight/summary report)))))))
 
 (defn- database-checks
   "Everything doctor checks against the database `ds`, after the `findings`
@@ -468,7 +434,6 @@
         reads (into {} (for [bc (keys contexts)] [bc (if nothing-stored? [[:new]] (read-context ds bc))]))
         states (update-vals reads first)
         findings (reduce push findings (sort-by :bounded-context (keep second (vals reads))))
-        outdated (into {} (for [[bc [_ f]] reads :when (= "outdated_bounded_context" (:code f))] [bc (:message f)]))
         each (fn [findings kind k f]
                (reduce (fn [findings [bc d]]
                          (let [state (get states bc)]
@@ -489,8 +454,8 @@
         findings (if nothing-stored? findings (reduce push findings (stored-blind-tag-findings ds config)))
         findings (if nothing-stored? findings (reduce push findings (data-key-findings ds config)))
         findings (reduce push findings (command-warnings contexts (if nothing-stored? {} (stored-tag-keys ds contexts states))))
-        report (preflight ds outdated (if nothing-stored? [] (contexts-to-patch ds config states)))]
-    [(reduce push findings (preflight-findings findings report)) report]))
+        report (preflight/inspect ds)]
+    [(preflight-findings findings report (:schema-changes config)) report]))
 
 ;; --- the report -----------------------------------------------------------------------
 
@@ -556,11 +521,6 @@
   (array-map "severity" (clojure.core/name severity) "code" code "bounded_context" bounded-context
              "kind" kind "name" name "fields" fields "message" message "hint" hint "guide" guide))
 
-(defn- preflight-json [{:keys [verdict refusals summary]}]
-  (array-map "verdict" (str/replace (name verdict) "-" "_")
-             "refusals" (mapv (fn [{:keys [code detail]}] (array-map "code" code "detail" detail)) refusals)
-             "summary" summary))
-
 (defn report-json
   "The report as JSON, laid out as skilj's `Report::to_json`: its fields in
   their order, two spaces per level."
@@ -568,7 +528,7 @@
   (json/write-pretty (array-map "version" version
                                 "database" (str/replace (name database) "-" "_")
                                 "findings" (mapv finding-json findings)
-                                "preflight" (some-> preflight preflight-json))
+                                "preflight" (some-> preflight preflight/report->json-value))
                      ""))
 
 (defn- finding-text [{:keys [severity code bounded-context kind name fields message hint guide]}]
@@ -586,9 +546,9 @@
   [{:keys [database findings preflight]}]
   (let [count-of (fn [s] (count (filter #(= s (:severity %)) findings)))]
     (str (apply str (map #(str (finding-text %) "\n") findings))
-         (when-let [{:keys [verdict summary]} preflight]
+         (when-let [{:keys [verdict] :as report} preflight]
            (str "preflight: " ({:up-to-date "UpToDate" :upgrade-needed "UpgradeNeeded" :refused "Refused"} verdict)
-                ": " summary "\n"))
+                ": " (preflight/summary report) "\n"))
          "doctor: " (count-of :error) " error(s), " (count-of :warning) " warning(s), " (count-of :info)
          " note(s); database " (if (= :checked database) "checked" "not checked"))))
 

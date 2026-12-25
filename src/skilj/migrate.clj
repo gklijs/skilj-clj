@@ -32,7 +32,9 @@
   "skilj's SCHEMA_LEVEL this port reads and writes."
   2)
 
-(def upgraded-by "skilj-clj 0.1.0")
+(def release "skilj-clj's version, which it records the schema level with." "0.1.0")
+
+(def upgraded-by (str "skilj-clj " release))
 
 (defn- migration [file]
   (let [[_ version description] (re-matches #"(\d+)_(.*)\.sql" file)
@@ -53,15 +55,15 @@
     (.update crc (.getBytes ^String database-name "UTF-8"))
     (* 0x3d32ad9e (.getValue crc))))
 
-(defn- relation-exists? [conn name]
+(defn relation-exists? [conn name]
   (:e (db/query-one conn ["SELECT to_regclass(?) IS NOT NULL AS e" name])))
 
-(defn- recorded-level [conn]
+(defn recorded-level [conn]
   (when (relation-exists? conn "skilj_schema_compatibility")
-    (db/query-one conn ["SELECT level, min_compatible_level, upgraded_by
+    (db/query-one conn ["SELECT level, min_compatible_level, upgraded_by, upgraded_at
                          FROM skilj_schema_compatibility WHERE id = 1"])))
 
-(defn- compatibility-refusal
+(defn compatibility-refusal
   "skilj's `compatibility_refusal`: the schema_too_new a database a newer
   skilj declared this level too old for gets, or nil."
   [recorded unknown-versions]
@@ -77,7 +79,7 @@
                                       (str "a release that applied migration " (first unknown-versions)
                                            " and recorded no compatibility level")))))
 
-(defn- applied-migrations [conn]
+(defn applied-migrations [conn]
   (when (relation-exists? conn "_sqlx_migrations")
     (db/query conn ["SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version"])))
 

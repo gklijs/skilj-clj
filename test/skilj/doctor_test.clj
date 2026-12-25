@@ -15,6 +15,7 @@
             [skilj.encryption :as enc]
             [skilj.graphql-test :as gt]
             [skilj.json :as json]
+            [skilj.preflight :as preflight]
             [wallet.core :as wallet])
   (:import (java.io StringWriter)
            (java.time Duration)))
@@ -307,6 +308,12 @@
 
 (defn- with-code [report code] (filter #(= code (:code %)) (:findings report)))
 
+(defn- preflight-of
+  "The report's preflight as verdict, refusals and summary."
+  [report]
+  (when-let [p (:preflight report)]
+    {:verdict (:verdict p) :refusals (:refusals p) :summary (preflight/summary p)}))
+
 (deftest a-database-nothing-started-on-is-clean-with-the-upgrade-pending
   (with-database
     (let [report (online {"wallet" wallet/context})]
@@ -317,7 +324,7 @@
     (skilj/stop! (start! {"wallet" wallet/context}))
     (let [report (online {"wallet" wallet/context})]
       (is (empty? (:findings report)) (doctor/report-text report))
-      (is (= {:verdict :up-to-date :refusals [] :summary "nothing"} (:preflight report))))))
+      (is (= {:verdict :up-to-date :refusals [] :summary "nothing"} (preflight-of report))))))
 
 (deftest what-is-stored-refuses-alike
   (with-database
@@ -426,9 +433,10 @@
         (db/execute! ds ["UPDATE skilj_schema_compatibility SET level = 99, min_compatible_level = 99"])
         (let [report (online {"wallet" wallet/context})]
           (is (= :refused (get-in report [:preflight :verdict])))
-          (is (= ["schema_too_new" "outdated_bounded_context"] (map :code (get-in report [:preflight :refusals]))))
-          (is (= "refused: schema_too_new; refused: outdated_bounded_context" (get-in report [:preflight :summary])))
-          (is (= 1 (count (with-code report "outdated_bounded_context"))) (doctor/report-text report))
+          (is (= ["schema_too_new"] (map :code (get-in report [:preflight :refusals]))))
+          (is (= "refused: schema_too_new; 1 bounded context(s) to patch: wallet" (:summary (preflight-of report))))
+          (is (= ["column projection_partition_progress.partition_count integer null"]
+                 (:missing (first (filter #(= "wallet" (:name %)) (get-in report [:preflight :bounded-contexts]))))))
           (is (str/starts-with? (:message (first (with-code report "schema_too_new"))) "preflight: the database was upgraded by"))
           (is (= "schema_too_new" (start-error {:database-url gt/*url* :contexts {"wallet" wallet/context}}))))
         (finally (db/close-datasource ds))))))
@@ -453,7 +461,7 @@
         (is (some? (:compression (old-row))) "a row stored before is compressed")
         (let [report (online {"wallet" wallet/context})]
           (is (= {:verdict :upgrade-needed :refusals [] :summary "1 bounded context(s) to patch: wallet"}
-                 (:preflight report)))
+                 (preflight-of report)))
           (is (= ["schema_upgrade_pending"] (map :code (:findings report))) (doctor/report-text report)))
         (is (= "x" (storage)) "the doctor changes nothing")
         (let [before (files)]
@@ -462,7 +470,7 @@
           (is (= before (files)) "the table isn't rewritten")
           (is (= {:n 60000} (select-keys (old-row) [:n])) "and the row stored before still reads")
           (is (some? (:compression (old-row))) "as it was stored"))
-        (is (= {:verdict :up-to-date :refusals [] :summary "nothing"} (:preflight (online {"wallet" wallet/context}))))
+        (is (= {:verdict :up-to-date :refusals [] :summary "nothing"} (preflight-of (online {"wallet" wallet/context}))))
         (finally (db/close-datasource ds))))))
 
 (deftest doctor-writes-nothing

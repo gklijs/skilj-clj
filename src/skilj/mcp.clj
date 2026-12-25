@@ -1018,8 +1018,9 @@
                                 {"severity" (name severity) "code" (:code f) "bounded_context" (:bounded-context f)
                                  "kind" (:kind f) "name" (:name f) "fields" (:fields f) "message" (:message f)
                                  "hint" (:hint f) "guide" (:guide f)}))
-              "preflight" (when-let [{:keys [verdict summary]} (:preflight report)]
-                            {"verdict" (str/replace (name verdict) "-" "_") "summary" summary})}))})
+              "preflight" (when-let [{:keys [verdict] :as preflight} (:preflight report)]
+                            {"verdict" (str/replace (name verdict) "-" "_")
+                             "summary" ((requiring-resolve 'skilj.preflight/summary) preflight)})}))})
 
 ;; --- the server ----------------------------------------------------------------------
 

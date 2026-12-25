@@ -89,7 +89,10 @@
     (blind/config-refusals contexts (some? blind-index-key))
     (agent-tool-refusals contexts)
     (agent/endpoint-refusals (:agent-endpoint config) identity-provider)
-    (caught #(federation/options (:graphql-federation config))))))
+    (caught #(federation/options (:graphql-federation config)))
+    (when-not (contains? #{nil :apply :refuse} (:schema-changes config))
+      [{:code :invalid-config :fields []
+        :message (str ":schema-changes is :apply (the default) or :refuse, not " (pr-str (:schema-changes config)))}]))))
 
 (defn ->ex-info
   "The ex-info `start!` throws for `refusal`."

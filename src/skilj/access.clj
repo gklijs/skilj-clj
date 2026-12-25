@@ -96,7 +96,7 @@
   {"level" (name level) "can_read_sensitive" (boolean can-read-sensitive) "scope" scope
    "capabilities" (vec (sort capabilities)) "delegable" (vec (sort delegable))})
 
-(defn- history-held?
+(defn history-held?
   "Whether the recorded history of a grant ends with it held - skilj's
   `fold_access_events(..).held`."
   [connectable role-id bounded-context]
@@ -129,16 +129,31 @@
                    (record! tx "AccessBaselined" role_id bounded_context nil (grant-details (row->grant row)))
                    true)))))))
 
+(defn ensure-admin-context!
+  "skilj's `ensure_admin_bounded_context`: the admin bounded context,
+  created when it doesn't exist yet. An existing one is left to the upgrade
+  every context gets at startup."
+  [ds]
+  (when-not (context/find-context ds admin-context)
+    (context/ensure-context! ds admin-context)))
+
+(defn ensure-trail!
+  "skilj's `ensure_access_trail`, after every context's patches: the admin
+  context's events may be `skilj_recorded`, its event types are registered,
+  and every grant with no history yet gets a baseline."
+  [ds]
+  (widen-origin-kind! ds)
+  (register-admin-event-types! ds)
+  (let [n (baseline! ds)]
+    (when (pos? n) (log/infof "skilj: access trail: recorded the starting state of %d grants that had no history" n))))
+
 (defn ensure-admin!
   "The admin bounded context and its access trail, as skilj's startup
   ensures them: the context, its event types, and a baseline for every
   grant with no history yet."
   [ds]
-  (context/ensure-context! ds admin-context)
-  (widen-origin-kind! ds)
-  (register-admin-event-types! ds)
-  (let [n (baseline! ds)]
-    (when (pos? n) (log/infof "skilj: access trail: recorded the starting state of %d grants that had no history" n))))
+  (ensure-admin-context! ds)
+  (ensure-trail! ds))
 
 ;; --- roles -----------------------------------------------------------------------
 

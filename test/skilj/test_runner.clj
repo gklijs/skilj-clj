@@ -28,6 +28,7 @@
     skilj.vault-test
     skilj.s3-test
     skilj.doctor-test
+    skilj.upgrade-test
     skilj.local-test])
 
 (defn run [& _]

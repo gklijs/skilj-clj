@@ -12,7 +12,8 @@
             [skilj.projections :as projections]
             [skilj.retention :as retention]
             [skilj.scheduler :as scheduler]
-            [skilj.snapshots :as snapshots])
+            [skilj.snapshots :as snapshots]
+            [skilj.upgrade :as upgrade])
   (:import (java.sql Connection)
            (java.time Instant)
            (org.postgresql PGConnection PGNotification)))
@@ -78,12 +79,52 @@
         (log/warnf e "skilj: a subscription to %s failed at sequence %d; retrying" context
                    (inc @position))))))
 
+(defn- ensure-contexts-current!
+  "Every bounded context brought up to date before it's worked on, once per
+  process (docs/architecture.md §200): one an older instance created during
+  a rolling deploy, after this one's startup patched those it listed."
+  [ds]
+  (doseq [context (try (upgrade/contexts ds) (catch Exception _ nil))]
+    (try (upgrade/ensure-current! ds context)
+         (catch Exception e
+           (log/warnf e "skilj: bringing bounded context %s's schema up to date failed" (:name context))))))
+
+(def ^:private concurrent-index-interval-ms
+  "skilj's `CONCURRENT_INDEX_INTERVAL`."
+  60000)
+
+(defn- concurrent-index-tick!
+  "skilj's `concurrent_index_tick` (docs/architecture.md §256): the indexes
+  left to build or drop concurrently, one bounded context at a time - for
+  one an older instance provisioned, or an interrupted build left invalid.
+  A failure is the context's: a deadlock or lock timeout is retried next
+  tick, a context deleted meanwhile skipped, and one whose tables this
+  role doesn't own warned about once (`not-owner`) and left to the
+  schema's owner."
+  [ds running not-owner]
+  (doseq [name (try (upgrade/pending-concurrent-index-work ds)
+                    (catch Exception e (log/warn e "skilj: looking for indexes to build concurrently failed") nil))
+          :while @running
+          :when (not (contains? @not-owner name))]
+    (try (upgrade/build-concurrent-indexes! ds name #(not @running))
+         (catch Exception e
+           (let [^java.sql.SQLException sql (loop [e e] (cond (instance? java.sql.SQLException e) e
+                                                              (and e (.getCause ^Throwable e)) (recur (.getCause ^Throwable e))))
+                 state (some-> sql .getSQLState)]
+             (case state
+               ("40P01" "55P03") (log/infof "skilj: concurrent index build for %s retrying next tick: %s" name (ex-message e))
+               "42501" (do (log/warnf (str "skilj: this instance's role may not build bounded context %s's indexes;"
+                                           " run the migration as the schema owner: %s") name (ex-message e))
+                           (swap! not-owner conj name))
+               (when (db/query-one ds ["SELECT 1 AS e FROM bounded_contexts WHERE name = ?" name])
+                 (log/warnf e "skilj: concurrent index build for %s failed" name))))))))
+
 (defn start!
   "Starts the worker; returns a function that stops it. Scheduled event
   types are raised at most every `:scheduler-interval-ms`."
   [{:keys [ds contexts subscriptions poll-interval-ms scheduler-interval-ms instance-id key-service
           payload-limits tick-deadlines retention collect-blobs blob-collection-interval-ms
-          master-keys master-key-interval-ms]
+          master-keys master-key-interval-ms index-first-wait-ms]
     :or {poll-interval-ms 1000 scheduler-interval-ms 1000}}]
   (let [running (atom true)
         ;; Once a minute (more often only when the grace is shorter), never
@@ -128,6 +169,7 @@
                (when tick-deadlines
                  (try (tick-deadlines)
                       (catch Exception e (log/warn e "skilj: a deadline tick failed"))))
+               (ensure-contexts-current! ds)
                (let [contexts (with-tenants ds contexts)]
                  (catch-up-projections! ds contexts)
                  (catch-up-snapshots! ds contexts))
@@ -154,10 +196,28 @@
                    (log/warn e "skilj: background worker lost its connection; reconnecting")
                    (try (Thread/sleep (long poll-interval-ms))
                         (catch InterruptedException _ (reset! running false))))))))
-         "skilj-worker")]
-    (.setDaemon thread true)
-    (.start thread)
+         "skilj-worker")
+        ;; A thread of its own, as skilj's concurrent_indexes task: a build
+        ;; can take minutes on a large table. In skilj's default mode
+        ;; startup just built them, so the first tick waits an interval;
+        ;; with :schema-changes :refuse it built none, and it runs at once.
+        index-thread
+        (Thread.
+         (fn []
+           (let [not-owner (atom #{})]
+             (try
+               (Thread/sleep (long (or index-first-wait-ms concurrent-index-interval-ms)))
+               (while @running
+                 (concurrent-index-tick! ds running not-owner)
+                 (Thread/sleep (long concurrent-index-interval-ms)))
+               (catch InterruptedException _ nil))))
+         "skilj-concurrent-indexes")]
+    (doseq [^Thread t [thread index-thread]]
+      (.setDaemon t true)
+      (.start t))
     (fn []
       (reset! running false)
       (.interrupt thread)
-      (.join thread 5000))))
+      (.interrupt index-thread)
+      (.join thread 5000)
+      (.join index-thread 5000))))

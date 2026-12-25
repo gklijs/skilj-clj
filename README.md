@@ -36,7 +36,7 @@ The database is the contract, and this port writes it the way skilj does:
 | | |
 |---|---|
 | Global schema | skilj's migration files, verbatim, recorded in `_sqlx_migrations` with sqlx's SHA-384 checksums under sqlx's advisory lock, plus the `skilj_schema_compatibility` row (level 2). Either side may migrate a database first. |
-| Bounded context schema | `bc_<name>`, provisioned from DDL captured with `pg_dump` from a schema skilj provisioned (one variant for PostgreSQL 15–18, one for 19+). A context created by Clojure is byte for byte the schema Rust creates. |
+| Bounded context schema | `bc_<name>`, provisioned from DDL captured with `pg_dump` from a schema skilj provisioned (one variant for PostgreSQL 15–18, one for 19+). A context created by Clojure is byte for byte the schema Rust creates. One an older skilj created, back to v0.0.1, is upgraded at startup with skilj's own patches (see "Upgrading a database"). |
 | Events and commands | Same rows: payload JSON compact with sorted keys and numbers written as skilj writes them (see the spec's derive_tags number rule), 32-hex ids, `causation_id` = the command's id, `consistency_tags`, `consistency_boundary`, `consistency_query`, gapless sequences allocated under the `sequence` row lock. Tags are indexed by skilj's own trigger. |
 | Consistency | Same tag derivation, including the text a number becomes (checked against 600 recorded serde_json outputs), query items (`event_types`, `tags`, `latest`) and boundary, ported from `payload_json`/`event_store`. An optimistic read and decide, then the lock, a re-check for conflicting events and, if any, a new decision. |
 | Idempotency keys | `idempotency_keys`, per command type and client, as skilj does. |
@@ -754,11 +754,46 @@ a usage error; `examples/wallet/doctor.clj` (`clojure -M:example-doctor`) is one
 again (`local_postgres_in_use` when a server runs on it), also when interrupted: Ctrl-C or
 SIGTERM stops the server it started and exits 130, as skilj's does.
 
-It differs from skilj's where skilj-clj's startup does. skilj-clj registers as the system, with
-no reconciliation role, so no grant is checked. Its preflight is skilj-clj's own: the global
-migrations and schema level `start!` applies, the bounded contexts whose blob storage it sets,
-and the declared bounded contexts it refuses as outdated, with skilj's codes and wording, but
-not skilj's full inventory of its own upgrade steps.
+The report's `:preflight` is the database's inspection (`skilj.preflight/inspect`, see
+"Upgrading a database"), its refusals and unknowns forwarded as findings as skilj forwards
+them. It differs from skilj's where skilj-clj's startup does. skilj-clj registers as the
+system, with no reconciliation role, so no grant is checked, and skilj's preview of each
+registration in the preflight (`registrations`) is left empty: the findings cover the
+registrations.
+
+## Upgrading a database
+
+A bounded context an older skilj provisioned, back to v0.0.1, is brought up to the shape a
+current one has by `start!`, with skilj's own patches, in skilj's order and with skilj's SQL
+(`skilj.upgrade`, docs/architecture.md §158, §159, §249 and §256 in skilj): about forty-five
+on every bounded context, those that find nothing to do reading only the catalog. Those that
+rewrite rows rewrite them as skilj's do: the tag dictionary built from every event's tags,
+protected external source content scrubbed, duplicate parked deliveries deleted, idempotency
+keys keyed by client, and the scoping tags of pending proposals and parked deliveries
+derived. The indexes on tables that grow with traffic are built with `CREATE INDEX
+CONCURRENTLY`, and the worker builds those left over, for a context an older instance
+created later or a build cut short, every minute. Two instances, Rust or Clojure, may
+upgrade one database at once.
+
+```clojure
+(require '[skilj.preflight :as preflight])
+(def report (preflight/inspect ds))         ; reads only, in one snapshot
+(:verdict report)                           ; :up-to-date, :upgrade-needed or :refused
+(println (preflight/report-text report))    ; or (preflight/report-json report), laid out as skilj's
+(preflight/migrate! "postgres://..." {:lock-timeout (java.time.Duration/ofSeconds 5)})
+(skilj/start! (assoc config :schema-changes :refuse))
+```
+
+`inspect` is skilj's upgrade preflight: the global migrations, the schema level, the admin
+context's access trail, and each bounded context against the shape skilj recorded
+(`resources/skilj/sql/bounded_context_shape.txt`, skilj's own file), with the patches that
+rewrite rows, the locks each takes and the rows they touch (estimates, or exact with
+`{:exact-counts? true}`). On one database it reports what skilj's reports, field by field.
+`migrate!` does what startup does to the schema and nothing else, for a deploy job; with
+`:lock-timeout` a step waiting on a lock gives up, the steps before it stay committed, and a
+rerun completes. An instance started with `:schema-changes :refuse` refuses a schema that
+needs upgrading (`schema_upgrade_required`) and leaves the concurrent index builds to its
+worker.
 
 ## Local mode: an embedded Postgres
 
@@ -861,16 +896,13 @@ tool's own code against each deployment, and the script compares what the tool s
 - **Rebuilds use the same tables on both sides.** Either side can start a rebuild the
   other staged. While it builds, every instance that declares the projection folds it
   forward, and whichever one sees it caught up promotes it.
-- A context provisioned by an older skilj is refused (`:outdated-bounded-context`) until a
-  current skilj has started against it once and patched it. The one patch skilj-clj applies
-  itself is the blob storage above.
+- **Either side upgrades a context the other's older release left.** They patch alike and
+  take the same locks, so they may start on one database at once.
 
 ## Not ported (yet)
 
-The Rust library is much larger than this port. Not here: skilj's upgrade preflight with its
-explicit migration step (the doctor's preflight is skilj-clj's own, smaller one). The tables
-for it exist, since the schema is skilj's, and Rust instances keep using them. skilj's broker
-bridges need no port: they run against skilj-clj's REST surface as they are (see "The REST
+The Rust library is much larger than this port; `specs/STATUS.md` lists what's missing.
+skilj's broker bridges need no port: they run against skilj-clj's REST surface as they are (see "The REST
 surface"). Neither do skilj-tui, skilj-inspector and skilj-temporal (see "skilj's Rust
 tools"). `specs/STATUS.md` has the details, by the specification's rule names.
 
@@ -926,6 +958,12 @@ scripts/local-mode-interop.sh ~/projects/skilj
 
 # local mode as root (the system's Postgres), in a postgres:19 container
 scripts/local-mode-root.sh ~/projects/skilj
+
+# the upgrade and the preflight: skilj's preflight (builds scripts/preflight-probe with cargo,
+# or takes one built as PREFLIGHT_PROBE) and skilj-clj's on old, refused and empty databases,
+# the same old contexts upgraded by the Rust demo server and by skilj-clj (pg_dump, via docker),
+# and both starting on old contexts at once
+scripts/upgrade-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 ```
 
 The local mode tests in `mvn test` need PostgreSQL 19.0.0 in `~/.theseus/postgresql` (the
@@ -946,7 +984,10 @@ When skilj's bounded-context shape changes, regenerate the DDL templates from a 
 current skilj provisioned, on PostgreSQL 15–18 and on 19:
 `scripts/capture-bounded-context-ddl.sh <url-pg17> <url-pg19>`. The global migrations in
 `resources/skilj/migrations` must stay byte-identical copies of skilj-core's. New ones are
-added to `skilj.migrate/migration-files`.
+added to `skilj.migrate/migration-files`. So must the upgrade's SQL and skilj's recorded
+shape in `resources/skilj/sql` (skilj-core's `src/db/sql`) and the old schemas the tests
+upgrade: `scripts/check-sql-in-sync.sh ~/projects/skilj`. A new bounded-context patch in skilj
+is ported into `skilj.upgrade`, in skilj's order.
 
 ## License
 

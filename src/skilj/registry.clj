@@ -23,7 +23,8 @@
             [skilj.blind :as blind]
             [skilj.blobs :as blobs]
             [skilj.scoping-tags :as scoping]
-            [skilj.stances :as stances]))
+            [skilj.stances :as stances]
+            [skilj.upgrade :as upgrade]))
 
 (defn- json-array [s] (or (json/read-str s) []))
 
@@ -556,6 +557,9 @@
       (throw (ex-info (str name " is one of skilj's built-in event types; rename your type, or declare"
                            " :retractions/:doubts on the bounded context so skilj-clj registers the built-in one")
                       {:skilj/error :reserved-event-type-name :bounded-context context}))))
+  ;; skilj adds the column the first time an instance registers there
+  ;; (§104); a context an older skilj made and the upgrade patched lacks it.
+  (upgrade/ensure-registration-version-columns! ds context)
   (let [event-types (concat event-types (stances/declarations definition))
         changed (jdbc/with-transaction [tx ds]
                   (check-active! tx context event-types command-types projections)

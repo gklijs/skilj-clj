@@ -34,6 +34,7 @@
             [skilj.json :as json]
             [skilj.master-keys :as master-keys]
             [skilj.migrate :as migrate]
+            [skilj.preflight :as preflight]
             [skilj.projections :as projections]
             [skilj.query :as q]
             [skilj.refusals :as refusals]
@@ -46,6 +47,7 @@
             [skilj.snapshots :as snapshots]
             [skilj.tokens :as tokens]
             [skilj.upcast :as upcast]
+            [skilj.upgrade :as upgrade]
             [skilj.worker :as worker]))
 
 ;; Decisions and query items, for decide functions and command types.
@@ -92,8 +94,9 @@
    :deadline-retention (get options :deadline-retention retention/default-deadline-retention)})
 
 (defn start!
-  "Connects, migrates, creates and registers the declared bounded contexts,
-  and starts the background worker.
+  "Connects, migrates, upgrades every bounded context an older skilj left
+  behind (skilj.upgrade), creates and registers the declared bounded
+  contexts, and starts the background worker.
 
   Config:
     :database-url / :datasource   a postgres:// or jdbc: URL, a map, or a DataSource
@@ -101,6 +104,11 @@
                                   :snapshots [..]}} (see skilj.snapshots for snapshots)
     :client-id                    recorded as the client of every command (default \"skilj-clj\")
     :application-version          optional integer, skilj's registered_by_version
+    :schema-changes               :apply (default) upgrades the schema at start; :refuse
+                                  (skilj's SchemaChanges::Refuse) refuses a schema that needs
+                                  upgrading (schema_upgrade_required) and leaves the indexes
+                                  built concurrently to the worker - for instances started
+                                  after a deploy job ran skilj.preflight/migrate!
     :background?                  run the worker (default true)
     :poll-interval-ms             worker poll interval (default 1000)
     :scheduler-interval-ms        how often the worker raises scheduled event types (default 1000)
@@ -185,7 +193,8 @@
   ;; Everything skilj refuses before connecting, the first refusal thrown
   ;; (skilj.doctor reports them all).
   (refusals/check! options)
-  (let [rotation (master-keys/rotation-config (:master-key-rotation options))
+  (let [refuse? (= :refuse (:schema-changes options))
+        rotation (master-keys/rotation-config (:master-key-rotation options))
         contexts (snapshots/attach contexts)
         ds (db/datasource (or datasource database-url
                               (throw (ex-info "start! needs :database-url or :datasource"
@@ -197,25 +206,34 @@
                                            (:dispatch_template (db/query-one ds ["SELECT dispatch_template FROM bounded_contexts
                                                                                   WHERE name = ?" c])))))]
     (try
+      ;; skilj's build(), in its order (docs/architecture.md §249): the
+      ;; global migrations, the admin context, every bounded context's
+      ;; patches and the indexes built concurrently, the access trail
+      ;; (whose event types need the patched columns), and then the level
+      ;; this holds recorded.
+      ;; With :schema-changes :refuse (skilj's SchemaChanges::Refuse) a
+      ;; schema that needs upgrading is refused first, and the indexes
+      ;; built concurrently are left to the background.
+      (when refuse? (preflight/refuse-unless-up-to-date! ds))
       (migrate/migrate! ds)
-      (doseq [[name _] contexts]
-        (context/ensure-context! ds name))
-      ;; Before the types, which map the blind keys (docs/architecture.md §205).
-      (let [pending (blind/check-stored! ds blind-index)]
-        (doseq [[c {:keys [blind-tags]}] (sort-by key contexts), d (sort-by :tag-key blind-tags)]
-          (blind/register! ds blind-index c d))
-        (blind/rotate! ds blind-index pending))
-      (doseq [[name definition] contexts]
-        (registry/register-context! ds name definition application-version))
+      (access/ensure-admin-context! ds)
+      (upgrade/upgrade-contexts! ds {:concurrent-indexes? (not refuse?)})
+      (access/ensure-trail! ds)
       (migrate/record-schema-level! ds)
-      ;; The master-key trail lives in the admin context, which skilj's
-      ;; startup always ensures.
-      (when (or identity-provider key-provider) (access/ensure-admin! ds))
       (let [key-service (some-> key-provider (enc/key-service (:legacy-encryption-master-key options)))]
         (when key-service
           ;; Refuses data keys this process could not read, then records the
           ;; default key's version in use.
           (master-keys/check-encryption-keys! ds key-service))
+        (doseq [[name _] contexts]
+          (context/ensure-context! ds name))
+        ;; Before the types, which map the blind keys (docs/architecture.md §205).
+        (let [pending (blind/check-stored! ds blind-index)]
+          (doseq [[c {:keys [blind-tags]}] (sort-by key contexts), d (sort-by :tag-key blind-tags)]
+            (blind/register! ds blind-index c d))
+          (blind/rotate! ds blind-index pending))
+        (doseq [[name definition] contexts]
+          (registry/register-context! ds name definition application-version))
       (let [subscriptions (atom {})
             engine {:ds ds
                     :owns-datasource? (nil? datasource)
@@ -257,7 +275,8 @@
                                  :key-service (:key-service engine) :blind-index (:blind-index engine) :payload-limits (:payload-limits engine)
                                  :poll-interval-ms poll-interval-ms
                                  :scheduler-interval-ms scheduler-interval-ms
-                                 :instance-id (:instance-id engine)})))))
+                                 :instance-id (:instance-id engine)
+                                 :index-first-wait-ms (when refuse? 0)})))))
       (catch Throwable t
         (when (nil? datasource) (db/close-datasource ds))
         (throw t)))))

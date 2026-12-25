@@ -1,0 +1,20 @@
+# Prints skilj's own upgrade preflight (skilj_core::preflight::inspect,
+# docs/architecture.md §249) of a database as JSON: what a skilj instance
+# would change in it, bounded context by bounded context. Used to check
+# that what skilj-clj's upgrade leaves is what skilj expects, and that
+# skilj-clj's inspection reports what skilj's does. Build it inside an
+# extract of the skilj commit to compare with, as <dir>/skilj-clj/scripts/preflight-probe
+# next to <dir>/skilj, with that commit's Cargo.lock copied in:
+#   CARGO_TARGET_DIR=<a target dir> cargo build --offline --manifest-path scripts/preflight-probe/Cargo.toml
+#   preflight-probe <database url> [exact] [text]
+# The skilj checkout path is fixed below; edit it if yours lives elsewhere.
+[package]
+name = "preflight-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+skilj-core = { path = "../../../skilj/skilj-core" }
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"

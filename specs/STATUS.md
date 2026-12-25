@@ -193,8 +193,8 @@ listed here as a gap.
   GraphQL lists a rendered payload's `blobs`. The bytes are kept in skilj's
   `PostgresBlobStore` table, or a `BlobStore` of the application's. Its `bytes` column is
   `STORAGE EXTERNAL` (docs/architecture.md §279): provisioned so, and set so at startup on a
-  context skilj-clj ensures (the declared ones, and the admin context) that predates it,
-  changing only the column's metadata, as skilj's `ensure_blob_tables` does. A download's
+  context that predates it, changing only the column's metadata, as skilj's
+  `ensure_blob_tables` does. A download's
   access check reads the records of a page of 100 references together, as skilj's
   `blob_access_for_mapping` and `blob_access_for_token` do. Checked against skilj-core's own
   upload and read (`scripts/encryption-interop.sh`) and against the Rust demo server's REST and
@@ -387,6 +387,28 @@ listed here as a gap.
     type refused, and the read cursors left behind.
 
   Both deployments showed the same.
+- The bounded-context upgrade and the upgrade preflight (skilj's `upgrade_bounded_context`,
+  `preflight::inspect` and `preflight::migrate`, docs/architecture.md §158, §159, §249 and §256,
+  outside the spec): `start!` patches every bounded context in the database with skilj's
+  patches, in skilj's order and with skilj's SQL, so one an older skilj provisioned, back to
+  v0.0.1, reaches the current shape with its rows rewritten as skilj rewrites them (the tag
+  dictionary, the source content scrub, the parked delivery dedupe, the idempotency key
+  rescope and the scoping tags); builds the indexes of §256 concurrently, refusing duplicate
+  open proposals (`schema_upgrade_required`); and then sets up the access trail and records
+  the level, as `build()` does. A losing race to create an object runs the sequence again
+  under skilj's advisory lock. The worker brings a context an older instance created later up
+  to date on first touch (§200) and builds leftover concurrent indexes every minute.
+  `skilj.preflight/inspect` reports what startup would change, in one REPEATABLE READ, READ
+  ONLY snapshot retried for a context deleted meanwhile; `migrate!` takes a lock timeout;
+  `:schema-changes :refuse` is `SchemaChanges::Refuse`. The doctor's and the debugging MCP
+  server's preflight is this inspection. Checked against skilj's own: its v0.0.1 fixture upgraded
+  to a fresh context's shape (`test/skilj/upgrade_test.clj`); and with
+  `scripts/upgrade-conformance.sh`, skilj's `preflight::inspect` and skilj-clj's report alike
+  (JSON, exact counts and text) on old, refused and empty databases, the same old contexts
+  upgraded by the Rust demo server and by skilj-clj dump alike (`pg_dump`, schema and rows),
+  and both runtimes starting at once on old contexts finish and leave them up to date, on
+  PostgreSQL 17 and 19. The SQL and fixtures copied from skilj are kept identical by
+  `scripts/check-sql-in-sync.sh`.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -431,13 +453,11 @@ listed here as a gap.
   running says to start the application in local mode first, where skilj's says `cargo run`.
 - The doctor checks no grant: skilj-clj registers as the system, with no reconciliation role,
   so nothing is `skipped_no_access` for want of one, and skilj's notes on grants not checked
-  aren't given. Its preflight is skilj-clj's own: the global migrations and schema level
-  `start!` applies (`migration_failed`, `migration_checksum_mismatch`, `schema_too_new`), the
-  bounded contexts it patches (only the blob storage of §279, of the contexts it ensures), and
-  the declared bounded contexts it refuses as outdated (`outdated_bounded_context`), with skilj's
-  verdicts and summary wording, but not skilj's inventory of its own upgrade steps (§249); the
-  report's `preflight` is `{verdict, refusals, summary}` where skilj's is its full
-  `PreflightReport`. There is no `configure` step to fail (`configuration_failed`), and no
+  aren't given. Its preflight is the database's inspection, skilj's `preflight::inspect`
+  ported, without the builder preflight's preview of each registration: the report's
+  `registrations` is empty, where skilj's lists each type's outcome (`registered`, `updated`,
+  `rebuild_staged`, `kept_newer` and the rest); the doctor's findings cover the same
+  registrations. There is no `configure` step to fail (`configuration_failed`), and no
   `invalid_pool_size`. Without `DATABASE_URL`, local mode's settings are checked only when the
   config names no database either (or with `--local`, which checks local mode's data whatever
   the config names). Two different declarations under one
@@ -460,3 +480,12 @@ listed here as a gap.
 - `doctor --local` listens for interrupts with the JVM's signal handlers (`sun.misc.Signal`) and
   puts back the ones before it once its server has stopped, where skilj's tokio listeners stay
   installed; an interrupt after that ends the JVM as usual.
+- The bounded-context upgrade runs the contexts one after the other, where skilj's `build()`
+  runs sixteen at a time. And the upgrade that lost a race to create an object runs the
+  sequence again under the context's lock up to 100 times, where skilj stops at ten: on a
+  v0.0.1 context two skilj-clj instances starting together needed up to ten, as the lock
+  holder catches up and reaches the next object second again. Each loss is the other's
+  progress, and the other waits for the lock once it loses, so the losses stay bounded.
+- skilj-clj adds `registered_by_version` the first time it registers in a context an older
+  skilj made, whether or not it has an application version; skilj adds it only for an
+  instance with one (§104). Either way the inspection calls a missing one lazy.
