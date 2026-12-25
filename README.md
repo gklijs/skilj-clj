@@ -810,6 +810,30 @@ same data directories: each creates data the other starts, refuses to start what
 runs, finds the other's server for `mcp --local`, and waits for the other's turn.
 `scripts/local-mode-root.sh` checks the root backend in a container, both sides again.
 
+## skilj's Rust tools
+
+skilj's tools that talk to a deployment work with skilj-clj as they are, with no port:
+
+- **skilj-tui**, the operator console, is a GraphQL client. Give it skilj-clj's `/graphql` as
+  `--endpoint` and a Role's JWT as `--token`. Add `--graphql-prefix` when skilj-clj runs as a
+  federation subgraph.
+- **skilj-inspector** reads the database directly, so it reads skilj-clj's:
+  `DATABASE_URL=... skilj-inspector`, or `skilj-inspector mcp` to serve the same reads to an
+  agent.
+- **skilj-temporal** starts and signals Temporal workflows from the events it reads over the
+  REST routes. Give it skilj-clj's REST base URL and event read tokens that skilj-clj minted.
+
+`scripts/tools-conformance.sh` checks this. It starts the Rust demo server and skilj-clj, each
+alone on a fresh database, and writes the same to both. Then `scripts/tools-probe` drives each
+tool's own code against each deployment, and the script compares what the tool showed:
+
+- the TUI's screens, step by step through every tab: talking to each server directly, and
+  to each as a federation subgraph;
+- the inspector's console screens, what it decodes from each bounded context, and its MCP
+  answers;
+- what the Temporal bridge does against a Temporal test server: the workflows it starts and
+  signals, its retries, and where it leaves its read cursors.
+
 ## Running Rust and Clojure side by side
 
 - **Declare a shared projection in both, with the same fold, keys and initial state.** A sync
@@ -842,7 +866,8 @@ The Rust library is much larger than this port. Not here: skilj's upgrade prefli
 explicit migration step (the doctor's preflight is skilj-clj's own, smaller one). The tables
 for it exist, since the schema is skilj's, and Rust instances keep using them. skilj's broker
 bridges need no port: they run against skilj-clj's REST surface as they are (see "The REST
-surface"). `specs/STATUS.md` has the details, by the specification's rule names.
+surface"). Neither do skilj-tui, skilj-inspector and skilj-temporal (see "skilj's Rust
+tools"). `specs/STATUS.md` has the details, by the specification's rule names.
 
 ## Building and testing
 
@@ -873,6 +898,12 @@ scripts/encryption-interop.sh $SKILJ_TEST_DATABASE_URL
 # skilj's broker bridges against the Rust demo server and skilj-clj (builds
 # scripts/bridge-probe with cargo, or takes one built as BRIDGE_PROBE)
 scripts/bridge-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
+
+# skilj-tui, skilj-inspector and skilj-temporal against the Rust demo server and skilj-clj,
+# each on its own database (cargo build -p skilj-demo --bin server -p skilj-inspector first;
+# builds scripts/tools-probe with cargo, or takes one built as TOOLS_PROBE; uses the Temporal
+# test server skilj-temporal's tests download)
+scripts/tools-conformance.sh ~/projects/skilj $SKILJ_TEST_DATABASE_URL
 
 # the GraphQL surface, caller by caller against the Rust demo server's, on its own and as
 # a federation subgraph (CONFORMANCE_PART=direct or federated for one of them)

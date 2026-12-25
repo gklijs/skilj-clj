@@ -364,6 +364,23 @@ listed here as a gap.
   refusals; blob offload; and the outbound cycle, plain, partitioned, with a failing broker,
   with a token for another type and in another epoch. Both servers answer alike, and each
   stores the same events, parked deliveries and read cursors.
+- skilj's tools that talk to a deployment need no port either (outside the spec). skilj-tui
+  (docs/architecture.md §11) is a GraphQL client. skilj-inspector (§14) reads the database
+  directly, and so does `skilj-inspector mcp` (§262). skilj-temporal (§34) reads over skilj-rest's
+  routes through skilj-bridge. Each was checked with its own code against the Rust demo server
+  and against skilj-clj, each alone on a database of its own, after the same writes
+  (`scripts/tools-conformance.sh`):
+  - skilj-tui's screens, step by step through every tab: live events, querying events with
+    their stances and blob downloads, commands submitted, refused and off the schema,
+    projections, and parked deliveries retried, failing again and discarded. It was checked
+    directly and, with `--graphql-prefix`, against each as a federation subgraph.
+  - skilj-inspector's console screens, every bounded context as `skilj_core` decodes it, and
+    the answers of its database-only MCP tools.
+  - skilj-temporal's `poll_once` and `run_until` against a Temporal test server: the workflows
+    started and signalled, a signal retried until its workflow exists, a token for another
+    type refused, and the read cursors left behind.
+
+  Both deployments showed the same.
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
