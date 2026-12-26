@@ -86,6 +86,23 @@
     (sequential? x) (mapv mask x)
     :else x))
 
+(defn- errors-in-path-order
+  "A query's answer with its errors sorted by path. async-graphql resolves a
+  query's fields together (`FuturesUnordered`) and adds each field's error
+  as its future finishes, so skilj lists them in whatever order they finished:
+  two refused fields that each wait on the database come back either way
+  round. A mutation's root fields run one after the other, so its errors are
+  compared as they come. Errors without a path are ordered by the rest,
+  their locations among it."
+  [query operation-name answer]
+  (let [mutation? (re-find (if operation-name
+                             (re-pattern (str "\\bmutation\\s+" operation-name "\\b"))
+                             #"^\s*mutation\b")
+                           query)]
+    (cond-> answer
+      (and (not mutation?) (map? answer) (sequential? (get answer "errors")))
+      (update "errors" #(vec (sort-by (fn [e] [(pr-str (get e "path")) (pr-str e)]) %))))))
+
 (def ^:private document-filed
   (let [ref-schema {"type" "object" "properties" {"$blob" {"type" "string"} "sha256" {"type" "string"}
                                                   "size" {"type" "integer"} "media_type" {"type" "string"}}}]
@@ -670,7 +687,7 @@
                            ;; Both servers' values: they share the database, so either
                            ;; may list what the other wrote.
                            json/write-str (str/replace #"ZR|ZC" "%u") (str/replace #"(ctx|tn|tt|tx)_z[rc]" "$1_%l")
-                           json/read-str mask))
+                           json/read-str mask (->> (errors-in-path-order query nil))))
               ds (:ds app)
               before (positions ds)
               rust (answer rust-url "ZR")
@@ -756,7 +773,8 @@
               fed-clj (str "http://127.0.0.1:" (:port fed-server) "/graphql")
               answer (fn [to unique [_ who query vars op]]
                        (-> (gs/post to (callers who) query (some-> vars json/write-str (str/replace "%u" unique) json/read-str) op)
-                           json/write-str (str/replace #"ZR|ZC" "%u") json/read-str mask same-union-order))]
+                           json/write-str (str/replace #"ZR|ZC" "%u") json/read-str mask same-union-order
+                           (->> (errors-in-path-order query op))))]
           (try
             (doseq [[who jwt] callers]
               (let [rust (normalise-sdl (gs/sdl fed-rust jwt)) clj (normalise-sdl (gs/sdl fed-clj jwt))]

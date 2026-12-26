@@ -43,7 +43,8 @@ listed here as a gap.
   that consumes a sync projection the instance doesn't declare.
 - Partitioned catch-up of async projections (`:partition-count`), sharing partitions with
   skilj instances.
-- `QueryProjection`, in-process and without access checks.
+- `QueryProjection`, in-process without access checks (`projection`), and as a caller
+  (`query-projection`, see reads in process as a caller below).
 - `AuthoriseCommandTrigger`, `DryRunTriggerCommand` and `TriggerCommandBatch`, with the
   command token's credential, and `DryRunCommand` and `SubmitCommandBatch` in-process,
   without access checks.
@@ -409,6 +410,26 @@ listed here as a gap.
   and both runtimes starting at once on old contexts finish and leave them up to date, on
   PostgreSQL 17 and 19. The SQL and fixtures copied from skilj are kept identical by
   `scripts/check-sql-in-sync.sh`.
+- Reads in process as a caller (outside the spec's surfaces, which skilj serves over GraphQL and
+  REST only; skilj has no in-process reads). `skilj.core`'s `events`, `projection`,
+  `subscribe!` and `read-blob` read what is stored, as code that owns the data. Named with a
+  caller, the same reads are checked and answered as skilj's surfaces answer them, through the
+  same code:
+  - as a Role (`{:role-id ..}`, `{:external-subject ..}` or `{:jwt ..}`, looked up at each
+    read): `query-events` and `count-events` (`QueryEvents`, `CountEvents`), `query-projection`
+    (`QueryProjection`, with its required capability, owner scope, subject key and
+    `wait_for_sequence`), `subscribe!` with `:as` (`CreateAllEventsSubscription`,
+    `CreateEventTypeSubscription` and `DeliverToSubscriptions`: checked when subscribed, the
+    grant read again with each batch, and the subscription ended once it is gone or the
+    caller's JWT has expired), and
+    `read-blob` with `:as` (`BlobTransfer`);
+  - with an event read token's credential: `fetch-events`, `consume-events`,
+    `acknowledge-events!`, `search-used-tags` (`EventFetch`) and `read-blob` with `:credential`
+    (`TokenBlobTransfer`).
+
+  Payloads are rendered for the grant, refusals carry skilj's code and message, and a blob a
+  caller may not read is absent. Checked against the GraphQL and REST answers to the same
+  callers (`test/skilj/caller_reads_test.clj`).
 - `ConsistencyQueryIsWellFormed`, refused at start as skilj's `build()` refuses it
   (`invalid_consistency_query`), and a snapshot keyed by a blind tag erased with its subject
   (`blind_snapshot_conflict`).
@@ -417,9 +438,7 @@ listed here as a gap.
 
 ## Not yet
 
-- In-process, events are read and subscribed to without access checks.
-- A projection's owner tag key and required capability are enforced over GraphQL only;
-  in-process reads have no access checks.
+Nothing skilj implements.
 
 ## Known deviations
 

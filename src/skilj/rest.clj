@@ -641,7 +641,7 @@
 
 (defn- by-key [k rows] (into {} (map (juxt k identity)) rows))
 
-(defn- blob-readable-by-grant?
+(defn blob-readable-by-grant?
   "skilj's `blob_access_for_mapping`: some event (or, for an admin grant,
   command) referencing the blob shows it rendered for the grant - owner
   scope, private field grants - and for a blob with a subject the grant may
@@ -704,7 +704,7 @@
                                          :command-id command_id}
                             grants context))))))))))))
 
-(defn- blob-readable-by-token?
+(defn blob-readable-by-token?
   "skilj's `blob_access_for_token`: an event of the token's own type
   references it with the field visible under REST's redaction (private
   fields null); a blob with a subject never, since REST never decrypts."

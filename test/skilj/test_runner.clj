@@ -15,6 +15,7 @@
     skilj.slow-commands-test
     skilj.integration-test
     skilj.graphql-test
+    skilj.caller-reads-test
     skilj.graphql-limits-test
     skilj.federation-test
     skilj.agent-tools-test

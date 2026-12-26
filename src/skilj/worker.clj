@@ -66,18 +66,31 @@
                              (into-array String (keys contexts))])
                (catch Exception _ nil)))))
 
-(defn- feed-subscriptions! [ds subscriptions]
-  (doseq [[_ {:keys [context handler position]}] @subscriptions]
+(defn- feed-subscriptions!
+  "Hands each subscription the events after its position. One with a `:view`
+  (a caller's, see `skilj.caller-reads`) gets each batch through it, called
+  every tick, also without new events: `(view batch)` gives `[event shown]`
+  pairs, `shown` nil for an event the caller doesn't get, or throws. A throw
+  marked `:skilj/subscription-ended` ends the subscription, handing the
+  exception to its `:on-end`; any other is retried from the failed event."
+  [ds subscriptions]
+  (doseq [[id {:keys [context handler position view on-end]}] @subscriptions]
     (try
       (loop []
         (let [batch (events/read-events ds context {:after @position :limit 500})]
-          (doseq [e batch]
-            (handler e)
+          (doseq [[e shown] (if view (view batch) (map vector batch batch))]
+            (when shown (handler shown))
             (reset! position (:sequence e)))
           (when (= 500 (count batch)) (recur))))
       (catch Exception e
-        (log/warnf e "skilj: a subscription to %s failed at sequence %d; retrying" context
-                   (inc @position))))))
+        (if (:skilj/subscription-ended (ex-data e))
+          (when (contains? (first (swap-vals! subscriptions dissoc id)) id)
+            (log/infof "skilj: a subscription to %s ended: %s" context (.getMessage e))
+            (when on-end
+              (try (on-end e)
+                   (catch Exception x (log/warn x "skilj: a subscription's :on-end threw")))))
+          (log/warnf e "skilj: a subscription to %s failed at sequence %d; retrying" context
+                     (inc @position)))))))
 
 (defn- ensure-contexts-current!
   "Every bounded context brought up to date before it's worked on, once per

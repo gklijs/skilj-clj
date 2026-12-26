@@ -153,7 +153,7 @@
       (let [freed (atom false)] (fn [] (when (compare-and-set! freed false true) (swap! slots dec)))))
     (fn [])))
 
-(defn- start-position
+(defn start-position
   "skilj's `resolve_start`: `fromSequence` (checked against the epoch and
   the latest committed sequence) or the latest sequence."
   [ctx context from-sequence epoch]
@@ -166,7 +166,7 @@
                                  " - pass a sequence already read, or omit it to start from now"))))
     (or from-sequence latest)))
 
-(defn- active-context! [ctx context]
+(defn active-context! [ctx context]
   (when-not (= "active" (:status (db/query-one (ds ctx) ["SELECT status FROM bounded_contexts WHERE name = ?" context])))
     (throw (ex-info "archived" {:skilj/error :bounded-context-archived}))))
 
@@ -176,6 +176,31 @@
   [ctx context]
   (or (r/read-grant-of ctx context)
       (throw (r/grant-not-active))))
+
+(defn shown-events
+  "The events of `evs` (of `context`, as `skilj.events/read-events` gives
+  them) that the grant `gr` reaches, in order: every one without a scope,
+  else those of a type without an owner tag and those carrying the scope's
+  owner tag. Each as `[event rendered protections]`, `rendered` its payload
+  as the grant may see it and `protections` its type's."
+  [ctx context gr evs]
+  (when (seq evs)
+    (let [prot (r/event-type-protections (ds ctx) context)
+          grants (r/grantee-grants (ds ctx) context (:role-id gr))
+          scope (:scope gr)]
+      (into []
+            (keep (fn [e]
+                    (let [p (prot (:event-type e))
+                          owner (:owner p)]
+                      (when (or (nil? scope) (nil? owner)
+                                (some #(and (= owner (:key %)) (= scope (:value %))) (:tags e)))
+                        [e (r/render-event ctx gr context grants
+                                           {:payload (:payload-json e)
+                                            :metadata_client_id (get-in e [:metadata :client-id])
+                                            :sequence (:sequence e)
+                                            :protections p})
+                         p]))))
+            evs))))
 
 (defn- event-stream
   "The Publisher of the QueriedEvents of `context` after `start` that
@@ -192,21 +217,9 @@
                (when (seq batch)
                  (let [selected (filter selects? batch)]
                    (when (seq selected)
-                     (let [gr (fresh-grant! ctx context)
-                           prot (r/event-type-protections (ds ctx) context)
-                           grants (r/grantee-grants (ds ctx) context (:role-id gr))
-                           scope (:scope gr)]
-                       (doseq [e selected
-                               :let [owner (:owner (prot (:event-type e)))]
-                               :when (or (nil? scope) (nil? owner)
-                                         (some #(and (= owner (:key %)) (= scope (:value %))) (:tags e)))]
-                         (let [rendered (r/render-event ctx gr context grants
-                                                        {:payload (:payload-json e)
-                                                         :metadata_client_id (get-in e [:metadata :client-id])
-                                                         :sequence (:sequence e)
-                                                         :protections (prot (:event-type e))})]
-                           (emit! {"sequence" (:sequence e) "payload" rendered
-                                   "blobs" (r/blob-references rendered)}))))))
+                     (doseq [[e rendered] (shown-events ctx context (fresh-grant! ctx context) selected)]
+                       (emit! {"sequence" (:sequence e) "payload" rendered
+                               "blobs" (r/blob-references rendered)}))))
                  (reset! position (:sequence (peek batch)))
                  (when (= limit (count batch)) (recur)))))
            true))

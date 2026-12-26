@@ -602,24 +602,42 @@
            "size" (str (get reference "size")) "mediaType" (get reference "media_type")})
         ((requiring-resolve 'skilj.blobs/rendered-refs) rendered)))
 
+(defn queried-events
+  "skilj-graphql's `queryEvents` for the caller: each event of `context` the
+  caller's admin grant reaches, at most `:max-events-per-read`, as `[row
+  rendered]` - the row (`:sequence`, `:event_type_name`, `:protections` ..)
+  and its payload rendered for the grant. `args`: `:types` (none is every
+  type), `:tags` (TagInput maps, `\"key\"`, `\"value\"`, `\"plaintext\"`),
+  `:after`, `:up-to`, `:correlation-id`."
+  [ctx context {:keys [types tags after up-to correlation-id]}]
+  (let [gr (admin-grant! ctx context)
+        types (types-of! ctx context types)
+        tags (query-tags ctx context gr tags)
+        grants (grantee-grants (ds ctx) context (:role-id gr))
+        max (get-in ctx [:engine :max-events-per-read] 1000)]
+    (mapv (fn [row] [row (render-event ctx gr context grants row)])
+          (events-matching ctx context gr {:types types :tags tags :after after :up-to up-to
+                                           :correlation-id correlation-id :max max}))))
+
+(defn counted-events
+  "skilj-graphql's `countEvents` for the caller: how many events of
+  `context` the caller's admin grant reaches. `args` as `queried-events`'
+  `:types`, `:tags` and `:correlation-id`."
+  [ctx context {:keys [types tags correlation-id]}]
+  (let [gr (admin-grant! ctx context)
+        types (types-of! ctx context types)
+        tags (query-tags ctx context gr tags)]
+    (count (events-matching ctx context gr {:types types :tags tags :correlation-id correlation-id}))))
+
 (resolve! "queryEvents"
           (fn [ctx {:strs [boundedContext eventTypes tags afterSequence upToSequence correlationId]} _]
-            (let [gr (admin-grant! ctx boundedContext)
-                  types (types-of! ctx boundedContext eventTypes)
-                  tags (query-tags ctx boundedContext gr tags)
-                  grants (grantee-grants (ds ctx) boundedContext (:role-id gr))
-                  max (get-in ctx [:engine :max-events-per-read] 1000)]
-              (mapv (fn [row] (let [rendered (render-event ctx gr boundedContext grants row)]
-                                {"sequence" (:sequence row) "payload" rendered "blobs" (blob-references rendered)}))
-                    (events-matching ctx boundedContext gr {:types types :tags tags :after afterSequence :up-to upToSequence
-                                                            :correlation-id correlationId :max max})))))
+            (mapv (fn [[row rendered]] {"sequence" (:sequence row) "payload" rendered "blobs" (blob-references rendered)})
+                  (queried-events ctx boundedContext {:types eventTypes :tags tags :after afterSequence
+                                                      :up-to upToSequence :correlation-id correlationId}))))
 
 (resolve! "countEvents"
           (fn [ctx {:strs [boundedContext eventTypes tags correlationId]} _]
-            (let [gr (admin-grant! ctx boundedContext)
-                  types (types-of! ctx boundedContext eventTypes)
-                  tags (query-tags ctx boundedContext gr tags)]
-              (count (events-matching ctx boundedContext gr {:types types :tags tags :correlation-id correlationId})))))
+            (counted-events ctx boundedContext {:types eventTypes :tags tags :correlation-id correlationId})))
 
 (resolve! "searchUsedTags"
           (fn [ctx {:strs [boundedContext key prefix limit eventTypeName]} _]

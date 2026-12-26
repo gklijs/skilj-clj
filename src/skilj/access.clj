@@ -165,6 +165,12 @@
 
 (defn role [connectable id] (row->role (db/query-one connectable ["SELECT * FROM roles WHERE id = ?" id])))
 
+(defn active-role-of-subject
+  "The active Role whose external subject is `subject` (what a verified
+  JWT's subject claim resolves to), or nil."
+  [connectable subject]
+  (row->role (db/query-one connectable ["SELECT * FROM roles WHERE external_subject = ? AND status = 'active'" subject])))
+
 (defn roles [connectable] (mapv row->role (db/query connectable ["SELECT * FROM roles ORDER BY created_at, id"])))
 
 (defn active-superadmin? [connectable]
@@ -522,7 +528,5 @@
   `:unrecognised-subject` when there is none."
   [ds idp jwt]
   (let [{:keys [subject valid-until]} (verify-jwt idp jwt)]
-    (or (some-> (db/query-one ds ["SELECT * FROM roles WHERE external_subject = ? AND status = 'active'" subject])
-                row->role
-                (assoc :valid-until valid-until))
+    (or (some-> (active-role-of-subject ds subject) (assoc :valid-until valid-until))
         (fail :unrecognised-subject "no active Role's external_subject matches this JWT's subject claim"))))

@@ -19,6 +19,7 @@
             [skilj.agent-tools :as agent-tools]
             [skilj.blind :as blind]
             [skilj.blobs :as blobs]
+            [skilj.caller-reads :as caller-reads]
             [skilj.commands :as commands]
             [skilj.context :as context]
             [skilj.db :as db]
@@ -445,14 +446,16 @@
                  [:accepted :kind :reason])))
 
 (defn events
-  "Events of a bounded context in sequence order. `opts`: `:after`
+  "Events of a bounded context in sequence order, as stored and without
+  access checks (see `query-events` for a caller's read). `opts`: `:after`
   (exclusive, default -1), `:limit` (default 1000), `:types`."
   ([engine context] (events engine context {}))
   ([engine context opts] (events/read-events (:ds engine) context opts)))
 
 (defn matching-events
   "The events a query selects, e.g. `[{:event-types [\"Deposited\"] :tags
-  [{:key \"wallet\" :value \"w1\"}]}]`, in sequence order."
+  [{:key \"wallet\" :value \"w1\"}]}]`, in sequence order, without access
+  checks."
   [engine context query]
   (q/select-matching query (events/matching (:ds engine) context query)))
 
@@ -460,11 +463,91 @@
   (events/latest-sequence (:ds engine) context))
 
 (defn projection
-  "One projection instance's `{:state .. :as-of-sequence ..}`, or nil.
+  "One projection instance's `{:state .. :as-of-sequence ..}` as stored, or
+  nil, without access checks (see `query-projection` for a caller's read).
   `key` is \"\" for a projection without keys."
   ([engine context projection-name] (projection engine context projection-name ""))
   ([engine context projection-name key]
    (projections/state (:ds engine) context projection-name key)))
+
+;; Reads as a caller, with the checks skilj's GraphQL and REST surfaces make;
+;; see skilj.caller-reads for the callers and what an event shows them.
+
+(defn query-events
+  "The events of `context` the caller may read - skilj's QueryEvents, as
+  GraphQL's `queryEvents` answers it. The caller is `{:role-id ..}`,
+  `{:external-subject ..}` or `{:jwt ..}`, and needs an active admin grant
+  in `context`. `opts`: `:event-types` (none is every type), `:tags` (an
+  event carrying any of them: `{:key .. :value ..}`, with `:plaintext true`
+  to look a blind tag up by its plaintext), `:after`, `:up-to`,
+  `:correlation-id`. At most `:max-events-per-read` events, in sequence
+  order, and only those of the grant's owner when it has a scope. Each is
+  an event as `events` gives it, with its payload rendered for the grant and
+  `:blobs`. Throws ex-info with `:skilj/error` (`:grant-not-active`,
+  `:unknown-event-type`, `:too-many-tags`, `:unrecognised-subject` ..) and
+  `:skilj/code`."
+  ([engine caller context] (query-events engine caller context {}))
+  ([engine caller context opts] (caller-reads/query-events engine caller context opts)))
+
+(defn count-events
+  "How many events of `context` the caller's admin grant reaches - skilj's
+  CountEvents. `opts`: `:event-types`, `:tags` and `:correlation-id`, as
+  `query-events` takes them."
+  ([engine caller context] (count-events engine caller context {}))
+  ([engine caller context opts] (caller-reads/count-events engine caller context opts)))
+
+(defn query-projection
+  "A projection instance as the caller may read it - skilj's
+  QueryProjection, as GraphQL's `projection` answers it:
+  `{:state .. :as-of-sequence ..}`, the initial state for an instance
+  nothing has folded into. The caller (as `query-events` names it) needs an
+  active grant in `context`, at any level, holding the projection's
+  required capability (else it is `:unknown-projection`), and with a scope,
+  that owner's instance (`:grant-scope-mismatch`). A projection with a
+  `:subject-key` is decrypted for a grant that can read sensitive fields
+  or the Role that is the subject. `opts`: `:wait-for-sequence`, to wait
+  (up to `:projection-query-wait-timeout-ms`) until the projection has
+  folded that committed sequence."
+  ([engine caller context projection-name]
+   (query-projection engine caller context projection-name "" {}))
+  ([engine caller context projection-name key]
+   (query-projection engine caller context projection-name key {}))
+  ([engine caller context projection-name key opts]
+   (caller-reads/query-projection engine caller context projection-name key opts)))
+
+(defn fetch-events
+  "The events an event read token reads - skilj's FetchEvents, as
+  `GET /v1/events` answers it. `credential` is the token's
+  `<id>.<secret>`. `opts`: `:after` (a sequence, or a `:next-cursor`),
+  `:up-to`, `:epoch`, `:correlation-id`, `:filters` (`{:field ..
+  :operator .. :value ..}`, the operator `:greater-than` or
+  `\"greater_than\"`). Returns `{:events .. :next-cursor .. :epoch ..
+  :event-type ..}`: events of the token's type (of its owner, when it has a
+  scope), sensitive fields as stored and private fields null."
+  ([engine credential] (fetch-events engine credential {}))
+  ([engine credential opts] (caller-reads/fetch-events engine credential opts)))
+
+(defn consume-events
+  "The next events after an event read token's server-side cursor -
+  skilj's ConsumeEvents, as `GET /v1/events/consume` answers it. `opts`:
+  `:mode` (`:auto-advance` or `:manual-ack`, needed the first time), and
+  `:filters` as `fetch-events` takes them. Returns `{:events .. :epoch ..
+  :event-type ..}`."
+  ([engine credential] (consume-events engine credential {}))
+  ([engine credential opts] (caller-reads/consume-events engine credential opts)))
+
+(defn acknowledge-events!
+  "Moves an event read token's manual-ack cursor to `sequence` - skilj's
+  AcknowledgeEvents. `epoch`, when given, must be the current one."
+  ([engine credential sequence] (acknowledge-events! engine credential sequence nil))
+  ([engine credential sequence epoch] (caller-reads/acknowledge-events! engine credential sequence epoch)))
+
+(defn search-used-tags
+  "The values of tag `key` starting with `:prefix` that events of an event
+  read token's type carry - skilj's SearchUsedTags: `[{:key .. :value ..}]`,
+  in order, at most `:limit` (20 by default, never over 100)."
+  ([engine credential key] (search-used-tags engine credential key {}))
+  ([engine credential key opts] (caller-reads/search-used-tags engine credential key opts)))
 
 (defn catch-up!
   "Catches up every declared async projection, building rebuild and snapshot
@@ -724,17 +807,34 @@
   "Calls `(handler event)` for every event of `context`, in order, on the
   worker thread - events written by any instance, Rust or Clojure. `:from`
   is `:beginning`, `:latest` (default) or a sequence to start after. Returns
-  a function that unsubscribes."
+  a function that unsubscribes.
+
+  With `:as` a caller (as `query-events` names it), it is that caller's
+  subscription - skilj's CreateAllEventsSubscription, or with `:event-type`
+  CreateEventTypeSubscription, as GraphQL's `allEvents` and `eventsByType`
+  check them: an active grant in `context` at any level, the types known, a
+  `:from` sequence already committed (and `:epoch`, when given, the current
+  one), the bounded context active and the `:filters` (as `fetch-events`
+  takes them, with `:event-type` only) valid for the type, else it throws. `:event-types` narrows
+  `allEvents`. Each event is handed over as `query-events` renders it, for
+  the grant of the moment, and only those of the grant's owner when it has
+  a scope. Once the grant is gone, or a `:jwt` caller's JWT has expired (as
+  skilj closes a websocket connection then), the subscription ends, calling
+  `(on-end exception)` when `:on-end` is given."
   ([engine context handler] (subscribe! engine context handler {}))
-  ([engine context handler {:keys [from] :or {from :latest}}]
+  ([engine context handler {:keys [from on-end] :or {from :latest} :as opts}]
    (when-not (:stop-worker engine)
      (throw (ex-info "subscriptions need the background worker" {:skilj/error :no-worker})))
    (let [id (ids/token-id)
-         position (atom (case from
-                          :beginning -1
-                          :latest (events/latest-sequence (:ds engine) context)
-                          (long from)))]
-     (swap! (:subscriptions engine) assoc id {:context context :handler handler :position position})
+         {:keys [view] start :position} (when-let [caller (:as opts)]
+                                          (caller-reads/subscription engine caller context opts))
+         position (atom (cond
+                          view start
+                          (= :beginning from) -1
+                          (= :latest from) (events/latest-sequence (:ds engine) context)
+                          :else (long from)))]
+     (swap! (:subscriptions engine) assoc id (cond-> {:context context :handler handler :position position}
+                                               view (assoc :view view :on-end on-end)))
      (fn [] (swap! (:subscriptions engine) dissoc id)))))
 
 (defn rest-handler
@@ -786,13 +886,24 @@
                    :key-service (:key-service engine)})))
 
 (defn read-blob
-  "A blob's bytes - skilj's ReadBlob, in-process, so without access checks:
-  `{:reference .. :stream InputStream}`, the bytes checked against the
-  reference as they are read (an IOException at the end when they don't
-  match), or nil when there is no such blob, it was deleted or its subject
-  forgotten. Close the stream."
-  [engine context id]
-  (blobs/read-blob (:ds engine) (:blob-store engine) context id (:key-service engine)))
+  "A blob's bytes - skilj's ReadBlob: `{:reference .. :stream InputStream}`,
+  the bytes checked against the reference as they are read (an IOException
+  at the end when they don't match), or nil when there is no such blob, it
+  was deleted or its subject forgotten. Close the stream.
+
+  Without `opts`, in-process and so without access checks. With `:as` a
+  caller (as `query-events` names it) or `:credential` an event read
+  token's, decided as skilj-rest's `GET /v1/blobs/{boundedContext}/{id}`
+  decides it, a refusal answered as absence (nil): a Role's grant must show
+  the blob in some event referencing it (or, for an admin grant, a command),
+  as rendered for the grant, and for a blob with a subject the grant must
+  read that subject's sensitive fields; a token's, in an event of its own
+  type with private fields null, never one with a subject. An unknown Role
+  or credential, or a token of another kind, throws."
+  ([engine context id]
+   (blobs/read-blob (:ds engine) (:blob-store engine) context id (:key-service engine)))
+  ([engine context id opts]
+   (caller-reads/read-blob engine context id opts)))
 
 (defn collect-blobs!
   "Runs one blob collection pass now, rather than waiting for the worker:

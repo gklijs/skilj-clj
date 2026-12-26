@@ -368,7 +368,8 @@ them out of its state, or put it behind `:requires-capability`.
 `REQUIRES_CAPABILITY`), only a grant holding that capability reads the projection over
 GraphQL. For anyone else it doesn't exist: it isn't in their schema either. The declaration
 is stored when the projection is registered, replacing what was stored before, and a change
-to it needs no rebuild. In-process reads (`skilj/projection`) aren't checked.
+to it needs no rebuild. `skilj/projection` reads in process without checking it, and
+`skilj/query-projection` checks it as GraphQL does (see [Reading as a caller](#reading-as-a-caller)).
 
 **Blind tags.** A tag can hold a keyed hash of a field rather than the field, so a
 consistency query can keep a value unique (an email address, a national id) without the
@@ -503,17 +504,20 @@ stored or registered, and the steps run in the order given.
 | `(skilj/upload-blob! app ctx media-type bytes opts?)` | Uploads a blob (an InputStream, bytes or a string) and returns its reference. `opts`: `:subject-key` and `:subject-value` to encrypt it for a subject. |
 | `(skilj/put-secret-value! app ctx name value opts?)` | Stores the next version of a secret (`value` from `skilj/secret-value`), rotating the one before it. `opts`: `:expires-at`. Returns its metadata. `revoke-secret!` ends the active version. |
 | `(skilj/fetch-secret-value! app ctx name role-id)` | The secret's value as a `SecretValue` (`skilj/expose` for its text), for a Role granted it with `grant-secret-access!` (`revoke-secret-access!` ends that). `active-secret` and `active-secrets` give the metadata. |
-| `(skilj/read-blob app ctx id)` | `{:reference .. :stream ..}`, the bytes checked against the reference as they're read, or nil when the blob is gone. |
+| `(skilj/read-blob app ctx id opts?)` | `{:reference .. :stream ..}`, the bytes checked against the reference as they're read, or nil when the blob is gone. `opts`: `:as` a caller or `:credential` an event read token's, checked as `GET /v1/blobs/..` checks it (nil when refused). |
 | `(skilj/collect-blobs! app)` | One collection pass now, as the worker runs every minute: orphans past the grace deleted, deleted blobs' bytes removed. |
 | `(skilj/stop! app)` | Stops the worker and closes the pool. |
 | `(skilj/submit! app ctx command payload opts?)` | `opts`: `:idempotency-key`, `:correlation-id`, `:causation-id`, `:client-id`. Returns `:accepted`, `:rejected` or `:deduplicated`. Throws `ex-info` with `:skilj/error` for what isn't a decision (invalid payload, unregistered type, ...). |
 | `(skilj/dry-run app ctx command payload)` | What decide would say right now, writing nothing: `{:accepted true :events [..]}` or `{:accepted false :kind .. :reason ..}`, with the `:matching-events`. |
 | `(skilj/submit-batch! app ctx items)` | Submits `{:command-type :payload ...}` items in order, each answered as if sent alone; a refused one is `{:outcome :failed :error ..}` and the rest still run. Not a transaction. |
 | `(skilj/trigger! app credential payload opts?)` | Submits a command through a command token: the token names the type and is the client. `trigger-batch!` (`{:stop-at-first-failure true}`) and `dry-run-trigger` (only the decision) go with it. |
-| `(skilj/events app ctx {:after :limit :types})` | Events in sequence order. |
+| `(skilj/events app ctx {:after :limit :types})` | Events in sequence order, as stored and without access checks. |
 | `(skilj/matching-events app ctx query)` | The events a query selects, e.g. `[{:event-types [] :tags [{:key "wallet" :value "w1"}]}]`. |
-| `(skilj/projection app ctx name key?)` | `{:state .. :as-of-sequence ..}` of one instance (`key` is `""` for an unkeyed projection). |
-| `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. |
+| `(skilj/projection app ctx name key?)` | `{:state .. :as-of-sequence ..}` of one instance as stored (`key` is `""` for an unkeyed projection). |
+| `(skilj/subscribe! app ctx handler {:from :beginning\|:latest\|n})` | Calls `handler` for each event, in order, written by any instance. Returns an unsubscribe function. With `:as` a caller, see [Reading as a caller](#reading-as-a-caller). |
+| `(skilj/query-events app caller ctx opts?)`, `(skilj/count-events app caller ctx opts?)` | The events a Role's admin grant reaches, rendered for it, as GraphQL's `queryEvents` and `countEvents` answer. See [Reading as a caller](#reading-as-a-caller). |
+| `(skilj/query-projection app caller ctx name key? opts?)` | A projection instance as a Role's grant may read it, as GraphQL's `projection` answers. `opts`: `:wait-for-sequence`. |
+| `(skilj/fetch-events app credential opts?)` | The events an event read token reads, as `GET /v1/events` answers. `consume-events`, `acknowledge-events!` and `search-used-tags` are its other routes. |
 | `(skilj/catch-up! app)` | Catches up async projections, building rebuilds and snapshots now, and promotes caught-up rebuilds. `catch-up-snapshots!` does only the snapshots. |
 | `(skilj/snapshot app ctx name tag-value)` | A declared snapshot's stored row, `{:state .. :as-of-sequence .. :version .. :owner ..}`, or nil. |
 | `(skilj/run-master-keys! app)` | One check of the master keys' lifecycle now, as the worker runs it every `:check-interval` of `:master-key-rotation`: new provider versions recorded, a scheduled rotation, data keys rewrapped under the version in use, old versions retired after `:retire-after` (30 days), unused bounded-context keys deleted. |
@@ -528,6 +532,44 @@ stored or registered, and the steps run in the order given.
 
 Events handed to application code look like:
 `{:sequence 3 :event-type "Deposited" :payload {:wallet_id "w1" :amount 5} :tags [{:key "wallet" :value "w1"}] :metadata {:version 1 :client-id .. :created-at #inst .. :correlation-id .. :causation-id ..} :origin {:kind "command_triggered" :command-id 4} :bounded-context "wallet"}`.
+
+### Reading as a caller
+
+`events`, `projection` and `subscribe!` read what is stored, as application code that owns the data
+would. To read on behalf of someone, as skilj's GraphQL and REST surfaces do, name the caller. skilj
+has no in-process reads, so these answer what those surfaces answer, with the same checks and
+rendering, through the same code:
+
+```clojure
+;; a Role: by id, by the subject a verified JWT names, or by the JWT itself
+(skilj/query-events app {:external-subject "auth0|42"} "wallet" {:event-types ["Deposited"]})
+(skilj/query-projection app {:role-id role-id} "wallet" "Balance" "w1" {:wait-for-sequence 12})
+(skilj/subscribe! app "wallet" handler {:as {:jwt jwt} :from :beginning :on-end on-end})
+
+(skilj/read-blob app "wallet" blob-id {:as {:role-id role-id}})
+
+;; an event read token's credential
+(skilj/fetch-events app credential {:after next-cursor :filters [{:field "amount" :operator :greater-than :value "5"}]})
+(skilj/read-blob app "wallet" blob-id {:credential credential})
+```
+
+- A Role needs an active grant in the bounded context: an admin grant for `query-events` and
+  `count-events` (skilj's QueryEvents), any grant for `query-projection` and a subscription. A grant
+  with a scope reads only its owner's events and instances. A projection's required capability
+  hides it from a grant without it.
+- Sensitive fields are decrypted where the grant may read them (`canReadSensitive`, or the Role
+  is the subject). Private fields are null unless the Role is entitled, and an external event's
+  source content is `[redacted]` when its type has either. A token reads sensitive fields as
+  stored and private fields null.
+- A blob is read as `GET /v1/blobs/..` decides it: the caller must be shown it in some event
+  referencing it, and a blob it may not read is absent (nil).
+- The Role is looked up at each read, so a revoked grant or Role is refused at once. A
+  subscription reads the grant again with each batch, and once the grant is gone it ends and
+  calls `:on-end`. A subscription as `{:jwt ..}` also ends once the JWT has expired, as skilj
+  closes a websocket connection then.
+- Refusals are `ex-info` with `:skilj/error` and `:skilj/code`, skilj's code and message:
+  `:grant-not-active`, `:unknown-event-type`, `:unknown-projection`, `:grant-scope-mismatch`,
+  `:token-not-active` and so on.
 
 ## The REST surface
 

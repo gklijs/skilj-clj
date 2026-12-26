@@ -65,10 +65,13 @@
     (.start server)
     {:url (str "http://127.0.0.1:" (.getPort (.getAddress server)) "/jwks.json") :stop #(.stop server 0)}))
 
-(defn jwt [sub & [audience]]
+(defn jwt
+  "A JWT for `sub`, signed by the test identity provider, valid for an hour
+  or until `exp` (epoch seconds)."
+  [sub & [audience exp]]
   (let [input (str (b64 (.getBytes (json/write-str {"typ" "JWT" "alg" "RS256" "kid" "k1"}) "UTF-8")) "."
                    (b64 (.getBytes (json/write-str {"aud" (or audience "skilj") "iss" "test-issuer" "sub" sub
-                                                    "exp" (+ 3600 (quot (System/currentTimeMillis) 1000))})
+                                                    "exp" (or exp (+ 3600 (quot (System/currentTimeMillis) 1000)))})
                                    "UTF-8")))
         sig (doto (Signature/getInstance "SHA256withRSA") (.initSign (.getPrivate @key-pair))
               (.update (.getBytes input "UTF-8")))]
