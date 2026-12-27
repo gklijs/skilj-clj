@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  # Weekly, so a change in skilj that this port hasn't followed yet shows up
+  # even in a week without commits here.
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (PostgreSQL ${{ matrix.postgres }})
+    # The PostgreSQL releases local mode installs link against libxml2.so.2,
+    # which ubuntu-26.04 (now ubuntu-latest) no longer ships.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # One per bounded-context DDL variant: 15-18 and 19+.
+          - postgres: "17"
+            local-mode: false
+          # Local mode always runs PostgreSQL 19.0.0, so it is tested once.
+          - postgres: "19"
+            local-mode: true
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      SKILJ_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Let the local mode tests install PostgreSQL 19.0.0
+        if: matrix.local-mode
+        run: echo "SKILJ_TEST_LOCAL_MODE=1" >> "$GITHUB_ENV"
+      - run: mvn --batch-mode test
+        env:
+          # Local mode finds the PostgreSQL release through GitHub's API.
+          GITHUB_TOKEN: ${{ github.token }}
+
+  in-sync-with-skilj:
+    name: in sync with skilj
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with:
+          repository: gklijs/SkilJ
+          path: skilj
+      - run: scripts/check-spec-in-sync.sh skilj
+      - run: scripts/check-sql-in-sync.sh skilj
