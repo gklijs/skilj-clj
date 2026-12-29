@@ -56,6 +56,20 @@ jobs:
       - name: Let the local mode tests install PostgreSQL 19.0.0
         if: matrix.local-mode
         run: echo "SKILJ_TEST_LOCAL_MODE=1" >> "$GITHUB_ENV"
+      # an-existing-18-data-directory-stays-on-18 needs an earlier release's
+      # PostgreSQL 18.6.0 in ~/.theseus, which nothing else installs.
+      - name: Install PostgreSQL 18.6.0 for the 18 data directory test
+        if: matrix.local-mode
+        run: |
+          version=18.6.0
+          file="postgresql-$version-x86_64-unknown-linux-gnu.tar.gz"
+          base="https://github.com/theseus-rs/postgresql-binaries/releases/download/$version"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "$file" "$base/$file"
+          curl -fsSL -o "$file.sha256" "$base/$file.sha256"
+          sha256sum -c "$file.sha256"
+          mkdir -p "$HOME/.theseus/postgresql/$version"
+          tar -xzf "$file" --strip-components=1 -C "$HOME/.theseus/postgresql/$version"
       - run: mvn --batch-mode test
         env:
           # Local mode finds the PostgreSQL release through GitHub's API.
