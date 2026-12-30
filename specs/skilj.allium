@@ -966,6 +966,11 @@ variant SystemCreator : ContextCreator
 -- valid_* black boxes above, so a schema that stays inside the contract
 -- cannot address its way out of it.
 --
+-- When a leaf's own schema is a local $ref alias, those black boxes (and
+-- valid_private_fields, above rule RegisterEventType) follow fewer than
+-- eight hops - at most seven, rejecting eight or more or any cycle - since
+-- valid_schema permits recursive $ref definitions that never land on a leaf.
+--
 -- Schema evolution is separately constrained, and that one is enforced:
 -- see schema_is_backwards_compatible in the note above RegisterEventType.
 -- Its contract governs the top-level field only; a nested shape's own

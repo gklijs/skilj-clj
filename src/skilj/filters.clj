@@ -19,6 +19,7 @@
   At most 32 filters, a value at most 4096 characters, an is_like pattern
   at most 1024."
   (:require [clojure.string :as str]
+            [skilj.fields :as fields]
             [skilj.json :as json]
             [skilj.query :as q])
   (:import (java.net InetAddress)
@@ -39,27 +40,32 @@
 
 ;; --- validity ------------------------------------------------------------------
 
-(defn- type-name [t]
-  (cond (string? t) t
-        (sequential? t) (first (filter #(and (string? %) (not= "null" %)) t))))
-
 (defn- classify
   "skilj's `classify`: a field schema as `{:scalar type :format f}`, `:list`
-  (an array of scalars) or nil, following a `$ref` into `definitions`."
-  [schema definitions]
-  (if-let [ref (get schema "$ref")]
-    (some-> (get definitions (last (str/split ref #"/"))) (classify definitions))
-    (let [t (type-name (get schema "type"))]
-      (cond
-        (#{"string" "integer" "number" "boolean"} t) {:scalar t :format (let [f (get schema "format")] (when (string? f) f))}
-        (= "array" t) (when (#{"string" "integer" "number" "boolean"} (type-name (get-in schema ["items" "type"])))
-                        :list)))))
+  (an array of scalars) or nil, following fewer than `fields/max-ref-depth`
+  local `#/definitions/` `$ref` hops in `definitions`."
+  ([schema definitions] (classify schema definitions 0))
+  ([schema definitions depth]
+   (when (and (< depth fields/max-ref-depth) (map? schema))
+     (if (contains? schema "$ref")
+       (when (map? definitions)
+         (when-let [def-name (fields/ref-definition-name (get schema "$ref"))]
+           (when-let [target (get definitions def-name)]
+             (classify target definitions (inc depth)))))
+       (let [t (fields/type-name (get schema "type"))]
+         (cond
+           (#{"string" "integer" "number" "boolean"} t)
+           {:scalar t :format (let [f (get schema "format")] (when (string? f) f))}
+           (= "array" t)
+           (when (#{"string" "integer" "number" "boolean"}
+                  (fields/type-name (get-in schema ["items" "type"])))
+             :list)))))))
 
 (defn- resolve-field [properties definitions field]
   (if-let [[_ outer inner] (re-matches #"([^.]*)\.(.*)" field)]
-    (let [ref (get-in properties [outer "$ref"])
-          def-name (when (string? ref) (last (str/split ref #"/")))]
-      (when def-name (get-in definitions [def-name "properties" inner])))
+    (when (map? definitions)
+      (when-let [def-name (fields/ref-definition-name (get-in properties [outer "$ref"]))]
+        (get-in definitions [def-name "properties" inner])))
     (get properties field)))
 
 (defn- operator-valid? [kind operator]
@@ -86,7 +92,7 @@
            (every? #(<= (chars-count (:value %)) max-value-chars) filters)
            (let [parsed (try (json/read-str schema) (catch Exception _ nil))
                  properties (get parsed "properties")
-                 definitions (get parsed "definitions")]
+                 definitions (let [d (get parsed "definitions")] (when (map? d) d))]
              (and (map? properties)
                   (every? (fn [{:keys [field operator value]}]
                             (and (some-> (resolve-field properties definitions field)

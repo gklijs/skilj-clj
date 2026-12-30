@@ -15,18 +15,39 @@
   (cond (string? t) t
         (sequential? t) (first (filter #(and (string? %) (not= "null" %)) t))))
 
+(def max-ref-depth 8)
+
+(def ^:private definitions-prefix "#/definitions/")
+
+(defn ref-definition-name
+  "The unescaped definition name from a local `#/definitions/<name>` `$ref`
+  pointer, or nil if `ref` is not a string naming a single segment under
+  `#/definitions/`. Applies RFC 6901 unescaping (`~1` before `~0`)."
+  [ref]
+  (when (and (string? ref) (str/starts-with? ref definitions-prefix))
+    (let [escaped (subs ref (count definitions-prefix))]
+      (when (and (pos? (count escaped)) (not (str/includes? escaped "/")))
+        (-> escaped
+            (str/replace "~1" "/")
+            (str/replace "~0" "~"))))))
+
 (defn classify
-  "skilj's `classify`: `{:scalar type}`, `:list` or nil (`FieldKind::Other`)."
-  [field-schema definitions]
-  (if-let [ref (when (map? field-schema) (get field-schema "$ref"))]
-    (when (string? ref)
-      (some-> (get definitions (last (str/split ref #"/"))) (classify definitions)))
-    (let [t (when (map? field-schema) (type-name (get field-schema "type")))]
-      (cond
-        (#{"string" "integer" "number" "boolean"} t) {:scalar t}
-        (= "array" t) (when (#{"string" "integer" "number" "boolean"}
-                             (type-name (get-in field-schema ["items" "type"])))
-                        :list)))))
+  "skilj's `classify`: `{:scalar type}`, `:list` or nil (`FieldKind::Other`),
+  following fewer than `max-ref-depth` local `#/definitions/` `$ref` hops."
+  ([field-schema definitions] (classify field-schema definitions 0))
+  ([field-schema definitions depth]
+   (when (and (< depth max-ref-depth) (map? field-schema))
+     (if (contains? field-schema "$ref")
+       (when (map? definitions)
+         (when-let [def-name (ref-definition-name (get field-schema "$ref"))]
+           (when-let [target (get definitions def-name)]
+             (classify target definitions (inc depth)))))
+       (let [t (type-name (get field-schema "type"))]
+         (cond
+           (#{"string" "integer" "number" "boolean"} t) {:scalar t}
+           (= "array" t) (when (#{"string" "integer" "number" "boolean"}
+                                (type-name (get-in field-schema ["items" "type"])))
+                           :list)))))))
 
 (defn field-kind
   "skilj's `resolve_field_kind`: the kind of a (possibly dotted) field, nil
@@ -37,11 +58,11 @@
     (when (map? properties)
       (let [[outer inner] (str/split field #"\." 2)
             resolved (if inner
-                       (let [ref (get-in properties [outer "$ref"])]
-                         (when (string? ref)
-                           (get-in definitions [(last (str/split ref #"/")) "properties" inner])))
+                       (when (map? definitions)
+                         (when-let [def-name (ref-definition-name (get-in properties [outer "$ref"]))]
+                           (get-in definitions [def-name "properties" inner])))
                        (get properties field))]
-        (when resolved (classify resolved definitions))))))
+        (when resolved (classify resolved definitions 0))))))
 
 (defn has-properties? [parsed] (map? (get parsed "properties")))
 
