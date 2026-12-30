@@ -307,11 +307,39 @@
                (request p "DELETE" (str "keys/" key) nil)
                nil)}))
 
+(defn- valid-mount!
+  "Validates a Vault Transit mount path after trimming leading and trailing `/`
+  characters. Requires one or more `/`-separated segments, each 1 to 64 ASCII
+  characters matching `[A-Za-z0-9_.-]+` and neither `.` nor `..`."
+  [mount]
+  (when-not (string? mount)
+    (refused "vault-transit" (str "mount path " (pr-str mount) " must be a string")))
+  (let [trimmed (str/replace mount #"^/+|/+$" "")
+        segments (str/split trimmed #"/" -1)]
+    (when (or (str/blank? trimmed)
+              (some #(not (and (<= 1 (count %) 64)
+                               (not (#{"." ".."} %))
+                               (re-matches #"[A-Za-z0-9_.-]+" %)))
+                    segments))
+      (refused "vault-transit"
+               (str "mount path " (pr-str mount)
+                    " must contain one or more '/'-separated segments of 1 to 64 ASCII"
+                    " letters, digits, '_', '.' or '-', excluding '.' and '..'")))
+    trimmed))
+
 (defn vault-transit-provider
   "skilj's `VaultTransitProvider`: the Transit key `key` at `address`
   (`https://vault.example:8200`), authenticating with `token`. Its name is
   `vault-transit:<mount>/<key>`; a bounded context's own key `k` is the
-  Transit key `k` on the same mount. Options:
+  Transit key `k` on the same mount.
+
+  Validates `key` with `skilj.encryption/valid-key-name!` (1 to 64 ASCII
+  letters, digits, `-` or `_`) and validates `:mount` (after trimming leading
+  and trailing `/`) as one or more `/`-separated segments of 1 to 64 ASCII
+  characters matching `[A-Za-z0-9_.-]+`, excluding `.` and `..`. Invalid keys
+  or mounts throw `:encryption-key-provider-refused`.
+
+  Options:
 
   - `:mount`: the Transit engine's mount path, `transit` by default;
   - `:token-file`: a file a Vault Agent keeps a fresh token in, read again
@@ -322,7 +350,8 @@
 
   Each request times out after 10 seconds."
   [address key token & {:keys [mount token-file namespace http-client]}]
-  (let [mount (str/replace (or mount "transit") #"^/+|/+$" "")]
+  (enc/valid-key-name! key)
+  (let [mount (valid-mount! (if (nil? mount) "transit" mount))]
     (provider {:address (str/replace address #"/+$" "")
                :mount mount
                :key key

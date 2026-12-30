@@ -24,13 +24,15 @@
     skilj.blobs-test
     skilj.snapshots-test
     skilj.upcast-test
+    skilj.encryption-test
     skilj.master-keys-test
     skilj.secrets-test
     skilj.vault-test
     skilj.s3-test
     skilj.doctor-test
     skilj.upgrade-test
-    skilj.local-test])
+    skilj.local-test
+    skilj.deps-test])
 
 (defn run [& _]
   (apply require test-namespaces)

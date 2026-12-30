@@ -31,12 +31,16 @@
   (`wrap-batch`, `unwrap-batch` and `rewrap-batch` give the defaults)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [clojure.tools.logging :as log]
             [next.jdbc :as jdbc]
             [skilj.db :as db]
             [skilj.json :as json]
             [skilj.query :as q])
-  (:import (java.nio.charset StandardCharsets)
-           (java.nio.file Files StandardCopyOption)
+  (:import (java.nio ByteBuffer)
+           (java.nio.channels FileChannel)
+           (java.nio.charset StandardCharsets)
+           (java.nio.file CopyOption FileAlreadyExistsException FileSystemException Files Path StandardCopyOption StandardOpenOption)
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.security MessageDigest SecureRandom)
            (java.util Base64)
            (javax.crypto Cipher)
@@ -121,9 +125,15 @@
   {:latest (keyring-latest keyring) :min-decryption (get keyring "min_decryption_version" 1)})
 
 (defn- keyring-rotate
-  "skilj's `Keyring::rotate`: a new random version after the latest."
-  [keyring]
-  (update keyring "versions" (fnil conj []) {"version" (inc (keyring-latest keyring)) "key" (hex (random-bytes 32))}))
+  "skilj's `Keyring::rotate`: a new random version after the latest, refusing
+  to advance past `Integer/MAX_VALUE` (2147483647)."
+  ([keyring] (keyring-rotate "local" keyring))
+  ([provider keyring]
+   (let [latest (long (keyring-latest keyring))]
+     (when (>= latest (long Integer/MAX_VALUE))
+       (fail :encryption-key-provider-refused
+             (str "key provider " provider " refused: cannot rotate past version " Integer/MAX_VALUE)))
+     (update keyring "versions" (fnil conj []) {"version" (inc latest) "key" (hex (random-bytes 32))}))))
 
 (defn- keyring-retire-below
   "skilj's `Keyring::retire_below`: every version below `version` (at most
@@ -185,7 +195,7 @@
                                   false
                                   (do (swap! rings assoc key (new-keyring (random-bytes 32))) true)))
                  :versions (fn [] (keyring-versions (or (@rings key) (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist")))))
-                 :rotate (fn [] (keyring-latest (get (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-rotate r))) key)))
+                 :rotate (fn [] (keyring-latest (get (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-rotate name r))) key)))
                  :retire-below (fn [version]
                                  (swap! rings update key (fn [r] (when-not r (fail :encryption-key-provider-refused (str "key provider " name " refused: the key does not exist"))) (keyring-retire-below r version)))
                                  nil)
@@ -201,22 +211,126 @@
          (fail :encryption-key-provider-refused (str "key provider " name " refused: " (.getPath file)
                                                      ": not a skilj key file: " (.getMessage e))))))
 
-(defn- write-keyring! [^java.io.File file keyring]
-  (let [dir (.getParentFile (.getAbsoluteFile file))
-        tmp (io/file dir (str (.getName file) ".tmp." (hex (random-bytes 16))))]
+(def ^:private ^java.util.Set owner-only-options
+  #{StandardOpenOption/WRITE StandardOpenOption/CREATE_NEW})
+
+(def ^:private ^"[Ljava.nio.file.attribute.FileAttribute;" owner-only-attrs
+  (into-array FileAttribute
+              [(PosixFilePermissions/asFileAttribute
+                (PosixFilePermissions/fromString "rw-------"))]))
+
+(defn- open-owner-only
+  "Opens a new file at `path` for writing with `CREATE_NEW` and POSIX mode
+  `0600` (`rw-------`) from creation. Retries without POSIX attributes only
+  when the filesystem throws `UnsupportedOperationException`."
+  ^FileChannel [^Path path]
+  (try
+    (FileChannel/open path owner-only-options owner-only-attrs)
+    (catch UnsupportedOperationException _
+      (FileChannel/open path owner-only-options (make-array FileAttribute 0)))))
+
+(defn- format-keyring
+  "Formats `keyring` with serde_json's two-space pretty indentation."
+  ^String [keyring]
+  (str "{\n  \"versions\": [\n"
+       (str/join ",\n" (map (fn [{:strs [version key]}]
+                              (str "    {\n      \"version\": " version
+                                   (when key (str ",\n      \"key\": \"" key "\""))
+                                   "\n    }"))
+                            (get keyring "versions")))
+       "\n  ],\n  \"min_decryption_version\": " (get keyring "min_decryption_version") "\n}"))
+
+(defn- temp-keyring-path ^Path [^java.io.File file]
+  (let [dir (.getParentFile (.getAbsoluteFile file))]
     (.mkdirs dir)
-    ;; serde_json's to_string_pretty: two-space indents.
-    (spit tmp (str "{\n  \"versions\": [\n"
-                   (str/join ",\n" (map (fn [{:strs [version key]}]
-                                          (str "    {\n      \"version\": " version
-                                               (when key (str ",\n      \"key\": \"" key "\""))
-                                               "\n    }"))
-                                        (get keyring "versions")))
-                   "\n  ],\n  \"min_decryption_version\": " (get keyring "min_decryption_version") "\n}")
-          :encoding "UTF-8")
-    (try (Files/setPosixFilePermissions (.toPath tmp) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))
-         (catch Exception _ nil))
-    (Files/move (.toPath tmp) (.toPath file) (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))))
+    (.toPath (io/file dir (str (.getName file) ".tmp." (hex (random-bytes 16)))))))
+
+(defn- write-owner-only-file!
+  "Creates `path` atomically as an owner-only file, writes `content` in full
+  as UTF-8, calls `force(true)`, and deletes `path` if writing or syncing fails."
+  [^Path path ^String content]
+  (let [buf (ByteBuffer/wrap (.getBytes content StandardCharsets/UTF_8))]
+    (with-open [ch (open-owner-only path)]
+      (try
+        (while (.hasRemaining buf)
+          (.write ch buf))
+        (.force ch true)
+        (catch Throwable t
+          (try (Files/deleteIfExists path)
+               (catch Throwable cleanup (.addSuppressed t cleanup)))
+          (throw t))))))
+
+(defn- delete-if-exists! [^Path p]
+  (Files/deleteIfExists p))
+
+(defn- delete-temp-safely!
+  "Removes a temporary keyring file, suppressing cleanup failures onto `cause`
+  when one is already in flight."
+  [^Path tmp ^Throwable cause]
+  (try (delete-if-exists! tmp)
+       (catch Throwable cleanup
+         (if cause (.addSuppressed cause cleanup) (throw cleanup)))))
+
+(defn- delete-temp-quietly!
+  "Removes a temporary keyring file after publication or duplicate refusal,
+  logging cleanup failures so callers observe the primary outcome."
+  [^Path tmp]
+  (try (delete-if-exists! tmp)
+       (catch Throwable cleanup
+         (log/warn cleanup "failed to remove temporary keyring file" (str tmp)))))
+
+(defn- write-keyring! [^java.io.File file keyring]
+  (let [tmp (temp-keyring-path file)]
+    (write-owner-only-file! tmp (format-keyring keyring))
+    (try
+      (Files/move tmp (.toPath file) (into-array StandardCopyOption [StandardCopyOption/ATOMIC_MOVE]))
+      (catch Throwable t
+        (delete-temp-safely! tmp t)
+        (throw t)))))
+
+(defn- create-hard-link!
+  [^Path target ^Path tmp]
+  (Files/createLink target tmp))
+
+(defn- create-keyring!
+  "Publishes a new owner-only keyring to `file` without overwriting a file
+  created concurrently by another process such as Rust skilj. Writes and
+  fsyncs the complete `0600` keyring JSON to a temporary file, then links it
+  into place with `Files/createLink` and removes the temporary link quietly
+  (logging rather than throwing if unlink fails). When hard links are
+  unsupported (`UnsupportedOperationException` or any `FileSystemException`
+  other than `FileAlreadyExistsException`), publishes the already-fsynced
+  temporary file via non-replacing `Files/move` so readers never observe a
+  partial or truncated file. Returns true when this call created `file`, or
+  false when `file` already existed."
+  [^java.io.File file keyring]
+  (let [target (.toPath file)
+        tmp (temp-keyring-path file)]
+    (write-owner-only-file! tmp (format-keyring keyring))
+    (let [result (try
+                   (try
+                     (create-hard-link! target tmp)
+                     :linked
+                     (catch UnsupportedOperationException _ :fallback)
+                     (catch FileAlreadyExistsException _ :exists)
+                     (catch FileSystemException _ :fallback))
+                   (catch Throwable t
+                     (delete-temp-safely! tmp t)
+                     (throw t)))]
+      (case result
+        :linked (do (delete-temp-quietly! tmp)
+                    true)
+        :exists (do (delete-temp-quietly! tmp)
+                    false)
+        :fallback (try
+                    (Files/move tmp target (make-array CopyOption 0))
+                    true
+                    (catch FileAlreadyExistsException _
+                      (delete-temp-quietly! tmp)
+                      false)
+                    (catch Throwable t
+                      (delete-temp-safely! tmp t)
+                      (throw t)))))))
 
 (defn key-file-provider
   "skilj's `KeyFileProvider` on the key ring at `path` (created with a
@@ -232,14 +346,15 @@
                        (let [stem (str/replace (.getName file) #"\.[^.]*$" "")]
                          (make (io/file (.getParentFile (.getAbsoluteFile file)) (str stem "-" k ".json"))
                                (str "file:" k))))
-                :create (fn [] (if (.exists file)
-                                 false
-                                 (do (write-keyring! file (new-keyring (random-bytes 32))) true)))
+                :create (fn [] (locking key-file-lock
+                                 (if (.exists file)
+                                   false
+                                   (create-keyring! file (new-keyring (random-bytes 32))))))
                 :versions (fn [] (keyring-versions (read-keyring name file)))
                 ;; Read, add a version and write back atomically, under a lock
                 ;; file beside the ring, as skilj's KeyFileProvider changes it.
                 :rotate (fn [] (locking key-file-lock
-                                 (let [ring (keyring-rotate (read-keyring name file))]
+                                 (let [ring (keyring-rotate name (read-keyring name file))]
                                    (write-keyring! file ring)
                                    (keyring-latest ring))))
                 :retire-below (fn [version]

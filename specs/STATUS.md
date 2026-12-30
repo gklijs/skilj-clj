@@ -255,7 +255,10 @@ listed here as a gap.
 - The Vault Transit key provider (`VaultTransitProvider`, docs/architecture.md §230, §246,
   §250): `skilj.vault/vault-transit-provider` and `vault-transit-provider-from-env` (`VAULT_ADDR`,
   `VAULT_TOKEN` or `VAULT_TOKEN_FILE`, `VAULT_NAMESPACE`), a mount, a namespace and an HTTP client
-  of one's own. It uses Transit's batch `encrypt` and `decrypt`, and batch `rewrap` with
+  of one's own. Both constructors validate the initial key name (1 to 64 ASCII letters, digits,
+  `-` or `_`) and `:mount` (after trimming leading and trailing `/`, one or more `/`-separated
+  segments of 1 to 64 `[A-Za-z0-9_.-]+` characters excluding `.` and `..`), refusing invalid
+  values with `:encryption-key-provider-refused`. It uses Transit's batch `encrypt` and `decrypt`, and batch `rewrap` with
   `partial_failure_response_code`. Refusals are told apart as skilj does: a per-item error, or
   a 400 saying `encryption key not found`, is the key refusing the data key (retired for
   "too old"); any other 400, a 403 or a 404 is Vault refusing the request; a 5xx, a 429 or no
@@ -350,8 +353,11 @@ listed here as a gap.
   initialized with postgresql_embedded's `initdb` arguments and started with its `pg_ctl`
   ones, on 127.0.0.1 with fsync on. Releases are pinned per major (19.0.0, 18.6.0 for a data
   directory created on 18, any other major refused), installed as postgresql_embedded installs
-  them: the release by its tag on GitHub, its archive checked against the `.sha256`, unpacked
-  beside the install and renamed into `~/.theseus/postgresql/<version>`; the UTC time zone is
+  them: the release by its tag on GitHub, its archive verified against the `.sha256` (failing
+  closed before downloading the archive when the checksum asset is absent), unpacked beside the
+  install (rejecting absolute, root-escaping, root-targeting, and chained symbolic-link escapes,
+  and refusing to traverse symbolic-link ancestors or overwrite symbolic links for directories,
+  regular files, symlinks, or hard links) and renamed into `~/.theseus/postgresql/<version>`; the UTC time zone is
   checked by the build's layout. A start never stops a server it didn't start (`:in-use`, with
   the stop command), takes its turn, cleans up only what it made, and `:cleanup` removes only
   what the backend made; as root, the system's Postgres runs as the `postgres` user
@@ -496,7 +502,10 @@ Nothing skilj implements.
 - Local mode unpacks a PostgreSQL release with paths longer than 100 bytes in full, where
   postgresql_archive 0.22 names each file from its tar header alone and cuts them short (69
   files of the 19.0.0 build, Python modules and server headers among them). The server runs
-  from either install, and each runtime uses whichever is in `~/.theseus/postgresql`.
+  from either install, and each runtime uses whichever is in `~/.theseus/postgresql`. During
+  extraction, `untar!` refuses symbolic-link directory ancestors (for example, an entry `a/x`
+  following an earlier symbolic link `a -> b`) so archive extraction never traverses symbolic
+  links.
 - Local mode takes its turn on `<data_dir>.lock` with util-linux's (or BusyBox's) `flock`
   command, a child process holding the lock, since JDK 17 can't call `flock(2)`, which skilj's
   `File::lock` uses and Java's `fcntl` locks don't meet on Linux. Without the command on the
@@ -523,3 +532,8 @@ Nothing skilj implements.
   recorded on the row), where `skilj` (`#330`) answers `invalid_parked_delivery_request`
   (decoding errors on `request_json` already answer `invalid_parked_delivery_request` and
   are recorded on the row).
+- `key-file-provider`'s `:create` publishes its fsynced `0600` temporary file via
+  `Files/createLink` so concurrent startups never overwrite an existing key file. On
+  filesystems without hard links (`vfat`, CIFS, some FUSE mounts), it falls back to a
+  non-replacing `Files/move`, avoiding partial or torn files while sharing Rust
+  `KeyFileProvider::create_file`'s existence-check-then-rename window there.

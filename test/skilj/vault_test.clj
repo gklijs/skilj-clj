@@ -5,7 +5,8 @@
   creating, deleting and a token without the right; then the engine's
   lifecycle on Vault, against a real Postgres (SKILJ_TEST_DATABASE_URL).
   Skipped, with a `skipping:` line, when Docker can't start a container."
-  (:require [clojure.java.shell :as sh]
+  (:require [clojure.edn :as edn]
+            [clojure.java.shell :as sh]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc]
@@ -279,3 +280,51 @@
               (let [app (start)]
                 (try (is (= ["Ada" "Grace" "Barbara"] (names app)))
                      (finally (skilj/stop! app)))))))))))
+
+(deftest vault-transit-provider-validates-key-and-mount
+  (let [address "https://vault.example:8200"]
+    (testing "invalid initial key names are refused"
+      (doseq [bad-key ["" "../x" "a/b" "bad key" (apply str (repeat 65 "a")) nil 123 :skilj]]
+        (is (= :encryption-key-provider-refused
+               (error-of #(vault/vault-transit-provider address bad-key "tok")))
+            (str "expected refusal for key " (pr-str bad-key)))))
+    (testing "invalid :mount values are refused"
+      (doseq [bad-mount ["" "/" "///" "." ".." "a/../b" "a/./b" "a//b"
+                         "transit?x=1" "transit#f" "transit%20"
+                         (apply str (repeat 65 "m"))
+                         (str "team/" (apply str (repeat 65 "m")))
+                         false 123 :transit]]
+        (is (= :encryption-key-provider-refused
+               (error-of #(vault/vault-transit-provider address "skilj" "tok" :mount bad-mount)))
+            (str "expected refusal for mount " (pr-str bad-mount)))))
+    (testing "valid single- and multi-segment mounts and 64-char segments are accepted"
+      (let [seg64 (apply str (repeat 64 "m"))
+            key64 (apply str (repeat 64 "k"))]
+        (doseq [[mount expected] [[nil "vault-transit:transit/skilj"]
+                                  ["transit" "vault-transit:transit/skilj"]
+                                  ["/transit/" "vault-transit:transit/skilj"]
+                                  ["team-a/transit" "vault-transit:team-a/transit/skilj"]
+                                  ["prod_1.0/crypto-transit" "vault-transit:prod_1.0/crypto-transit/skilj"]
+                                  ["/team-a/prod_1.0/transit/" "vault-transit:team-a/prod_1.0/transit/skilj"]
+                                  [seg64 (str "vault-transit:" seg64 "/skilj")]]]
+          (is (= expected (:name (vault/vault-transit-provider address "skilj" "tok" :mount mount)))))
+        (is (= (str "vault-transit:transit/" key64)
+               (:name (vault/vault-transit-provider address key64 "tok"))))))
+    (testing "vault-transit-provider-from-env enforces the same key and mount validation"
+      (let [env (-> (into {} (System/getenv))
+                    (dissoc "VAULT_TOKEN_FILE" "VAULT_NAMESPACE")
+                    (assoc "VAULT_ADDR" address "VAULT_TOKEN" "tok"))
+            expr (pr-str '(do
+                            (require 'skilj.vault)
+                            (let [err (fn [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))]
+                              (pr {:bad-key (err #(skilj.vault/vault-transit-provider-from-env "../x"))
+                                   :bad-mount (err #(skilj.vault/vault-transit-provider-from-env "skilj" :mount "a/../b"))
+                                   :false-mount (err #(skilj.vault/vault-transit-provider-from-env "skilj" :mount false))
+                                   :valid-name (:name (skilj.vault/vault-transit-provider-from-env "skilj" :mount "team-a/transit"))}))))
+            {:keys [exit out err]} (sh/sh "java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-e" expr :env env)]
+        (is (zero? exit) (str "subprocess failed: " err))
+        (is (= {:bad-key :encryption-key-provider-refused
+                :bad-mount :encryption-key-provider-refused
+                :false-mount :encryption-key-provider-refused
+                :valid-name "vault-transit:team-a/transit/skilj"}
+               (edn/read-string (str/trim out))))))))

@@ -22,10 +22,11 @@
            (java.net ServerSocket)
            (java.nio.charset StandardCharsets)
            (java.nio.file Files LinkOption)
-           (java.nio.file.attribute PosixFilePermissions)
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.security MessageDigest)
            (java.sql DriverManager SQLException)
-           (java.util Properties)))
+           (java.util Properties)
+           (java.util.zip GZIPOutputStream)))
 
 ;; --- scratch ---------------------------------------------------------------------------
 
@@ -364,6 +365,181 @@
         (let [e (try (with-release sha #(install/install! "9.9.9" (io/file dir "postgresql" "9.9.9"))) nil
                      (catch clojure.lang.ExceptionInfo e e))]
           (is (= "version not found for '=9.9.9'" (ex-message e))))))))
+
+(defn- put-ascii! [^bytes buf off ^String s]
+  (let [bs (.getBytes s StandardCharsets/UTF_8)]
+    (System/arraycopy bs 0 buf (int off) (alength bs))))
+
+(defn- ustar-tar-gz
+  "Builds a gzip-compressed ustar archive from entry maps with :name, :type,
+  and optional :link, :content (bytes), and :mode."
+  [entries]
+  (let [raw (ByteArrayOutputStream.)]
+    (doseq [{:keys [name type link content mode] :or {link "" content (byte-array 0) mode 0644}} entries]
+      (let [header (byte-array 512)
+            ^bytes data content
+            size (alength data)
+            kind-byte (cond
+                        (= type \u0000) 0
+                        (char? type) (int type)
+                        :else (int type))]
+        (put-ascii! header 0 name)
+        (put-ascii! header 100 (format "%07o\u0000" mode))
+        (put-ascii! header 108 "0000000\u0000")
+        (put-ascii! header 116 "0000000\u0000")
+        (put-ascii! header 124 (format "%011o\u0000" size))
+        (put-ascii! header 136 "00000000000\u0000")
+        (dotimes [i 8] (aset-byte header (+ 148 i) (byte 32)))
+        (aset-byte header 156 (unchecked-byte kind-byte))
+        (put-ascii! header 157 link)
+        (put-ascii! header 257 "ustar\u0000")
+        (put-ascii! header 263 "00")
+        (let [checksum (reduce (fn [acc b] (+ acc (bit-and b 0xff))) 0 header)]
+          (put-ascii! header 148 (format "%06o\u0000 " checksum)))
+        (.write raw header)
+        (when (pos? size)
+          (.write raw data)
+          (let [pad (mod (- 512 (mod size 512)) 512)]
+            (when (pos? pad)
+              (.write raw (byte-array pad)))))))
+    (.write raw (byte-array 1024))
+    (let [gz (ByteArrayOutputStream.)]
+      (with-open [out (GZIPOutputStream. gz)]
+        (.write out (.toByteArray raw)))
+      (.toByteArray gz))))
+
+(deftest fetch-archive-fails-closed-without-sha256
+  (let [name (str "postgresql-0.0.1-" (install/target) ".tar.gz")
+        requests (atom [])
+        port-promise (promise)
+        server (http/run-server
+                (fn [{:keys [uri]}]
+                  (swap! requests conj uri)
+                  (let [base (str "http://127.0.0.1:" @port-promise)]
+                    (cond
+                      (= uri "/releases/tags/0.0.1")
+                      {:status 200 :headers {"content-type" "application/json"}
+                       :body (json/write-str {"tag_name" "0.0.1"
+                                              "assets" [{"name" (str name ".manifest.json") "browser_download_url" (str base "/manifest")}
+                                                        {"name" name "browser_download_url" (str base "/archive")}]})}
+                      (= uri "/archive") {:status 302 :headers {"location" (str base "/objects/archive")}}
+                      (= uri "/objects/archive") {:status 200 :body (ByteArrayInputStream. (byte-array 0))}
+                      :else {:status 404 :body "Not Found"})))
+                {:ip "127.0.0.1" :port 0 :legacy-return-value? false})]
+    (deliver port-promise (http/server-port server))
+    (try
+      (binding [install/*releases-api* (str "http://127.0.0.1:" (http/server-port server) "/releases")]
+        (let [e (try (install/fetch-archive "0.0.1")
+                     nil
+                     (catch clojure.lang.ExceptionInfo e e))]
+          (is (some? e) "fetch-archive must fail closed when .sha256 asset is absent")
+          (is (= (str "asset hash not found for asset '" name "'") (ex-message e)))
+          (is (not-any? #{"/archive" "/objects/archive"} @requests)
+              "archive must not be downloaded when .sha256 asset is missing")))
+      (finally (http/server-stop! server)))))
+
+(deftest untar-rejects-symlink-escape-and-follows-no-links
+  (with-scratch [dir "untar-security"]
+    (let [outside (doto (io/file dir "outside") .mkdirs)
+          outside-file (io/file dir "outside-file.txt")
+          outside-secret (io/file outside "secret.txt")
+          root-name "extract-root"
+          payload (.getBytes "evil" StandardCharsets/UTF_8)
+          ok-bytes (.getBytes "ok" StandardCharsets/UTF_8)
+          fresh-root! (fn [label]
+                        (let [r (doto (io/file dir label root-name) .mkdirs)]
+                          r))
+          assert-rejected! (fn [label root entries]
+                             (let [archive (ustar-tar-gz entries)
+                                   e (try (install/untar! archive root)
+                                          nil
+                                          (catch clojure.lang.ExceptionInfo e e))]
+                               (is (some? e) (str label ": expected untar! to reject archive"))
+                               (is (= "original" (slurp outside-file :encoding "UTF-8"))
+                                   (str label ": outside file must remain untouched"))
+                               (is (= ["secret.txt"] (vec (sort (.list outside))))
+                                   (str label ": no files or directories may be created outside root"))))]
+      (spit outside-file "original" :encoding "UTF-8")
+      (spit outside-secret "secret" :encoding "UTF-8")
+      (testing "symlink targets escaping root or targeting root itself are rejected"
+        (assert-rejected! "absolute symlink target"
+                          (fresh-root! "abs")
+                          [{:name "pkg/bin/evil" :type \2 :link (.getPath (io/file outside "pwn"))}])
+        (assert-rejected! "relative escaping symlink target"
+                          (fresh-root! "rel-esc")
+                          [{:name "pkg/d1/evil" :type \2 :link "../../outside"}])
+        (assert-rejected! "symlink traversing outside then back into root basename"
+                          (fresh-root! "bounce")
+                          [{:name "pkg/evil" :type \2 :link (str "../" root-name "/x")}])
+        (assert-rejected! "symlink targeting extraction root itself"
+                          (fresh-root! "root-target")
+                          [{:name "pkg/a/evil" :type \2 :link ".."}])
+        (assert-rejected! "chained symlinks escaping root (target first)"
+                          (fresh-root! "chain-target-first")
+                          [{:name "pkg/d1/d2/" :type \5 :mode 0755}
+                           {:name "pkg/d1/d2/s1" :type \2 :link "../../x"}
+                           {:name "pkg/d1/d2/s2" :type \2 :link "s1/../.."}])
+        (assert-rejected! "chained symlinks escaping root (reverse order)"
+                          (fresh-root! "chain-reverse")
+                          [{:name "pkg/d1/d2/" :type \5 :mode 0755}
+                           {:name "pkg/d1/d2/s2" :type \2 :link "s1/../.."}
+                           {:name "pkg/d1/d2/s1" :type \2 :link "../../x"}]))
+      (testing "entries through symlink ancestors or onto existing symlinks are rejected"
+        (let [plant! (fn [label]
+                       (let [r (fresh-root! label)]
+                         (Files/createSymbolicLink (.toPath (io/file r "symdir")) (.toPath outside) (make-array FileAttribute 0))
+                         (Files/createSymbolicLink (.toPath (io/file r "existing-link")) (.toPath outside-file) (make-array FileAttribute 0))
+                         r))]
+          (assert-rejected! "dir through symlink ancestor"
+                            (plant! "dir-via-sym")
+                            [{:name "pkg/symdir/newdir" :type \5 :mode 0755}])
+          (assert-rejected! "dir onto existing symlink"
+                            (plant! "dir-on-sym")
+                            [{:name "pkg/existing-link" :type \5 :mode 0755}])
+          (doseq [[label kind] [["reg-0" \0] ["reg-nul" \u0000] ["reg-7" \7]]]
+            (assert-rejected! (str label " through symlink ancestor")
+                              (plant! (str label "-via-sym"))
+                              [{:name "pkg/symdir/evil.txt" :type kind :content payload}])
+            (assert-rejected! (str label " onto existing symlink")
+                              (plant! (str label "-on-sym"))
+                              [{:name "pkg/existing-link" :type kind :content payload}]))
+          (assert-rejected! "symlink through symlink ancestor"
+                            (plant! "sym-via-sym")
+                            [{:name "pkg/symdir/newlink" :type \2 :link "ok"}])
+          (let [r (plant! "sym-on-sym")]
+            (assert-rejected! "symlink onto existing symlink"
+                              r
+                              [{:name "pkg/existing-link" :type \2 :link "ok"}])
+            (is (= (.toPath outside-file) (Files/readSymbolicLink (.toPath (io/file r "existing-link"))))))
+          (assert-rejected! "hard link destination through symlink ancestor"
+                            (plant! "hl-dst-via-sym")
+                            [{:name "pkg/ok.txt" :type \0 :content ok-bytes}
+                             {:name "pkg/symdir/hl" :type \1 :link "pkg/ok.txt"}])
+          (assert-rejected! "hard link destination onto existing symlink"
+                            (plant! "hl-dst-on-sym")
+                            [{:name "pkg/ok.txt" :type \0 :content ok-bytes}
+                             {:name "pkg/existing-link" :type \1 :link "pkg/ok.txt"}])
+          (let [r (plant! "hl-src-via-sym")]
+            (assert-rejected! "hard link source through symlink ancestor"
+                              r
+                              [{:name "pkg/hl" :type \1 :link "pkg/symdir/secret.txt"}])
+            (is (not (Files/exists (.toPath (io/file r "hl")) (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))))
+          (let [r (plant! "hl-src-symlink")]
+            (assert-rejected! "hard link source is a symlink"
+                              r
+                              [{:name "pkg/hl" :type \1 :link "pkg/existing-link"}])
+            (is (not (Files/exists (.toPath (io/file r "hl")) (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))))))
+      (testing "valid internal relative symlinks and hard links still unpack"
+        (let [r (fresh-root! "valid")
+              archive (ustar-tar-gz [{:name "pkg/lib/libpq.so.5" :type \0 :content (.getBytes "libpq" StandardCharsets/UTF_8)}
+                                     {:name "pkg/lib/libpq.so" :type \2 :link "libpq.so.5"}
+                                     {:name "pkg/bin/tool" :type \0 :content (.getBytes "tool" StandardCharsets/UTF_8) :mode 0755}
+                                     {:name "pkg/bin/tool-link" :type \1 :link "pkg/bin/tool"}])]
+          (install/untar! archive r)
+          (is (= "libpq" (slurp (io/file r "lib" "libpq.so.5") :encoding "UTF-8")))
+          (is (Files/isSymbolicLink (.toPath (io/file r "lib" "libpq.so"))))
+          (is (= "libpq.so.5" (str (Files/readSymbolicLink (.toPath (io/file r "lib" "libpq.so"))))))
+          (is (= "tool" (slurp (io/file r "bin" "tool-link") :encoding "UTF-8"))))))))
 
 ;; --- with a server ---------------------------------------------------------------------
 

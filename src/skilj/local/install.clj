@@ -23,10 +23,11 @@
            (java.net URI)
            (java.net.http HttpClient HttpClient$Redirect HttpRequest HttpResponse HttpResponse$BodyHandlers)
            (java.nio.charset StandardCharsets)
-           (java.nio.file CopyOption FileAlreadyExistsException Files LinkOption NoSuchFileException OpenOption Path StandardCopyOption)
+           (java.nio.file CopyOption FileAlreadyExistsException FileSystems Files LinkOption NoSuchFileException OpenOption Path StandardCopyOption StandardOpenOption)
            (java.nio.file.attribute BasicFileAttributes FileAttribute PosixFilePermission)
            (java.security MessageDigest SecureRandom)
            (java.time Duration Instant)
+           (java.util HashSet)
            (java.util.zip GZIPInputStream)))
 
 (defn- fail
@@ -181,14 +182,15 @@
         name (str "postgresql-" version "-" (target) ".tar.gz")
         assets (get found "assets")
         asset (or (first (filter #(= name (get % "name")) assets)) (fail "asset not found"))
-        hash-asset (first (filter #(= (str name ".sha256") (get % "name")) assets))
-        bytes (download client (get asset "browser_download_url"))]
-    (when hash-asset
-      (let [actual (sha256-hex bytes)
-            text (String. (download client (get hash-asset "browser_download_url")) StandardCharsets/UTF_8)
-            expected (or (re-find #"[0-9a-f]{64}" text) (fail (str "asset hash not found for asset '" name "'")))]
-        (when (not= actual expected)
-          (fail (str "Archive hash [" actual "] does not match expected hash [" expected "]")))))
+        hash-asset (or (first (filter #(= (str name ".sha256") (get % "name")) assets))
+                       (fail (str "asset hash not found for asset '" name "'")))
+        bytes (download client (get asset "browser_download_url"))
+        actual (sha256-hex bytes)
+        text (String. (download client (get hash-asset "browser_download_url")) StandardCharsets/UTF_8)
+        expected (or (re-find #"[0-9a-f]{64}" text)
+                     (fail (str "asset hash not found for asset '" name "'")))]
+    (when (not= actual expected)
+      (fail (str "Archive hash [" actual "] does not match expected hash [" expected "]")))
     {:version version :name name :bytes bytes}))
 
 ;; --- tar -------------------------------------------------------------------------------
@@ -300,30 +302,224 @@
     (Files/setPosixFilePermissions path (set (keep (fn [[bit p]] (when (pos? (bit-and mode bit)) p)) permissions)))
     (catch UnsupportedOperationException _ nil)))
 
-(defn- within? [^Path root ^Path path] (.startsWith (.normalize path) (.normalize root)))
+(def ^:private ^"[Ljava.nio.file.LinkOption;" no-follow
+  (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+
+(def ^:private ^"[Ljava.nio.file.OpenOption;" regular-write-options
+  (into-array OpenOption [StandardOpenOption/CREATE
+                          StandardOpenOption/TRUNCATE_EXISTING
+                          StandardOpenOption/WRITE
+                          LinkOption/NOFOLLOW_LINKS]))
+
+(def ^:private max-symlink-hops 32)
+
+(defn- ensure-safe-dir!
+  "Ensures `dir` is `real-root` or a descendant directory within `real-root`,
+  creating missing directory components without following symbolic links.
+  Caches verified non-symlink directories in `verified-dirs` for this untar."
+  [^Path real-root ^Path dir ^HashSet verified-dirs]
+  (let [norm-root (.normalize real-root)
+        norm-dir (.normalize dir)]
+    (when-not (.startsWith norm-dir norm-root)
+      (fail (str "Path escapes the extraction directory: " dir)))
+    (when-not (or (= norm-dir norm-root) (.contains verified-dirs norm-dir))
+      (let [rel (.relativize norm-root norm-dir)]
+        (loop [i 0
+               ^Path cur norm-root]
+          (when (< i (.getNameCount rel))
+            (let [^Path next-path (.normalize (.resolve cur (.getName rel i)))]
+              (if (.contains verified-dirs next-path)
+                (recur (inc i) next-path)
+                (do
+                  (when (Files/isSymbolicLink next-path)
+                    (fail (str "Refusing to traverse symbolic link in extraction path: " next-path)))
+                  (if (Files/exists next-path no-follow)
+                    (when-not (Files/isDirectory next-path no-follow)
+                      (fail (str "Extraction path component is not a directory: " next-path)))
+                    (try
+                      (Files/createDirectory next-path (make-array FileAttribute 0))
+                      (catch FileAlreadyExistsException _
+                        (when (or (Files/isSymbolicLink next-path)
+                                  (not (Files/isDirectory next-path no-follow)))
+                          (fail (str "Extraction path component is not a directory: " next-path))))))
+                  (when-not (.startsWith (.toRealPath next-path no-follow) norm-root)
+                    (fail (str "Path escapes the extraction directory: " next-path)))
+                  (.add verified-dirs next-path)
+                  (recur (inc i) next-path))))))))))
+
+(defn- assert-no-symlink-ancestors!
+  "Checks existing ancestor components between `real-root` and `dir` without
+  following symbolic links. Returns false if any component does not exist yet;
+  throws if `dir` escapes `real-root` or an existing component is a symbolic
+  link or non-directory. Caches verified non-symlink directories in
+  `verified-dirs` for this untar."
+  [^Path real-root ^Path dir ^HashSet verified-dirs]
+  (let [norm-root (.normalize real-root)
+        norm-dir (.normalize dir)]
+    (when-not (.startsWith norm-dir norm-root)
+      (fail (str "Path escapes the extraction directory: " dir)))
+    (if (or (= norm-dir norm-root) (.contains verified-dirs norm-dir))
+      true
+      (let [rel (.relativize norm-root norm-dir)]
+        (loop [i 0
+               ^Path cur norm-root]
+          (if (= i (.getNameCount rel))
+            true
+            (let [^Path next-path (.normalize (.resolve cur (.getName rel i)))]
+              (if (.contains verified-dirs next-path)
+                (recur (inc i) next-path)
+                (do
+                  (when (Files/isSymbolicLink next-path)
+                    (fail (str "Refusing to follow symbolic link in extraction path: " next-path)))
+                  (if-not (Files/exists next-path no-follow)
+                    false
+                    (do
+                      (when-not (Files/isDirectory next-path no-follow)
+                        (fail (str "Extraction path component is not a directory: " next-path)))
+                      (when-not (.startsWith (.toRealPath next-path no-follow) norm-root)
+                        (fail (str "Path escapes the extraction directory: " next-path)))
+                      (.add verified-dirs next-path)
+                      (recur (inc i) next-path))))))))))))
+
+(defn- check-symlink-target!
+  "Validates a symbolic link target lexically against `real-root` before
+  creating parent directories or the link. Rejects blank targets, NUL bytes,
+  absolute paths, any intermediate step escaping `real-root`, `..` after an
+  existing symbolic link component, and links resolving to `real-root` itself."
+  [^Path real-root ^Path target ^String link]
+  (when (or (str/blank? link)
+            (str/includes? link "\u0000")
+            (str/starts-with? link "/"))
+    (fail (str "Invalid symbolic link target: " link)))
+  (let [link-path (.getPath (FileSystems/getDefault) link (make-array String 0))]
+    (when (.isAbsolute link-path)
+      (fail (str "Invalid symbolic link target: " link)))
+    (let [norm-root (.normalize real-root)
+          start (.normalize (.getParent target))]
+      (when-not (.startsWith start norm-root)
+        (fail (str "Symbolic link escapes the extraction directory: " target)))
+      (let [resolved (loop [i 0
+                            ^Path cur start
+                            seen-symlink? false]
+                       (if (= i (.getNameCount link-path))
+                         cur
+                         (let [seg (str (.getName link-path i))]
+                           (cond
+                             (or (str/blank? seg) (= "." seg))
+                             (recur (inc i) cur seen-symlink?)
+
+                             (= ".." seg)
+                             (do
+                               (when seen-symlink?
+                                 (fail (str "Symbolic link traverses '..' through a symbolic link: " link)))
+                               (let [next-cur (.normalize (.resolve cur ".."))]
+                                 (when-not (.startsWith next-cur norm-root)
+                                   (fail (str "Symbolic link target escapes the extraction directory: " link)))
+                                 (recur (inc i) next-cur false)))
+
+                             :else
+                             (let [next-cur (.normalize (.resolve cur seg))]
+                               (when-not (.startsWith next-cur norm-root)
+                                 (fail (str "Symbolic link target escapes the extraction directory: " link)))
+                               (recur (inc i) next-cur (or seen-symlink? (Files/isSymbolicLink next-cur))))))))]
+        (when (or (= resolved norm-root) (not (.startsWith resolved norm-root)))
+          (fail (str "Symbolic link target escapes or targets the extraction directory: " link)))))))
+
+(defn- resolve-contained-path!
+  "Resolves `link-path` from `base-dir`, expanding symbolic links component by
+  component with a bounded hop limit, and fails if any step escapes
+  `real-root`, cycles, or exceeds `max-symlink-hops`."
+  [^Path real-root ^Path base-dir ^Path link-path]
+  (let [norm-root (.normalize real-root)]
+    (loop [queue (vec (for [i (range (.getNameCount link-path))]
+                        (str (.getName link-path i))))
+           ^Path cur (.normalize base-dir)
+           hops 1]
+      (if (empty? queue)
+        cur
+        (let [seg (first queue)
+              rest-q (subvec queue 1)]
+          (cond
+            (or (str/blank? seg) (= "." seg))
+            (recur rest-q cur hops)
+
+            (= ".." seg)
+            (let [next-cur (.normalize (.resolve cur ".."))]
+              (when-not (.startsWith next-cur norm-root)
+                (fail (str "Symbolic link escapes the extraction directory: " next-cur)))
+              (recur rest-q next-cur hops))
+
+            :else
+            (let [next-cur (.normalize (.resolve cur seg))]
+              (when-not (.startsWith next-cur norm-root)
+                (fail (str "Symbolic link escapes the extraction directory: " next-cur)))
+              (if (Files/isSymbolicLink next-cur)
+                (do
+                  (when (>= hops max-symlink-hops)
+                    (fail (str "Symbolic link loop or chain too deep: " next-cur)))
+                  (let [next-target (Files/readSymbolicLink next-cur)
+                        next-str (str next-target)]
+                    (when (or (str/blank? next-str)
+                              (str/includes? next-str "\u0000")
+                              (.isAbsolute next-target)
+                              (str/starts-with? next-str "/"))
+                      (fail (str "Invalid symbolic link target: " next-str)))
+                    (let [expanded (vec (concat (for [i (range (.getNameCount next-target))]
+                                                  (str (.getName next-target i)))
+                                                rest-q))]
+                      (recur expanded (.normalize (.getParent next-cur)) (inc hops)))))
+                (recur rest-q next-cur hops)))))))))
+
+(defn- validate-symlinks!
+  "Post-extraction validation over all extracted symbolic links to defeat
+  out-of-order symlink chains (such as `s2 -> s1/../..` before `s1 -> ..`)."
+  [^Path real-root symlinks]
+  (let [norm-root (.normalize real-root)]
+    (doseq [^Path symlink symlinks]
+      (when-not (Files/isSymbolicLink symlink)
+        (fail (str "Expected extracted symbolic link is missing or replaced: " symlink)))
+      (let [link-target (Files/readSymbolicLink symlink)
+            link-str (str link-target)]
+        (when (or (str/blank? link-str)
+                  (str/includes? link-str "\u0000")
+                  (.isAbsolute link-target)
+                  (str/starts-with? link-str "/"))
+          (fail (str "Invalid symbolic link target: " link-str)))
+        (let [resolved (resolve-contained-path! norm-root (.getParent symlink) link-target)]
+          (when (or (= resolved norm-root) (not (.startsWith resolved norm-root)))
+            (fail (str "Symbolic link target escapes or targets the extraction directory: " symlink))))))))
 
 (defn- link-hard!
   "One hard link, once its target is there: answers false while it isn't.
   The target must be a regular file within the extraction directory, as
   postgresql_archive's `HardLink` requires."
-  [^Path root {:keys [^Path destination ^Path source]}]
-  (if-not (Files/exists source (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-    false
-    (let [attributes (Files/readAttributes source BasicFileAttributes ^"[Ljava.nio.file.LinkOption;" (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
-          real-root (.toRealPath root (make-array LinkOption 0))
-          real-source (.toRealPath source (make-array LinkOption 0))]
-      (when-not (and (.isRegularFile attributes) (.startsWith real-source real-root))
-        (fail (str "Hard link target is not a regular file within the extraction directory: " source)))
-      (Files/createDirectories (.getParent destination) (make-array FileAttribute 0))
-      (when-not (within? real-root (.toRealPath (.getParent destination) (make-array LinkOption 0)))
-        (fail (str "Hard link destination escapes the extraction directory: " destination)))
-      (Files/createLink destination real-source)
-      true)))
+  [^Path real-root ^HashSet verified-dirs {:keys [^Path destination ^Path source]}]
+  (let [norm-root (.normalize real-root)
+        norm-dst (.normalize destination)
+        norm-src (.normalize source)]
+    (when (or (= norm-dst norm-root) (not (.startsWith norm-dst norm-root)))
+      (fail (str "Hard link destination escapes the extraction directory: " destination)))
+    (when (or (= norm-src norm-root) (not (.startsWith norm-src norm-root)))
+      (fail (str "Hard link target escapes the extraction directory: " source)))
+    (if-not (and (assert-no-symlink-ancestors! norm-root (.getParent norm-src) verified-dirs)
+                 (Files/exists norm-src no-follow))
+      false
+      (let [attributes (Files/readAttributes norm-src BasicFileAttributes no-follow)
+            real-source (.toRealPath norm-src no-follow)]
+        (when-not (and (.isRegularFile attributes)
+                       (.startsWith real-source norm-root)
+                       (not= real-source norm-root))
+          (fail (str "Hard link target is not a regular file within the extraction directory: " source)))
+        (ensure-safe-dir! norm-root (.getParent norm-dst) verified-dirs)
+        (when (Files/isSymbolicLink norm-dst)
+          (fail (str "Refusing to replace symbolic link with hard link: " norm-dst)))
+        (Files/createLink norm-dst real-source)
+        true))))
 
-(defn- link-all-hard! [^Path root links]
+(defn- link-all-hard! [^Path real-root ^HashSet verified-dirs links]
   (loop [pending links]
     (when (seq pending)
-      (let [unresolved (doall (remove #(link-hard! root %) pending))]
+      (let [unresolved (doall (remove #(link-hard! real-root verified-dirs %) pending))]
         (if (= (count unresolved) (count pending))
           (fail (str "Missing or cyclic hard link targets: " (str/join ", " (map (comp str :source) unresolved))))
           (recur unresolved))))))
@@ -335,53 +531,76 @@
   symbolic links, and hard links made once what they link to is there."
   [^bytes bytes ^File dir]
   (let [root (.toPath dir)
+        _ (Files/createDirectories root (make-array FileAttribute 0))
+        real-root (.toRealPath root (make-array LinkOption 0))
+        verified-dirs (doto (HashSet.) (.add (.normalize real-root)))
         in (BufferedInputStream. (GZIPInputStream. (ByteArrayInputStream. bytes) 65536) 65536)
         header (byte-array 512)]
-    (loop [long-name nil long-link nil pax nil hard-links []]
+    (loop [long-name nil long-link nil pax nil hard-links [] symlinks []]
       (if (or (not (read-block! in header)) (every? zero? header))
-        (link-all-hard! root hard-links)
+        (do
+          (validate-symlinks! real-root symlinks)
+          (link-all-hard! real-root verified-dirs hard-links))
         (do
           (check-header! header)
           (let [kind (char (aget header 156))
                 size (if-let [s (get pax "size")] (Long/parseLong s) (number header 124 12))]
             (case kind
-              \L (let [data (read-bytes in size)] (skip! in (padding size)) (recur (trim-nul data) long-link pax hard-links))
-              \K (let [data (read-bytes in size)] (skip! in (padding size)) (recur long-name (trim-nul data) pax hard-links))
-              \x (let [data (read-bytes in size)] (skip! in (padding size)) (recur long-name long-link (pax-records data) hard-links))
+              \L (let [data (read-bytes in size)] (skip! in (padding size)) (recur (trim-nul data) long-link pax hard-links symlinks))
+              \K (let [data (read-bytes in size)] (skip! in (padding size)) (recur long-name (trim-nul data) pax hard-links symlinks))
+              \x (let [data (read-bytes in size)] (skip! in (padding size)) (recur long-name long-link (pax-records data) hard-links symlinks))
               (let [path (or long-name (get pax "path") (header-path header))
+                    _ (when (str/includes? path "\u0000") (fail (str "Invalid entry path: " path)))
                     link (or long-link (get pax "linkpath") (field-str header 157 100))
                     [_prefix & stripped] (components path)
                     _ (check-relative! stripped "entry")
-                    target (if (seq stripped) (.resolve root ^String (str/join "/" stripped)) root)
-                    hard-links (case kind
-                                 (\0 \u0000 \7)
-                                 (do (Files/createDirectories (.getParent target) (make-array FileAttribute 0))
-                                     (with-open [^OutputStream out (Files/newOutputStream target (make-array OpenOption 0))]
-                                       (let [buf (byte-array 65536)]
-                                         (loop [left size]
-                                           (when (pos? left)
-                                             (let [n (.read in buf 0 (int (min left (alength buf))))]
-                                               (when (neg? n) (throw (EOFException. "unexpected end of archive")))
-                                               (.write out buf 0 n)
-                                               (recur (- left n)))))))
-                                     (set-mode! target (number header 100 8))
-                                     (skip! in (padding size))
-                                     hard-links)
-                                 \5 (do (Files/createDirectories target (make-array FileAttribute 0))
-                                        (skip! in (+ size (padding size)))
-                                        hard-links)
-                                 \2 (do (Files/createDirectories (.getParent target) (make-array FileAttribute 0))
-                                        (Files/createSymbolicLink target (.getPath (java.nio.file.FileSystems/getDefault) link (make-array String 0))
-                                                                  (make-array FileAttribute 0))
-                                        (skip! in (+ size (padding size)))
-                                        hard-links)
-                                 \1 (let [[_ & link-stripped :as link-parts] (components link)]
-                                      (check-relative! link-parts "hard link")
-                                      (skip! in (+ size (padding size)))
-                                      (conj hard-links {:destination target
-                                                        :source (if (seq link-stripped) (.resolve root ^String (str/join "/" link-stripped)) root)}))
-                                 (do (skip! in (+ size (padding size))) hard-links))]
-                (recur nil nil nil hard-links)))))))))
+                    target (if (seq stripped) (.resolve real-root ^String (str/join "/" stripped)) real-root)
+                    [hard-links symlinks]
+                    (case kind
+                      (\0 \u0000 \7)
+                      (do (when-not (seq stripped)
+                            (fail (str "Invalid entry path: " path)))
+                          (ensure-safe-dir! real-root (.getParent target) verified-dirs)
+                          (when (Files/isSymbolicLink target)
+                            (fail (str "Refusing to write regular file over symbolic link: " target)))
+                          (with-open [^OutputStream out (Files/newOutputStream target regular-write-options)]
+                            (let [buf (byte-array 65536)]
+                              (loop [left size]
+                                (when (pos? left)
+                                  (let [n (.read in buf 0 (int (min left (alength buf))))]
+                                    (when (neg? n) (throw (EOFException. "unexpected end of archive")))
+                                    (.write out buf 0 n)
+                                    (recur (- left n)))))))
+                          (set-mode! target (number header 100 8))
+                          (skip! in (padding size))
+                          [hard-links symlinks])
+                      \5 (do (ensure-safe-dir! real-root target verified-dirs)
+                             (skip! in (+ size (padding size)))
+                             [hard-links symlinks])
+                      \2 (do (when-not (seq stripped)
+                               (fail (str "Invalid entry path: " path)))
+                             (check-symlink-target! real-root target link)
+                             (ensure-safe-dir! real-root (.getParent target) verified-dirs)
+                             (when (Files/isSymbolicLink target)
+                               (fail (str "Refusing to overwrite symbolic link: " target)))
+                             (Files/createSymbolicLink target (.getPath (FileSystems/getDefault) link (make-array String 0))
+                                                       (make-array FileAttribute 0))
+                             (skip! in (+ size (padding size)))
+                             [hard-links (conj symlinks target)])
+                      \1 (let [_ (when-not (seq stripped)
+                                   (fail (str "Invalid entry path: " path)))
+                               _ (when (str/includes? link "\u0000")
+                                   (fail (str "Invalid hard link path: " link)))
+                               [_ & link-stripped :as link-parts] (components link)]
+                           (check-relative! link-parts "hard link")
+                           (when-not (seq link-stripped)
+                             (fail (str "Invalid hard link path: " link)))
+                           (skip! in (+ size (padding size)))
+                           [(conj hard-links {:destination target
+                                              :source (.resolve real-root ^String (str/join "/" link-stripped))})
+                            symlinks])
+                      (do (skip! in (+ size (padding size))) [hard-links symlinks]))]
+                (recur nil nil nil hard-links symlinks)))))))))
 
 ;; --- installing ------------------------------------------------------------------------
 
