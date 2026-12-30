@@ -26,7 +26,7 @@
            (java.time Instant LocalDate LocalDateTime LocalTime OffsetDateTime)
            (java.time.format DateTimeFormatter DateTimeFormatterBuilder)
            (java.time.temporal ChronoField)
-           (java.util.regex Pattern)))
+           (java.util HashMap)))
 
 (def operators
   {"equals" :equals "contains" :contains "is_like" :is-like "greater_than" :greater-than
@@ -104,11 +104,148 @@
 
 ;; --- matching ------------------------------------------------------------------
 
-(defn- like? [^String text ^String pattern]
-  (let [regex (->> (str/replace pattern #"%+" "%")
-                   (map (fn [c] (case c \% ".*" \_ "." (Pattern/quote (str c)))))
-                   (apply str))]
-    (.matches (.matcher (Pattern/compile regex Pattern/DOTALL) text))))
+(defn- set-bit! [^longs bits ^long j]
+  (let [w (int (quot j 64))
+        mask (bit-shift-left 1 (rem j 64))]
+    (aset bits w (bit-or (aget bits w) mask))))
+
+(defn- collapse-pattern ^long [^String pattern ^ints p]
+  (let [pat-len (.length pattern)]
+    (loop [idx (int 0)
+           m (int 0)]
+      (if (< idx pat-len)
+        (let [cp (.codePointAt pattern idx)
+              next-idx (unchecked-add-int idx (Character/charCount cp))]
+          (if (and (== cp 37) (pos? m) (== (aget p (unchecked-dec-int m)) 37))
+            (recur next-idx m)
+            (do (aset p m cp)
+                (recur next-idx (unchecked-inc-int m)))))
+        (long m)))))
+
+(defn- populate-masks!
+  [^ints p ^long m ^longs percent ^longs any-char]
+  (let [words (alength percent)
+        limit (int m)]
+    (loop [i (int 0)
+           ^objects lits nil]
+      (if (< i limit)
+        (let [cp (aget p i)
+              j (inc (long i))]
+          (cond
+            (== cp 37) (do (set-bit! percent j)
+                           (recur (unchecked-inc-int i) lits))
+            (== cp 95) (do (set-bit! any-char j)
+                           (recur (unchecked-inc-int i) lits))
+            :else
+            (let [^objects table (or lits (object-array 129))]
+              (if (< cp 128)
+                (if-let [^longs existing (aget table cp)]
+                  (set-bit! existing j)
+                  (let [arr (long-array words)]
+                    (aset table cp arr)
+                    (set-bit! arr j)))
+                (let [^HashMap upper (let [^HashMap u (aget table 128)]
+                                       (if u
+                                         u
+                                         (let [hm (HashMap.)]
+                                           (aset table (int 128) hm)
+                                           hm)))
+                      k (Integer/valueOf cp)]
+                  (if-let [^longs existing (.get upper k)]
+                    (set-bit! existing j)
+                    (let [arr (long-array words)]
+                      (.put upper k arr)
+                      (set-bit! arr j)))))
+              (recur (unchecked-inc-int i) table))))
+        lits))))
+
+(defn- literal-mask [^objects lits ^long cp]
+  (if (< cp 128)
+    (aget lits (int cp))
+    (when-let [^HashMap upper (aget lits 128)]
+      (.get upper (Integer/valueOf (int cp))))))
+
+(defn- advance-row! [^longs cur ^longs nxt ^longs percent ^longs any-char ^longs lit]
+  (let [words (alength cur)]
+    (loop [w (int 0)
+           carry 0]
+      (when (< w words)
+        (let [rw (aget cur w)
+              shifted (bit-or (bit-shift-left rw 1) carry)
+              next-carry (unsigned-bit-shift-right rw 63)
+              matches (bit-or (aget any-char w) (if lit (aget lit w) 0))]
+          (aset nxt w (bit-or (bit-and shifted matches)
+                              (bit-and rw (aget percent w))))
+          (recur (unchecked-inc-int w) next-carry))))))
+
+(defn- propagate-percent! ^long [^longs nxt ^longs percent]
+  (let [words (alength nxt)]
+    (loop [w (int 0)
+           carry 0
+           any 0]
+      (if (< w words)
+        (let [nw (aget nxt w)
+              shifted (bit-or (bit-shift-left nw 1) carry)
+              next-carry (unsigned-bit-shift-right nw 63)
+              nw2 (bit-or nw (bit-and shifted (aget percent w)))]
+          (aset nxt w nw2)
+          (recur (unchecked-inc-int w) next-carry (bit-or any nw2)))
+        any))))
+
+(defn- like?
+  "SQL LIKE matcher over Unicode code points, matching Rust skilj's
+  `like_matches` (`skilj-core/src/event_store/mod.rs:1863-1915`).
+
+  Consecutive `%` (code point 37) are collapsed first so each `%` depends
+  only on the immediately preceding non-`%` position. Uses a 1-indexed bit
+  convention over the collapsed pattern `p` of length `m`: bit `j`
+  (`0 <= j <= m`) is set when the prefix of `text` read so far matches
+  `p[0..j-1]`, so pattern index `i` (`0 <= i < m`) sets bit `i + 1` in its
+  mask. Initially bit `0` is set, and bit `1` is also set when `m > 0` and
+  `p[0]` is `%`. Each text code point advances non-`%` positions from
+  `j - 1` (carrying bit 63 across 64-bit words with unsigned shift) while
+  keeping active `%` positions, then propagates `%` from the finalized
+  preceding position. Stops early when no prefix remains active; matches
+  when bit `m` is set at the end.
+
+  Pattern and text are scanned by Unicode code point via `codePointAt` and
+  `Character/charCount` (Rust `&str` is always valid UTF-8, so lone
+  surrogates cannot occur there). The literal-mask table is allocated
+  lazily on the first literal code point other than `%` or `_` as a
+  129-slot array (slots 0..127 for ASCII literals; slot 128 lazily holding
+  a `HashMap` for code points >= 128)."
+  [^String text ^String pattern]
+  (let [pat-len (.length pattern)
+        text-len (.length text)]
+    (if (zero? pat-len)
+      (zero? text-len)
+      (let [p (int-array (.codePointCount pattern 0 pat-len))
+            m (collapse-pattern pattern p)]
+        (if (and (== m 1) (== (aget p 0) 37))
+          true
+          (let [words (int (quot (+ m 64) 64))
+                percent (long-array words)
+                any-char (long-array words)
+                ^objects lits (populate-masks! p m percent any-char)
+                row (long-array words)
+                next-row (long-array words)]
+            (set-bit! row 0)
+            (when (and (pos? m) (== (aget p 0) 37))
+              (set-bit! row 1))
+            (loop [idx (int 0)
+                   ^longs cur row
+                   ^longs nxt next-row]
+              (if (< idx text-len)
+                (let [cp (.codePointAt text idx)
+                      next-idx (unchecked-add-int idx (Character/charCount cp))
+                      ^longs lit (when lits (literal-mask lits cp))]
+                  (advance-row! cur nxt percent any-char lit)
+                  (if (zero? (propagate-percent! nxt percent))
+                    false
+                    (recur next-idx nxt cur)))
+                (not (zero? (bit-and (unsigned-bit-shift-right (aget cur (int (quot m 64)))
+                                                               (rem m 64))
+                                     1)))))))))))
 
 (def ^:private civil-date-time
   (-> (DateTimeFormatterBuilder.)

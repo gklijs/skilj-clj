@@ -231,3 +231,214 @@
         (is (all-validators-reject? non-map-defs "x" "equals"))
         (is (all-validators-reject? non-map-defs "box.x" "equals"))
         (is (all-validators-reject? non-map-def-entry "x" "equals"))))))
+
+(defn- run-like-timed [label pattern text expected]
+  (let [filters [(filter-of "name" "is_like" pattern)]
+        payload (json/write-str {"name" text})
+        result (atom ::incomplete)
+        ^Thread t (Thread.
+                   ^Runnable
+                   (fn []
+                     (let [start (System/nanoTime)
+                           outcome (try
+                                     {:ok? true :value (boolean (f/matches? payload filters))}
+                                     (catch Throwable ex
+                                       {:ok? false :error ex}))
+                           elapsed-ms (/ (- (System/nanoTime) start) 1e6)]
+                       (reset! result (assoc outcome :elapsed-ms elapsed-ms)))))]
+    (is (f/valid? schema filters) (str label " pattern must be valid"))
+    (.setDaemon t true)
+    (.start t)
+    (.join t 1500)
+    (let [finished? (not (.isAlive t))
+          outcome @result]
+      (is finished? (str label " did not finish within 1500 ms"))
+      (when finished?
+        (is (:ok? outcome) (str label " threw " (:error outcome)))
+        (when (:ok? outcome)
+          (is (= expected (:value outcome)) (str label " result"))
+          (is (< (:elapsed-ms outcome) 500.0)
+              (str label " took " (:elapsed-ms outcome) " ms")))))))
+
+(deftest like-avoids-catastrophic-backtracking
+  (let [warm-payload (json/write-str {"name" (apply str (repeat 250 "a"))})
+        warm-filters [(filter-of "name" "is_like" (str "%" (apply str (repeat 198 "a")) "%"))]]
+    (is (every? true? (repeatedly 50 #(f/matches? warm-payload warm-filters)))
+        "non-pathological multi-word warmup"))
+  (let [pat-511-b (str (apply str (repeat 511 "%a")) "%b")
+        pat-511-lit-b (str (apply str (repeat 511 "%a")) "b")
+        pat-512-a (apply str (repeat 512 "%a"))
+        a4095 (apply str (repeat 4095 "a"))
+        a4096 (apply str (repeat 4096 "a"))]
+    (run-like-timed "511 %a + %b (1024 cp) vs 4095 a + c" pat-511-b (str a4095 "c") false)
+    (run-like-timed "511 %a + %b (1024 cp) vs 4095 a + b" pat-511-b (str a4095 "b") true)
+    (run-like-timed "512 %a (1024 cp) vs 4095 a + b" pat-512-a (str a4095 "b") false)
+    (run-like-timed "511 %a + b (1023 cp) vs 4096 a" pat-511-lit-b a4096 false)))
+
+(deftest like-matches-unicode-boundaries-and-literals
+  (let [like? (fn [text pattern]
+                (f/matches? (json/write-str {"name" text})
+                            [(filter-of "name" "is_like" pattern)]))]
+    (testing "exact, len-1, and len+1 matches across 64-bit word boundaries"
+      (doseq [n [0 1 63 64 65 127 128 129 1024]]
+        (let [lit (apply str (repeat n "a"))
+              wild (apply str (repeat n "_"))]
+          (is (like? lit lit) (str "literal len " n))
+          (is (not (like? (apply str (repeat (inc n) "a")) lit)) (str "literal len+1 " n))
+          (is (like? lit wild) (str "wildcard len " n))
+          (is (not (like? (apply str (repeat (inc n) "a")) wild)) (str "wildcard len+1 " n))
+          (when (pos? n)
+            (let [shorter (apply str (repeat (dec n) "a"))]
+              (is (not (like? shorter lit)) (str "literal len-1 " n))
+              (is (not (like? (str shorter "b") lit)) (str "literal tail mismatch " n))
+              (is (not (like? (str "b" shorter) lit)) (str "literal head mismatch " n))
+              (is (not (like? shorter wild)) (str "wildcard len-1 " n)))))))
+
+    (testing "% carry propagation across 64-bit word boundaries"
+      (doseq [idx [0 62 63 64 126 127 128]]
+        (let [prefix (apply str (repeat idx "a"))
+              mid-pat (str prefix "%b")
+              end-pat (str prefix "%")]
+          (is (like? (str prefix "b") mid-pat) (str "% at " idx " matches empty"))
+          (is (like? (str prefix "x" "b") mid-pat) (str "% at " idx " matches one"))
+          (is (like? (str prefix "x\n😀y" "b") mid-pat) (str "% at " idx " matches many"))
+          (is (not (like? (str prefix "x" "c") mid-pat)) (str "% at " idx " wrong suffix"))
+          (is (like? prefix end-pat) (str "trailing % at " idx " empty"))
+          (is (like? (str prefix "xyz\n😀") end-pat) (str "trailing % at " idx " many"))
+          (when (pos? idx)
+            (let [shorter (apply str (repeat (dec idx) "a"))]
+              (is (not (like? (str shorter "b") mid-pat)) (str "% at " idx " short prefix"))
+              (is (not (like? (str shorter "x" "b") mid-pat)) (str "% at " idx " wrong prefix"))
+              (is (not (like? shorter end-pat)) (str "trailing % at " idx " short prefix"))))))
+      (doseq [idx [62 63 126 127]]
+        (let [prefix (apply str (repeat idx "a"))
+              pat (str prefix "%_b")]
+          (is (like? (str prefix "xb") pat) (str "%_b at " idx " one"))
+          (is (like? (str prefix "yy😀b") pat) (str "%_b at " idx " many"))
+          (is (not (like? (str prefix "b") pat)) (str "%_b at " idx " missing _"))))
+      (let [p62 (apply str (repeat 62 "a"))]
+        (is (like? (str p62 "b") (str p62 "%%b")))
+        (is (like? (str p62 "xb") (str p62 "%%b")))
+        (is (not (like? (str p62 "xc") (str p62 "%%b")))))
+      (let [a1023 (apply str (repeat 1023 "a"))]
+        (is (like? a1023 (str a1023 "%")))
+        (is (like? (str a1023 "xy") (str a1023 "%")))
+        (is (not (like? (apply str (repeat 1022 "a")) (str a1023 "%"))))
+        (is (like? a1023 (str "%" a1023)))
+        (is (like? (str "xy" a1023) (str "%" a1023)))
+        (is (not (like? (apply str (repeat 1022 "a")) (str "%" a1023))))))
+
+    (testing "consecutive % collapsing and wildcard-only patterns"
+      (doseq [pat ["%" "%%" "%%%"]]
+        (is (like? "" pat) pat)
+        (is (like? "a" pat) pat)
+        (is (like? "\n" pat) pat)
+        (is (like? "😀" pat) pat)
+        (is (like? "a\nb😀" pat) pat))
+      (doseq [pat ["a%%%b" "a%%%%b"]]
+        (is (like? "ab" pat) pat)
+        (is (like? "axb" pat) pat)
+        (is (like? "a\n😀b" pat) pat)
+        (is (not (like? "a" pat)) pat)
+        (is (not (like? "b" pat)) pat)
+        (is (not (like? "xab" pat)) pat)
+        (is (not (like? "abx" pat)) pat))
+      (is (like? "a" "%%%a%%%"))
+      (is (like? "xxayy" "%%%a%%%"))
+      (is (like? "\n😀a\n😀" "%%%a%%%"))
+      (is (not (like? "" "%%%a%%%")))
+      (is (not (like? "bbb" "%%%a%%%")))
+      (is (like? "a" "_"))
+      (is (not (like? "" "_")))
+      (is (not (like? "ab" "_")))
+      (is (like? "abc" "___"))
+      (is (like? "a\n😀" "___"))
+      (is (like? "😀😀😀" "___"))
+      (is (not (like? "ab" "___")))
+      (is (not (like? "abcd" "___")))
+      (is (not (like? "😀😀" "___")))
+      (is (not (like? "😀😀😀😀" "___"))))
+
+    (testing "_ and literals handle newlines and supplementary-plane code points"
+      (is (like? "\n" "_"))
+      (is (like? "😀" "_"))
+      (is (not (like? "😀" "__")))
+      (is (not (like? "\r\n" "_")))
+      (is (like? "\r\n" "__"))
+      (is (like? "😀a" "__"))
+      (is (not (like? "😀a" "___")))
+      (is (like? "a\nb" "a_b"))
+      (is (like? "a😀b" "a_b"))
+      (is (not (like? "ab" "a_b")))
+      (is (not (like? "a😀xb" "a_b")))
+      (is (like? "a😀b" "a😀b"))
+      (is (not (like? "a😀c" "a😀b")))
+      (is (not (like? "a?b" "a😀b")))
+      (is (not (like? "a😀" "a😀b")))
+      (is (not (like? "a😀bc" "a😀b")))
+      (is (not (like? "a😂b" "a😀b")))
+      (is (like? "😀" "%😀"))
+      (is (like? "a😀" "%😀"))
+      (is (like? "😂😂😀" "%😀"))
+      (is (not (like? "😂" "%😀")))
+      (is (not (like? "😀a" "%😀")))
+      (let [a63 (apply str (repeat 63 "a"))
+            b63 (apply str (repeat 63 "b"))
+            smiles-1024 (apply str (repeat 1024 "😀"))]
+        (is (like? (str a63 "😀" b63) (str a63 "😀" b63)))
+        (is (not (like? (str a63 "😂" b63) (str a63 "😀" b63))))
+        (is (not (like? (str a63 "??" b63) (str a63 "😀" b63))))
+        (is (like? (str a63 "😀" b63) (str a63 "_" b63)))
+        (is (not (like? (str a63 "😀" b63) (str a63 "__" b63))))
+        (is (like? smiles-1024 smiles-1024))
+        (is (not (like? (apply str (repeat 1023 "😀")) smiles-1024)))))
+
+    (testing "regex metacharacters match literally without backslash escaping"
+      (let [meta ".+*?^$()[]{}|\\"]
+        (is (like? meta meta))
+        (is (not (like? "a+*?^$()[]{}|\\" meta))))
+      (is (like? "\\" "\\%"))
+      (is (like? "\\xyz" "\\%"))
+      (is (not (like? "%" "\\%")))
+      (is (like? "\\a" "\\_"))
+      (is (like? "\\😀" "\\_"))
+      (is (like? "\\_" "\\_"))
+      (is (not (like? "_" "\\_")))
+      (is (not (like? "\\ab" "\\_")))
+      (doseq [[pat good bad] [["." "." "a"]
+                              ["*" "*" ""]
+                              ["+" "+" "a"]
+                              ["?" "?" ""]
+                              ["^" "^" ""]
+                              ["$" "$" ""]
+                              ["[a]" "[a]" "a"]
+                              ["(a)" "(a)" "a"]
+                              ["a{1,2}" "a{1,2}" "a"]
+                              ["a|b" "a|b" "a"]]]
+        (is (like? good pat) (str "literal " pat))
+        (is (not (like? bad pat)) (str "non-regex " pat))))
+
+    (testing "case sensitivity and full-string anchoring"
+      (is (like? "Ada" "Ada"))
+      (is (not (like? "ada" "Ada")))
+      (is (not (like? "ADA" "Ada")))
+      (is (like? "ab" "a%"))
+      (is (not (like? "Ab" "a%")))
+      (is (like? "ba" "%a"))
+      (is (not (like? "bA" "%a")))
+      (is (like? "a" "a"))
+      (is (not (like? "ab" "a")))
+      (is (not (like? "ba" "a")))
+      (is (not (like? "" "a")))
+      (is (like? "ab" "ab"))
+      (is (not (like? "a" "ab")))
+      (is (not (like? "b" "ab")))
+      (is (not (like? "xab" "ab")))
+      (is (not (like? "abx" "ab")))
+      (is (like? "a\nb" "a\nb"))
+      (is (not (like? "a\nb\n" "a\nb")))
+      (is (not (like? "\na\nb" "a\nb"))))
+
+    (testing "valid? counts is_like pattern length in Unicode code points"
+      (is (f/valid? schema [(filter-of "name" "is_like" (apply str (repeat 1024 "😀")))]))
+      (is (not (f/valid? schema [(filter-of "name" "is_like" (apply str (repeat 1025 "😀")))]))))))
