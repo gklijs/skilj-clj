@@ -9,9 +9,73 @@
   checks a parsed body against a request shape."
   (:require [clojure.string :as str]
             [skilj.json :as json]
-            [skilj.timestamp :as ts]))
+            [skilj.timestamp :as ts])
+  (:import (java.io ByteArrayOutputStream InputStream)
+           (java.nio.charset StandardCharsets)))
+
+;; --- reading -------------------------------------------------------------------
+
+(defn utf8-exceeds?
+  "Returns true when the UTF-8 encoding of `s` is strictly longer than
+  `max-bytes`, using character-count bounds to avoid encoding when possible."
+  [^String s ^long max-bytes]
+  (let [s (or s "")
+        len (long (.length s))]
+    (cond
+      (> len max-bytes) true
+      (<= (* 3 len) max-bytes) false
+      :else (> (long (alength (.getBytes s StandardCharsets/UTF_8))) max-bytes))))
+
+(defn close-stream!
+  "Quietly closes the request's `:body-stream` (or an `InputStream` in `:body`),
+  ignoring any error thrown while closing."
+  [request]
+  (let [stream (or (:body-stream request)
+                   (when (instance? InputStream (:body request)) (:body request)))]
+    (when (instance? InputStream stream)
+      (try (.close ^InputStream stream) (catch Exception _ nil)))))
+
+(defn read-body
+  "Reads a request body as a UTF-8 string up to `max-bytes`, returning nil
+  without allocating a String if it exceeds `max-bytes`. Closes any
+  `InputStream` found in `:body-stream` or `:body`."
+  [request ^long max-bytes]
+  (let [stream (or (:body-stream request)
+                   (when (instance? InputStream (:body request)) (:body request)))
+        declared (:body-bytes request)]
+    (cond
+      (neg? max-bytes)
+      (do (when stream (close-stream! request))
+          nil)
+
+      (and declared (> (long declared) max-bytes))
+      (do (when stream (close-stream! request))
+          nil)
+
+      (instance? InputStream stream)
+      (with-open [^InputStream in stream]
+        (let [chunk-size (int (min 8192 (max 1 (inc max-bytes))))
+              buf (byte-array chunk-size)
+              out (ByteArrayOutputStream.)]
+          (loop [total 0]
+            (let [remaining (- (inc max-bytes) total)
+                  to-read (int (min chunk-size remaining))
+                  n (.read in buf 0 to-read)]
+              (cond
+                (= -1 n) (String. (.toByteArray out) StandardCharsets/UTF_8)
+                (> (+ total n) max-bytes) nil
+                :else (do (.write out buf 0 n)
+                          (recur (+ total n))))))))
+
+      :else
+      (let [s (str (or (:body request) ""))]
+        (when-not (utf8-exceeds? s max-bytes) s)))))
 
 ;; --- parsing -------------------------------------------------------------------
+
+(def ^:private max-recursion-depth
+  "Matches serde_json's default recursion limit across nested objects and arrays."
+  128)
 
 (declare pos)
 
@@ -24,7 +88,8 @@
 
 ;; A small mutable cursor: index into the string, and the line and column of
 ;; the last character consumed (serde_json reports that position).
-(defn- cursor [^String s] (volatile! {:s s :i 0 :line 1 :col 0 :path []}))
+(defn- cursor [^String s]
+  (volatile! {:s s :i 0 :line 1 :col 0 :path [] :remaining-depth max-recursion-depth}))
 
 (defn- at [c] (let [{:keys [s i]} @c] (when (< i (count s)) (.charAt ^String s i))))
 
@@ -161,6 +226,18 @@
             nil (do (vswap! c assoc :path (conj path ::key)) (eof-error c "an object"))
             (do (advance! c) (syntax-error c "expected `,` or `}`"))))))))
 
+(defn- parse-container [c f]
+  (let [rem (dec (long (:remaining-depth @c)))]
+    (when (zero? rem)
+      ;; serde_json peeks and reports the opening delimiter's position.
+      (advance! c)
+      (syntax-error c "recursion limit exceeded"))
+    (vswap! c assoc :remaining-depth rem)
+    (try
+      (f)
+      (finally
+        (vswap! c update :remaining-depth inc)))))
+
 (defn- parse-value [c path ends]
   (skip-ws! c)
   (vswap! c assoc :path path)
@@ -170,8 +247,8 @@
   (let [ch (at c)
         v (cond
             (nil? ch) (eof-error c "a value")
-            (= ch \{) (parse-object c path ends)
-            (= ch \[) (parse-array c path ends)
+            (= ch \{) (parse-container c #(parse-object c path ends))
+            (= ch \[) (parse-container c #(parse-array c path ends))
             (= ch \") (parse-string c)
             (= ch \t) (parse-literal c "true" true)
             (= ch \f) (parse-literal c "false" false)
@@ -225,8 +302,11 @@
           (and (vector? shape) (= :array (first shape)))
           (recur (second shape) more (join (str "[" seg "]")))
           (map? shape)
-          (let [field (some (fn [[k sh]] (when (= k seg) sh)) (:fields shape))]
-            (recur (or field :ignored) more (join (str seg))))
+          (if (integer? seg)
+            (let [field (some-> (nth (:fields shape) seg nil) second)]
+              (recur (or field :ignored) more (join (str "[" seg "]"))))
+            (let [field (some (fn [[k sh]] (when (= k seg) sh)) (:fields shape))]
+              (recur (or field :ignored) more (join (str seg)))))
           :else (recur :ignored more (join (if (integer? seg) (str "[" seg "]") (str seg)))))))))
 
 (defn- path-str [path]

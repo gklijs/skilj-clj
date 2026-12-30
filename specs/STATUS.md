@@ -460,6 +460,15 @@ Nothing skilj implements.
   1009 (message too big); how skilj's axum socket ends it isn't compared. A `POST /graphql`
   body more than 1 KiB over the limit (and over 8 MiB and the blob limit) is cut off by
   http-kit with its own plain 413, where skilj answers `request body exceeds N bytes`.
+- The `/v1/*` JSON POST routes and `POST /v1/mcp` share http-kit's server-wide `:max-body`
+  caveat with `POST /graphql`: http-kit buffers up to `:max-body` (at least 8 MiB, or
+  `:max-blob-bytes` + 1 KiB when larger) and cuts off bodies above it with its own plain
+  413. Below `:max-body`, each route caps stream reads at 2 MiB and answers axum's
+  `"Failed to buffer the request body: length limit exceeded"` message.
+- `POST /v1/events/external/batch`, `POST /v1/commands/trigger/batch`, and
+  `POST /v1/parked-deliveries` authenticate bearer credentials in Postgres before parsing
+  the JSON body (rejecting unknown credentials with 401 and disallowed or inactive tokens
+  with 403 without parsing), where `skilj-rest` runs `axum::Json` before `resolve_token`.
 - The S3 blob store fetches only static credentials itself, from its config or the `AWS_*`
   variables. object_store's `from_env` also finds a web identity, ECS container credentials
   and the instance metadata service, and reads its server-side encryption, request payer,
@@ -508,3 +517,9 @@ Nothing skilj implements.
 - skilj-clj adds `registered_by_version` the first time it registers in a context an older
   skilj made, whether or not it has an application version; skilj adds it only for an
   instance with one (§104). Either way the inspection calls a missing one lazy.
+- On `retryParkedDelivery` (`src/skilj/graphql/parked.clj`), a corrupt row whose required
+  per-kind `target_bounded_context`, `target_command_type`, or `access_token_id` column is
+  null answers `database_error` (`"a record this request needed no longer exists"`,
+  recorded on the row), where `skilj` (`#330`) answers `invalid_parked_delivery_request`
+  (decoding errors on `request_json` already answer `invalid_parked_delivery_request` and
+  are recorded on the row).

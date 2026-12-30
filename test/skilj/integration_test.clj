@@ -11,6 +11,8 @@
             [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.projections :as projections]
+            [skilj.rest]
+            [skilj.rest.body :as rest-body]
             [skilj.scheduler]
             [skilj.tokens]
             [skilj.reads]
@@ -1456,6 +1458,295 @@
           (is (= true (get (json/read-str (.body response)) "accepted")))
           (is (= {:balance 3} (:state (skilj/projection app "wallet" "Balance" "w1")))))
         (finally ((:stop server)) (skilj/stop! app))))))
+
+(defn- counting-stream [^bytes bs]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        total (alength bs)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (bit-and 0xff (aget bs p))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))]
+                              (System/arraycopy bs p buf off n)
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(defn- virtual-stream [^bytes prefix ^long fill-byte ^long total]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        plen (alength prefix)
+        fill (unchecked-byte fill-byte)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (if (< p plen) (bit-and 0xff (aget prefix p)) (bit-and 0xff fill))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))
+                                  from-prefix (int (max 0 (min n (- plen p))))]
+                              (when (pos? from-prefix)
+                                (System/arraycopy prefix p buf off from-prefix))
+                              (when (> n from-prefix)
+                                (java.util.Arrays/fill buf (+ off from-prefix) (+ off n) fill))
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(deftest rest-body-stream-caps-and-blob-streaming
+  (when-db
+    (let [ref-schema {"type" "object" "required" ["$blob" "sha256" "size" "media_type"]
+                      "properties" {"$blob" {"type" "string"} "sha256" {"type" "string"}
+                                    "size" {"type" "integer"} "media_type" {"type" "string"}}}
+          banking {:event-types [{:name "DocStored"
+                                  :schema {"type" "object" "properties" {"id" {"type" "string"} "doc" ref-schema}}
+                                  :tag-mappings [{:key "id" :field "id"}]
+                                  :blob-fields [{:field "doc"}]
+                                  :direct-creation-allowed true}]}
+          app (start {"sensors" (assoc-in (sensors) [:event-types 0 :event-read-allowed] true)
+                      "wallet" wallet/context
+                      "banking" banking}
+                     :background? false
+                     :max-blob-bytes (* 3 1024 1024))
+          h (skilj/rest-handler app)
+          max-bytes (* 2 1024 1024)
+          ten-mib (* 10 1024 1024)
+          prefix (.getBytes "{\"payload\":" java.nio.charset.StandardCharsets/UTF_8)]
+      (try
+        (let [ext (skilj/create-external-event-token! app "sensors" "Reading")
+              direct (skilj/create-direct-creation-token! app "sensors" "Reading")
+              reader (skilj/create-event-read-token! app "sensors" "Reading" {})
+              cmd (skilj/create-command-token! app "wallet" "Deposit")
+              banking-tok (skilj/create-direct-creation-token! app "banking" "DocStored")]
+          (testing "all 8 /v1/* JSON POST routes cap :body-stream at 2 MiB"
+            (doseq [[path tok] [["/v1/events/external" ext]
+                                ["/v1/events/external/batch" ext]
+                                ["/v1/events/direct" direct]
+                                ["/v1/commands/trigger" cmd]
+                                ["/v1/commands/trigger/batch" cmd]
+                                ["/v1/commands/dry-run" cmd]
+                                ["/v1/events/consume/ack" reader]
+                                ["/v1/parked-deliveries" cmd]]]
+              (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) ten-mib)
+                    resp (h {:method "POST" :path path
+                             :headers {"Authorization" (str "Bearer " (:credential tok))
+                                       "Content-Type" "application/json"}
+                             :body-stream stream})]
+                (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+                        :body "Failed to buffer the request body: length limit exceeded"}
+                       resp)
+                    path)
+                (is (<= @bytes-read (+ max-bytes 8192)) path)
+                (is (true? @closed) path))))
+          (testing "ring->request does not read or close the InputStream"
+            (let [{:keys [stream bytes-read closed]} (counting-stream (.getBytes "{}" java.nio.charset.StandardCharsets/UTF_8))
+                  req (#'skilj.rest/ring->request {:request-method :post :uri "/v1/commands/trigger"
+                                                   :query-string nil :headers {"content-type" "application/json"}
+                                                   :body stream})]
+              (try
+                (is (zero? @bytes-read))
+                (is (false? @closed))
+                (is (identical? stream (:body-stream req)))
+                (is (nil? (:body req)))
+                (finally (.close ^java.io.InputStream stream)))))
+          (testing "unread streams are closed on 404, 405, 401, and 415"
+            (doseq [[label expected-status req]
+                    [["404" 404 {:method "POST" :path "/v1/nope" :headers {}}]
+                     ["405" 405 {:method "GET" :path "/v1/events/direct" :headers {}}]
+                     ["401" 401 {:method "POST" :path "/v1/commands/trigger"
+                                 :headers {"Content-Type" "application/json"}}]
+                     ["415" 415 {:method "POST" :path "/v1/events/direct"
+                                 :headers {"Authorization" (str "Bearer " (:credential direct))}}]]]
+              (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) ten-mib)
+                    resp (h (assoc req :body-stream stream))]
+                (is (= expected-status (:status resp)) label)
+                (is (zero? @bytes-read) label)
+                (is (true? @closed) label))))
+          (testing "real HTTP server enforces 2 MiB JSON cap and streams blobs above 2 MiB up to :max-blob-bytes"
+            (let [server (skilj/start-rest-server! app {:host "127.0.0.1"})
+                  base (str "http://127.0.0.1:" (:port server))
+                  client (java.net.http.HttpClient/newHttpClient)
+                  send-bytes (fn [path token ct ^bytes payload]
+                               (let [req (-> (java.net.http.HttpRequest/newBuilder
+                                              (java.net.URI/create (str base path)))
+                                             (.header "Authorization" (str "Bearer " (:credential token)))
+                                             (.header "Content-Type" ct)
+                                             (.POST (java.net.http.HttpRequest$BodyPublishers/ofByteArray payload))
+                                             .build)]
+                                 (.send client req (java.net.http.HttpResponse$BodyHandlers/ofString))))]
+              (try
+                (let [base-json "{\"payload\":{\"wallet_id\":\"w1\",\"amount\":1}}"
+                      exact-2mib (str base-json (apply str (repeat (- max-bytes (count base-json)) " ")))
+                      over-2mib (str exact-2mib " ")
+                      ok-resp (send-bytes "/v1/commands/trigger" cmd "application/json"
+                                          (.getBytes exact-2mib java.nio.charset.StandardCharsets/UTF_8))
+                      cap-resp (send-bytes "/v1/commands/trigger" cmd "application/json"
+                                           (.getBytes over-2mib java.nio.charset.StandardCharsets/UTF_8))]
+                  (is (= 200 (.statusCode ok-resp)))
+                  (is (true? (get (json/read-str (.body ok-resp)) "accepted")))
+                  (is (= 413 (.statusCode cap-resp)))
+                  (is (= "Failed to buffer the request body: length limit exceeded" (.body cap-resp))))
+                (let [blob-ok-size (+ max-bytes 65536)
+                      blob-ok-resp (send-bytes "/v1/blobs/banking" banking-tok "application/octet-stream"
+                                               (byte-array blob-ok-size))
+                      blob-big-resp (send-bytes "/v1/blobs/banking" banking-tok "application/octet-stream"
+                                                (byte-array (+ (* 3 1024 1024) 100)))]
+                  (is (= 201 (.statusCode blob-ok-resp)))
+                  (is (= blob-ok-size (get (json/read-str (.body blob-ok-resp)) "size")))
+                  (is (= 413 (.statusCode blob-big-resp)))
+                  (is (= "blob_too_large" (get (json/read-str (.body blob-big-resp)) "code"))))
+                (finally ((:stop server)))))))
+        (finally (skilj/stop! app))))))
+
+(deftest rest-batch-and-parked-auth-before-parse
+  (when-db
+    (let [app (start {"sensors" (assoc-in (sensors) [:event-types 0 :event-read-allowed] true)
+                      "wallet" wallet/context}
+                     :background? false)
+          h (skilj/rest-handler app)
+          parse-calls (atom 0)
+          orig-parse rest-body/parse]
+      (try
+        (let [ext (skilj/create-external-event-token! app "sensors" "Reading")
+              direct (skilj/create-direct-creation-token! app "sensors" "Reading")
+              reader (skilj/create-event-read-token! app "sensors" "Reading" {})
+              cmd (skilj/create-command-token! app "wallet" "Deposit")
+              revoked-ext (skilj/create-external-event-token! app "sensors" "Reading")
+              revoked-cmd (skilj/create-command-token! app "wallet" "Deposit")
+              revoked-direct (skilj/create-direct-creation-token! app "sensors" "Reading")
+              _ (doseq [t [revoked-ext revoked-cmd revoked-direct]] (skilj/revoke-token! app (:id t)))
+              code-of (fn [r]
+                        [(:status r)
+                         (when (= "application/json" (get-in r [:headers "content-type"]))
+                           (get (json/read-str (:body r)) "code"))])
+              bad-bodies (fn [batch-key]
+                           [["malformed-json" {"Content-Type" "application/json"} "{not json"]
+                            ["missing-content-type" {} "{}"]
+                            ["too-large-batch" {"Content-Type" "application/json"}
+                             (json/write-str {batch-key (vec (repeat 101 {"payload" {}}))})]])]
+          (with-redefs [rest-body/parse (fn [s] (swap! parse-calls inc) (orig-parse s))]
+            (doseq [[path batch-key expected-auth-failures]
+                    [["/v1/events/external/batch" "events"
+                      [["missing" nil [401 "missing_credential"]]
+                       ["basic" "Basic abc" [401 "malformed_credential"]]
+                       ["no-dot" "Bearer nodot" [401 "malformed_credential"]]
+                       ["empty-id" "Bearer .secret" [401 "malformed_credential"]]
+                       ["empty-secret" "Bearer id." [401 "malformed_credential"]]
+                       ["unknown" "Bearer nonexistentid.somesecret" [401 "unrecognised_credential"]]
+                       ["wrong-secret" (str "Bearer " (:id ext) ".wrongsecret") [401 "unrecognised_credential"]]
+                       ["cmd-kind" (str "Bearer " (:credential cmd)) [403 "wrong_token_variant"]]
+                       ["direct-kind" (str "Bearer " (:credential direct)) [403 "wrong_token_variant"]]
+                       ["read-kind" (str "Bearer " (:credential reader)) [403 "wrong_token_variant"]]
+                       ["revoked-ext" (str "Bearer " (:credential revoked-ext)) [403 "token_not_active"]]]]
+                     ["/v1/commands/trigger/batch" "commands"
+                      [["missing" nil [401 "missing_credential"]]
+                       ["basic" "Basic abc" [401 "malformed_credential"]]
+                       ["unknown" "Bearer nonexistentid.somesecret" [401 "unrecognised_credential"]]
+                       ["wrong-secret" (str "Bearer " (:id cmd) ".wrongsecret") [401 "unrecognised_credential"]]
+                       ["ext-kind" (str "Bearer " (:credential ext)) [403 "wrong_token_variant"]]
+                       ["direct-kind" (str "Bearer " (:credential direct)) [403 "wrong_token_variant"]]
+                       ["read-kind" (str "Bearer " (:credential reader)) [403 "wrong_token_variant"]]
+                       ["revoked-cmd" (str "Bearer " (:credential revoked-cmd)) [403 "token_not_active"]]]]
+                     ["/v1/parked-deliveries" "commands"
+                      [["missing" nil [401 "missing_credential"]]
+                       ["basic" "Basic abc" [401 "malformed_credential"]]
+                       ["unknown" "Bearer nonexistentid.somesecret" [401 "unrecognised_credential"]]
+                       ["wrong-secret" (str "Bearer " (:id cmd) ".wrongsecret") [401 "unrecognised_credential"]]
+                       ["direct-kind" (str "Bearer " (:credential direct)) [403 "wrong_token_variant"]]
+                       ["read-kind" (str "Bearer " (:credential reader)) [403 "wrong_token_variant"]]
+                       ["revoked-direct" (str "Bearer " (:credential revoked-direct)) [403 "wrong_token_variant"]]
+                       ["revoked-ext" (str "Bearer " (:credential revoked-ext)) [403 "token_not_active"]]
+                       ["revoked-cmd" (str "Bearer " (:credential revoked-cmd)) [403 "token_not_active"]]]]]]
+              (doseq [[auth-label auth-header expected] expected-auth-failures
+                      [body-label ct-headers raw-body] (bad-bodies batch-key)]
+                (reset! parse-calls 0)
+                (let [resp (h {:method "POST" :path path
+                               :headers (cond-> ct-headers auth-header (assoc "Authorization" auth-header))
+                               :body raw-body})]
+                  (is (= expected (code-of resp)) [path auth-label body-label])
+                  (is (zero? @parse-calls) [path auth-label body-label]))))
+            (testing "parked-deliveries still rejects exact variant mismatch after parsing"
+              (doseq [[label tok kind] [["ext-token-with-command-kind" ext "command_trigger"]
+                                        ["cmd-token-with-external-kind" cmd "external_event"]]]
+                (reset! parse-calls 0)
+                (let [resp (h {:method "POST" :path "/v1/parked-deliveries"
+                               :headers {"Authorization" (str "Bearer " (:credential tok))
+                                         "Content-Type" "application/json"}
+                               :body (json/write-str {"source" "adapter" "kind" kind "identifier" "id-1"
+                                                      "error" "boom" "attemptCount" 1
+                                                      "firstFailedAt" "2025-01-01T00:00:00Z"
+                                                      "request" {"payload" {}}})})]
+                  (is (= [403 "wrong_token_variant"] (code-of resp)) label)
+                  (is (= 1 @parse-calls) label))))))
+        (finally (skilj/stop! app))))))
+
+(deftest rest-deeply-nested-json-returns-400
+  (when-db
+    (let [app (start {"wallet" wallet/context} :background? false)
+          h (skilj/rest-handler app)
+          nest (fn [n] (str (apply str (repeat n "[")) (apply str (repeat n "]"))))]
+      (try
+        (let [cmd (skilj/create-command-token! app "wallet" "Deposit")
+              raw-post (fn [raw]
+                         (try
+                           (h {:method "POST" :path "/v1/commands/trigger"
+                               :headers {"Authorization" (str "Bearer " (:credential cmd))
+                                         "Content-Type" "application/json"}
+                               :body raw})
+                           (catch StackOverflowError _
+                             {:status :stack-overflow :headers {} :body nil})))]
+          (is (= 422 (:status (raw-post (nest 127)))))
+          (is (= {:status 400 :headers {"content-type" "text/plain; charset=utf-8"}
+                  :body (str "Failed to parse the request body as JSON: "
+                             (apply str (repeat 127 "[0]"))
+                             ": recursion limit exceeded at line 1 column 128")}
+                 (raw-post (nest 128))))
+          (is (= {:status 400 :headers {"content-type" "text/plain; charset=utf-8"}
+                  :body (str "Failed to parse the request body as JSON: "
+                             (apply str (repeat 127 "[0]"))
+                             ": recursion limit exceeded at line 1 column 128")}
+                 (raw-post (nest 50000))))
+          (let [r126 (raw-post (str "{\"payload\":" (nest 126) "}"))]
+            (is (= 400 (:status r126)))
+            (is (= "application/json" (get-in r126 [:headers "content-type"])))
+            (is (= "payload_does_not_match_schema" (get (json/read-str (:body r126)) "code"))))
+          (is (= {:status 400 :headers {"content-type" "text/plain; charset=utf-8"}
+                  :body (str "Failed to parse the request body as JSON: payload"
+                             (apply str (repeat 126 "[0]"))
+                             ": recursion limit exceeded at line 1 column 138")}
+                 (raw-post (str "{\"payload\":" (nest 127) "}")))))
+        (finally (skilj/stop! app))))))
 
 (deftest event-read-tokens-fetch-consume-and-acknowledge
   (when-db

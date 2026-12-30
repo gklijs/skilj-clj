@@ -22,7 +22,8 @@
             [skilj.graphql.federation :as federation]
             [skilj.graphql.limits :as limits]
             [skilj.json :as json]
-            [skilj.rest :as rest])
+            [skilj.rest :as rest]
+            [skilj.rest.body :as body])
   (:import (graphql ExecutionInput GraphQL GraphQLError GraphqlErrorBuilder)
            (graphql.execution DataFetcherExceptionHandler DataFetcherExceptionHandlerResult ResultPath)
            (graphql.language ArrayValue BooleanValue Definition Document FieldDefinition FloatValue IntValue
@@ -729,24 +730,25 @@
   "The `/graphql` endpoint for `engine`, as a function from a request map
   to a response map (see `skilj.rest/handler`)."
   [engine]
-  (fn [{:keys [method headers body body-bytes]}]
-    (let [header (some (fn [[k v]] (when (.equalsIgnoreCase "authorization" ^String k) v)) headers)
-          max-body (:max-request-body-bytes (limits/of engine))]
-      (cond
-        (not= "POST" (str/upper-case (or method "")))
-        {:status 405 :headers {"allow" "POST"} :body ""}
-        ;; skilj-graphql's `limit_request_body`: before authentication or parsing.
-        (> (long (or body-bytes (count (.getBytes (str body) "UTF-8")))) (long max-body))
-        {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
-         :body (str "request body exceeds " max-body " bytes")}
-        :else
-        (let [caller (caller-for engine header)
-              response (if (:error caller)
-                         (:error caller)
-                         (let [req (try (json/read-str body) (catch Exception _ nil))]
-                           (if-not (map? req)
-                             (auth-error "invalid_request" "the request body is not a GraphQL request")
-                             (execute engine caller {:query (get req "query")
-                                                     :variables (get req "variables")
-                                                     :operation-name (get req "operationName")}))))]
-          {:status 200 :headers {"content-type" "application/graphql-response+json"} :body (json/write-ordered response)})))))
+  (fn [{:keys [method headers] :as request}]
+    (try
+      (let [header (some (fn [[k v]] (when (.equalsIgnoreCase "authorization" ^String k) v)) headers)
+            max-body (:max-request-body-bytes (limits/of engine))]
+        (if (not= "POST" (str/upper-case (or method "")))
+          {:status 405 :headers {"allow" "POST"} :body ""}
+          ;; skilj-graphql's `limit_request_body`: before authentication or parsing.
+          (if-let [text (body/read-body request max-body)]
+            (let [caller (caller-for engine header)
+                  response (if (:error caller)
+                             (:error caller)
+                             (let [req (try (json/read-str text) (catch Exception _ nil))]
+                               (if-not (map? req)
+                                 (auth-error "invalid_request" "the request body is not a GraphQL request")
+                                 (execute engine caller {:query (get req "query")
+                                                         :variables (get req "variables")
+                                                         :operation-name (get req "operationName")}))))]
+              {:status 200 :headers {"content-type" "application/graphql-response+json"} :body (json/write-ordered response)})
+            {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+             :body (str "request body exceeds " max-body " bytes")})))
+      (finally
+        (body/close-stream! request)))))

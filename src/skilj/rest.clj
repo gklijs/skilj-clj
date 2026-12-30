@@ -142,17 +142,23 @@
     (when (or (nil? i) (zero? i) (= i (dec (count c)))) (malformed))
     c))
 
+(def ^:private max-json-body-bytes
+  "Matches axum's default 2 MiB JSON request body limit."
+  (* 2 1024 1024))
+
 (defn- token-for
-  "The token of `kind` the credential names, as skilj-rest's `resolve_token`
-  tells the outcomes apart: an unknown id or a wrong secret is 401, another
-  kind's token 403, a revoked one `token_not_active`."
+  "The token of `kind` (a keyword or a set of allowed kinds) the credential
+  names, as skilj-rest's `resolve_token` tells the outcomes apart: an unknown
+  id or a wrong secret is 401, another kind's token 403, a revoked one
+  `token_not_active`."
   [engine request kind]
   (let [c (credential request)
-        token (tokens/authenticate (:ds engine) c)]
+        token (tokens/authenticate (:ds engine) c)
+        allowed? (if (set? kind) (contains? kind (:kind token)) (= kind (:kind token)))]
     (cond
       (nil? token) (refuse 401 "unrecognised_credential" "no AccessToken matches this credential")
-      (not= kind (:kind token)) (refuse 403 "wrong_token_variant"
-                                        "this AccessToken's kind doesn't authorize this route")
+      (not allowed?) (refuse 403 "wrong_token_variant"
+                             "this AccessToken's kind doesn't authorize this route")
       (not= :active (:status token)) (refuse 403 "token_not_active")
       :else (assoc token :credential c))))
 
@@ -167,17 +173,19 @@
 
 (defn- body-of
   "The request body decoded into `shape` as axum's `Json` extractor does it:
-  a JSON content type, well-formed JSON, and a body that fits, or the
-  plain-text rejection skilj-rest answers."
+  a JSON content type, a body within the 2 MiB JSON limit, well-formed JSON,
+  and a body that fits, or the plain-text rejection skilj-rest answers."
   [request shape]
   (when-not (json-content-type? request)
     (plain 415 "Expected request with `Content-Type: application/json`"))
-  (try (body/decode (:body request) shape)
-       (catch clojure.lang.ExceptionInfo e
-         (let [{::body/keys [syntax shape]} (ex-data e)]
-           (cond syntax (plain 400 (str "Failed to parse the request body as JSON: " syntax))
-                 shape (plain 422 (str "Failed to deserialize the JSON body into the target type: " shape))
-                 :else (throw e))))))
+  (let [text (or (body/read-body request max-json-body-bytes)
+                 (plain 413 "Failed to buffer the request body: length limit exceeded"))]
+    (try (body/decode text shape)
+         (catch clojure.lang.ExceptionInfo e
+           (let [{::body/keys [syntax shape]} (ex-data e)]
+             (cond syntax (plain 400 (str "Failed to parse the request body as JSON: " syntax))
+                   shape (plain 422 (str "Failed to deserialize the JSON body into the target type: " shape))
+                   :else (throw e)))))))
 
 (def ^:private dedupe-shape
   {:name "DedupeRequest" :fields [["partitionKey" :string true] ["sequence" :integer true]]})
@@ -282,11 +290,11 @@
   (merge {:outcome :rest-refused} (ex-data e)))
 
 (defn- post-events-external-batch [engine request]
-  (let [b (body-of request (shapes :external-batch))
+  (let [token (token-for engine request :external-event)
+        b (body-of request (shapes :external-batch))
         events (get b "events")
         stop (boolean (get b "stopAtFirstFailure"))
         _ (check-batch-size! engine events)
-        token (token-for engine request :external-event)
         ;; skilj-rest's own checks come first, item by item.
         checked (loop [[e & more :as todo] events refused? false acc []]
                   (if (empty? todo)
@@ -328,11 +336,11 @@
               (cond-> (ids-of b) key (assoc :idempotency-key key)))))))
 
 (defn- post-commands-trigger-batch [engine request]
-  (let [b (body-of request (shapes :trigger-batch))
+  (let [token (token-for engine request :command)
+        b (body-of request (shapes :trigger-batch))
         commands (get b "commands")
         stop (boolean (get b "stopAtFirstFailure"))
         _ (check-batch-size! engine commands)
-        token (token-for engine request :command)
         outcomes (adapters/batch
                   commands Long/MAX_VALUE stop
                   (fn [c]
@@ -385,7 +393,8 @@
     (refuse 500 "unsupported" (str (:name row) " declares [:sensitive-fields], which skilj-clj can't park yet"))))
 
 (defn- post-parked-deliveries [engine request]
-  (let [b (body-of request {:name "ParkedDeliveryRequest"
+  (let [token (token-for engine request #{:external-event :command})
+        b (body-of request {:name "ParkedDeliveryRequest"
                             :fields [["source" :string true]
                                      ["kind" [:enum "external_event" "command_trigger"] true]
                                      ["identifier" :string true] ["error" :string true]
@@ -394,7 +403,9 @@
         kind (get b "kind")
         ds (:ds engine)
         external? (= "external_event" kind)
-        token (token-for engine request (if external? :external-event :command))
+        _ (when-not (= (if external? :external-event :command) (:kind token))
+            (refuse 403 "wrong_token_variant"
+                    "this AccessToken's kind doesn't authorize this route"))
         context (:bounded-context token)
         s ((requiring-resolve 'skilj.db/schema-ident) context)
         db-query-one (requiring-resolve 'skilj.db/query-one)
@@ -926,47 +937,46 @@
   function from a request map to a response map."
   [engine]
   (fn [{:keys [method path] :as request}]
-    (cond
-      (and (= "/graphql" path) (:identity-provider engine))
-      (((requiring-resolve 'skilj.graphql/handler) engine) request)
-      (agent/serves? engine path) (agent/handle engine request)
-      :else
-      (render
-       (if-let [methods (or (routes path) (blob-route path))]
-         (if-let [route (methods (str/upper-case (or method "")))]
-           (try
-             (route engine request)
-             (catch clojure.lang.ExceptionInfo e
-               (let [{::keys [status code message plain] :as data} (ex-data e)]
-                 (cond
-                   plain {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body plain}
-                   code (error-response status code message)
-                   (:skilj/error data) (let [[status code message] (core-error e)]
-                                         (error-response status code message))
-                   :else (throw e))))
-             (catch Exception e
-               (log/error e "skilj: answering a REST request failed")
-               (error-response 500 "database_error" "an internal database error occurred")))
-           {:status 405 :headers {"allow" (str/join "," (sort (keys methods)))} :body ""})
-         {:status 404 :headers {} :body ""})))))
+    (try
+      (cond
+        (and (= "/graphql" path) (:identity-provider engine))
+        (((requiring-resolve 'skilj.graphql/handler) engine) request)
+        (agent/serves? engine path) (agent/handle engine request)
+        :else
+        (render
+         (if-let [methods (or (routes path) (blob-route path))]
+           (if-let [route (methods (str/upper-case (or method "")))]
+             (try
+               (route engine request)
+               (catch clojure.lang.ExceptionInfo e
+                 (let [{::keys [status code message plain] :as data} (ex-data e)]
+                   (cond
+                     plain {:status status :headers {"content-type" "text/plain; charset=utf-8"} :body plain}
+                     code (error-response status code message)
+                     (:skilj/error data) (let [[status code message] (core-error e)]
+                                           (error-response status code message))
+                     :else (throw e))))
+               (catch Exception e
+                 (log/error e "skilj: answering a REST request failed")
+                 (error-response 500 "database_error" "an internal database error occurred")))
+             {:status 405 :headers {"allow" (str/join "," (sort (keys methods)))} :body ""})
+           {:status 404 :headers {} :body ""})))
+      (finally
+        (body/close-stream! request)))))
 
 ;; --- serving -----------------------------------------------------------------
 
 (defn- ring->request
-  "An http-kit (Ring) request as `handler` takes it."
+  "An http-kit (Ring) request as `handler` takes it, passing any `InputStream`
+  body through unread so each route can enforce its own limit."
   [{:keys [request-method uri query-string headers body]}]
-  (let [blob? (str/starts-with? uri "/v1/blobs/")
-        ^bytes bytes (when (and body (not blob?))
-                       (with-open [in ^java.io.InputStream body] (.readAllBytes in)))]
-    {:method (str/upper-case (name request-method))
-     :path (try (.getPath (java.net.URI. uri)) (catch Exception _ uri))
-     :query query-string
-     :headers headers
-     :body (if bytes (String. bytes java.nio.charset.StandardCharsets/UTF_8) "")
-     ;; How many bytes the body held, for /graphql's cap.
-     :body-bytes (if bytes (alength bytes) 0)
-     ;; A blob upload's bytes, as they came.
-     :body-stream (when (and body blob?) body)}))
+  (let [stream? (instance? java.io.InputStream body)]
+    (cond-> {:method (str/upper-case (name request-method))
+             :path (try (.getPath (java.net.URI. uri)) (catch Exception _ uri))
+             :query query-string
+             :headers headers}
+      stream? (assoc :body-stream body)
+      (and body (not stream?)) (assoc :body body))))
 
 (defn start-server!
   "Serves the REST surface - and, with an identity provider, GraphQL on

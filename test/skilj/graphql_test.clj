@@ -7,12 +7,15 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [next.jdbc :as jdbc]
+            [org.httpkit.server :as hk]
             [skilj.core :as skilj]
             [skilj.db :as db]
             [skilj.graphql.federation]
+            [skilj.graphql.ws :as gql-ws]
             [skilj.ids :as ids]
             [skilj.json :as json]
             [skilj.registry :as registry]
+            [skilj.rest.body :as body]
             [interop.graphql-ws :as ws]
             [wallet.core :as wallet])
   (:import (com.sun.net.httpserver HttpHandler HttpServer)
@@ -605,3 +608,190 @@
                                     {:projections [(assoc (first (:projections clinic)) :name "Fresh" :requires-capability "staff")]} nil)
         (is (= [{:requires_capability "staff"}]
                (q app "SELECT requires_capability FROM bc_clinic.projections WHERE name = 'Fresh'")))))))
+
+(defn- counting-stream [^bytes bs]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        total (alength bs)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (bit-and 0xff (aget bs p))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))]
+                              (System/arraycopy bs p buf off n)
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(defn- virtual-stream [^bytes prefix ^long fill-byte ^long total]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        plen (alength prefix)
+        fill (unchecked-byte fill-byte)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (if (< p plen) (bit-and 0xff (aget prefix p)) (bit-and 0xff fill))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))
+                                  from-prefix (int (max 0 (min n (- plen p))))]
+                              (when (pos? from-prefix)
+                                (System/arraycopy prefix p buf off from-prefix))
+                              (when (> n from-prefix)
+                                (java.util.Arrays/fill buf (+ off from-prefix) (+ off n) fill))
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(defn- padded-gql-bytes [^long total-bytes]
+  (let [prefix "{\"query\":\"{ boundedContexts { name } }\",\"x\":\""
+        suffix "\"}"
+        pad (- total-bytes (count prefix) (count suffix))]
+    (.getBytes (str prefix (apply str (repeat pad "x")) suffix) java.nio.charset.StandardCharsets/UTF_8)))
+
+(deftest http-and-ws-body-limits
+  (with-app [app h]
+    (let [default-max (* 2 1024 1024)
+          h-4096 (skilj/rest-handler (assoc app :graphql-limits {:max-request-body-bytes 4096}))
+          auth {"authorization" (str "Bearer " (jwt "super")) "content-type" "application/json"}
+          bad-auth {"authorization" "Bearer nonsense" "content-type" "application/json"}
+          prefix (.getBytes "{\"query\":\"" java.nio.charset.StandardCharsets/UTF_8)
+          fifty-mib (* 50 1024 1024)]
+      (testing "POST /graphql caps :body-stream reads at custom max-request-body-bytes"
+        (let [{:keys [stream bytes-read closed]} (counting-stream (padded-gql-bytes 4096))
+              resp (h-4096 {:method "POST" :path "/graphql" :headers auth :body-stream stream})]
+          (is (= 200 (:status resp)))
+          (is (some? (get-in (json/read-str (:body resp)) ["data" "boundedContexts"])))
+          (is (= 4096 @bytes-read))
+          (is (true? @closed)))
+        (let [{:keys [stream bytes-read closed]} (counting-stream (padded-gql-bytes 4097))
+              resp (h-4096 {:method "POST" :path "/graphql" :headers bad-auth :body-stream stream})]
+          (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"} :body "request body exceeds 4096 bytes"}
+                 resp))
+          (is (<= @bytes-read (+ 4096 8192)))
+          (is (true? @closed)))
+        (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) fifty-mib)
+              resp (h-4096 {:method "POST" :path "/graphql" :headers bad-auth :body-stream stream})]
+          (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"} :body "request body exceeds 4096 bytes"}
+                 resp))
+          (is (<= @bytes-read (+ 4096 8192)))
+          (is (true? @closed))))
+      (testing "POST /graphql caps :body-stream reads at default 2 MiB and GET closes unread stream"
+        (let [{:keys [stream bytes-read closed]} (counting-stream (padded-gql-bytes default-max))
+              resp (h {:method "POST" :path "/graphql" :headers auth :body-stream stream})]
+          (is (= 200 (:status resp)))
+          (is (some? (get-in (json/read-str (:body resp)) ["data" "boundedContexts"])))
+          (is (= default-max @bytes-read))
+          (is (true? @closed)))
+        (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) fifty-mib)
+              resp (h {:method "POST" :path "/graphql" :headers bad-auth :body-stream stream})]
+          (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+                  :body (str "request body exceeds " default-max " bytes")}
+                 resp))
+          (is (<= @bytes-read (+ default-max 8192)))
+          (is (true? @closed)))
+        (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) fifty-mib)
+              resp (h {:method "GET" :path "/graphql" :headers {} :body-stream stream})]
+          (is (= {:status 405 :headers {"allow" "POST"} :body ""} resp))
+          (is (zero? @bytes-read))
+          (is (true? @closed))))
+      (testing "standalone skilj.graphql.ws/handler closes 1009 on oversized ASCII and UTF-8 frames before body/parse"
+        (let [ws-engine (assoc app :graphql-limits {:max-request-body-bytes 128})
+              server (hk/run-server (fn [req] (gql-ws/handler ws-engine req))
+                                    {:ip "127.0.0.1" :port 0 :max-ws (* 1024 1024) :legacy-return-value? false})
+              url (str "ws://127.0.0.1:" (hk/server-port server) "/graphql")
+              parse-calls (atom 0)
+              orig-parse body/parse]
+          (try
+            (with-redefs [body/parse (fn [s] (swap! parse-calls inc) (orig-parse s))]
+              (let [ascii-128 (str "{\"type\":\"ping\",\"p\":\"" (apply str (repeat 106 "a")) "\"}")
+                    ascii-129 (str "{\"type\":\"ping\",\"p\":\"" (apply str (repeat 107 "a")) "\"}")
+                    utf8-128 (str "{\"type\":\"ping\",\"p\":\"" (apply str (repeat 53 "é")) "\"}")
+                    utf8-3x-under (str "{\"type\":\"ping\",\"p\":\"" (apply str (repeat 21 "é")) "\"}")
+                    utf8-140 (apply str (repeat 70 "é"))
+                    utf8-129-3b (apply str (repeat 43 "€"))
+                    utf8-132-4b (apply str (repeat 33 "😀"))]
+                (reset! parse-calls 0)
+                (is (= [{"type" "pong"}]
+                       (ws/run url [[:open "graphql-transport-ws"]
+                                    [:send ascii-128]
+                                    [:recv 1]
+                                    [:close]])))
+                (is (= 1 @parse-calls))
+                (reset! parse-calls 0)
+                (is (= [{"type" "pong"}]
+                       (ws/run url [[:open "graphql-transport-ws"]
+                                    [:send utf8-128]
+                                    [:recv 1]
+                                    [:close]])))
+                (is (= 1 @parse-calls))
+                (reset! parse-calls 0)
+                (is (= [{"type" "pong"}]
+                       (ws/run url [[:open "graphql-transport-ws"]
+                                    [:send utf8-3x-under]
+                                    [:recv 1]
+                                    [:close]])))
+                (is (= 1 @parse-calls))
+                (doseq [[label frame] [["ascii-129" ascii-129]
+                                       ["utf8-70-chars-140-bytes" utf8-140]
+                                       ["utf8-43-chars-129-bytes" utf8-129-3b]
+                                       ["utf8-33-emoji-132-bytes" utf8-132-4b]]]
+                  (reset! parse-calls 0)
+                  (is (= [[:close 1009 "message exceeds 128 bytes"]]
+                         (ws/run url [[:open "graphql-transport-ws"]
+                                      [:send frame]
+                                      [:recv 1]]))
+                      label)
+                  (is (zero? @parse-calls) label))))
+            (finally @(hk/server-stop! server {:timeout 1000}))))))))
+
+(deftest websocket-deeply-nested-json-closes-1002
+  (with-app [app _]
+    (let [server (skilj/start-rest-server! app {:host "127.0.0.1"})
+          url (str "ws://127.0.0.1:" (:port server) "/graphql")
+          nest (fn [n] (str (apply str (repeat n "[")) (apply str (repeat n "]"))))]
+      (try
+        (is (= [[:close 1002 "invalid type: sequence, expected internally tagged enum ClientMessage"]]
+               (ws/run url [[:open "graphql-transport-ws"]
+                            [:send (nest 127)]
+                            [:recv 1]])))
+        (is (= [[:close 1002 "recursion limit exceeded at line 1 column 128"]]
+               (ws/run url [[:open "graphql-transport-ws"]
+                            [:send (nest 128)]
+                            [:recv 1]])))
+        (is (= [[:close 1002 "recursion limit exceeded at line 1 column 128"]]
+               (ws/run url [[:open "graphql-transport-ws"]
+                            [:send (nest 50000)]
+                            [:recv 1]])))
+        (finally ((:stop server)))))))

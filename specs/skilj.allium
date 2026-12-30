@@ -5870,8 +5870,13 @@ rule RetryParkedDelivery {
         or parked_delivery_owner_scope_satisfied(delivery, access_mapping.scope)
 
     ensures:
-        RedriveRequested(delivery: delivery)
-        ParkedDelivery.removed(delivery: delivery)
+        if valid_parked_delivery_for_redrive(delivery):
+            RedriveRequested(delivery: delivery)
+            ParkedDelivery.removed(delivery: delivery)
+        else:
+            delivery.error = invalid_parked_delivery_error(delivery)
+            delivery.attempts = delivery.attempts + 1
+            delivery.last_failed_at = now
 
     @guidance
         -- Owner scope checks persisted plain tags against the live in-schema
@@ -5884,9 +5889,11 @@ rule RetryParkedDelivery {
         -- in the payload (via sensitive_fields or subject-encrypted
         -- blob_fields) had its key destroyed at or after first_failed_at, the
         -- delivery is discarded without redriving or provisioning a fresh key.
-        -- A row whose request no longer decodes is refused as an invalid
-        -- parked delivery rather than panicking. A concurrent retry is refused
-        -- as already in progress rather than running twice.
+        -- A row whose request no longer decodes or whose required per-kind
+        -- target or token columns are missing is refused as an invalid parked
+        -- delivery, recording the failure while leaving the row parked, rather
+        -- than panicking. A concurrent retry is refused as already in progress
+        -- rather than running twice.
 }
 
 rule DiscardParkedDelivery {

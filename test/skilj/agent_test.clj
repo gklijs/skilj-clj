@@ -181,3 +181,149 @@
 (deftest off-unless-asked-for
   (gt/with-app [app h]
     (is (= 404 (:status (post h nil "{}"))))))
+
+(defn- counting-stream [^bytes bs]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        total (alength bs)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (bit-and 0xff (aget bs p))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))]
+                              (System/arraycopy bs p buf off n)
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(defn- virtual-stream [^bytes prefix ^long fill-byte ^long total]
+  (let [bytes-read (atom 0)
+        closed (atom false)
+        pos (atom 0)
+        plen (alength prefix)
+        fill (unchecked-byte fill-byte)]
+    {:bytes-read bytes-read
+     :closed closed
+     :stream (proxy [java.io.InputStream] []
+               (read
+                 ([]
+                  (let [p @pos]
+                    (if (>= p total)
+                      -1
+                      (do (reset! pos (inc p))
+                          (swap! bytes-read inc)
+                          (if (< p plen) (bit-and 0xff (aget prefix p)) (bit-and 0xff fill))))))
+                 ([^bytes buf off len]
+                  (let [off (int off)
+                        len (int len)
+                        p @pos]
+                    (cond
+                      (zero? len) 0
+                      (>= p total) -1
+                      :else (let [n (int (min len (- total p)))
+                                  from-prefix (int (max 0 (min n (- plen p))))]
+                              (when (pos? from-prefix)
+                                (System/arraycopy prefix p buf off from-prefix))
+                              (when (> n from-prefix)
+                                (java.util.Arrays/fill buf (+ off from-prefix) (+ off n) fill))
+                              (reset! pos (+ p n))
+                              (swap! bytes-read + n)
+                              n)))))
+               (close [] (reset! closed true)))}))
+
+(deftest body-stream-capped-at-2-mib
+  (gt/with-app [_app h {:contexts {"notes" notes} :agent-endpoint true}]
+    (let [max-bytes (* 2 1024 1024)
+          writer (role! h "writer" "notes" "WRITE")
+          ten-mib (* 10 1024 1024)
+          prefix (.getBytes "{\"jsonrpc\":\"" java.nio.charset.StandardCharsets/UTF_8)
+          exact-prefix "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"pad\":\""
+          exact-suffix "\"}}"
+          exact-bytes (.getBytes (str exact-prefix
+                                      (apply str (repeat (- max-bytes (count exact-prefix) (count exact-suffix)) "x"))
+                                      exact-suffix)
+                                 java.nio.charset.StandardCharsets/UTF_8)]
+      (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) ten-mib)
+            resp (h {:method "POST" :path "/v1/mcp"
+                     :headers {"content-type" "application/json" "authorization" "Bearer bad.token"}
+                     :body-stream stream})]
+        (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+                :body "Failed to buffer the request body: length limit exceeded"}
+               resp))
+        (is (<= @bytes-read (+ max-bytes 8192)))
+        (is (true? @closed)))
+      (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) (inc max-bytes))
+            resp (h {:method "POST" :path "/v1/mcp"
+                     :headers {"content-type" "application/json"}
+                     :body-stream stream})]
+        (is (= {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+                :body "Failed to buffer the request body: length limit exceeded"}
+               resp))
+        (is (<= @bytes-read (+ max-bytes 8192)))
+        (is (true? @closed)))
+      (let [{:keys [stream bytes-read closed]} (counting-stream exact-bytes)
+            resp (h {:method "POST" :path "/v1/mcp"
+                     :headers {"content-type" "application/json" "authorization" (str "Bearer " writer)}
+                     :body-stream stream})]
+        (is (= 200 (:status resp)))
+        (is (vector? (get-in (json/read-str (:body resp)) ["result" "tools"])))
+        (is (= max-bytes @bytes-read))
+        (is (true? @closed)))
+      (let [{:keys [stream bytes-read closed]} (virtual-stream prefix (int \x) ten-mib)
+            resp (h {:method "GET" :path "/v1/mcp" :headers {} :body-stream stream})]
+        (is (= 405 (:status resp)))
+        (is (zero? @bytes-read))
+        (is (true? @closed)))
+      (let [{:keys [stream closed]} (counting-stream (.getBytes "{}" java.nio.charset.StandardCharsets/UTF_8))
+            resp (h {:method "POST" :path "/v1/mcp"
+                     :headers {"content-type" "application/json" "origin" "https://browser.example"}
+                     :body-stream stream})]
+        (is (= 403 (:status resp)))
+        (is (true? @closed)))
+      (let [{:keys [stream closed]} (counting-stream (.getBytes "{}" java.nio.charset.StandardCharsets/UTF_8))
+            resp (h {:method "POST" :path "/v1/mcp"
+                     :headers {"content-type" "application/json" "authorization" "Bearer bad.token"}
+                     :body-stream stream})]
+        (is (= 401 (:status resp)))
+        (is (true? @closed))))))
+
+(deftest deeply-nested-json-returns-400-parse-error
+  (gt/with-app [_app h {:contexts {"notes" notes} :agent-endpoint true}]
+    (let [writer (role! h "writer" "notes" "WRITE")
+          nest (fn [n] (str (apply str (repeat n "[")) (apply str (repeat n "]"))))
+          post-raw (fn [raw]
+                     (try
+                       (post h (str "Bearer " writer) raw)
+                       (catch StackOverflowError _
+                         {:status :stack-overflow :json nil})))]
+      (let [r127 (post-raw (nest 127))]
+        (is (= 400 (:status r127)))
+        (is (= -32600 (get-in r127 [:json "error" "code"]))))
+      (let [r128 (post-raw (nest 128))]
+        (is (= 400 (:status r128)))
+        (is (= {"jsonrpc" "2.0" "id" nil
+                "error" {"code" -32700
+                         "message" "parse error: recursion limit exceeded at line 1 column 128"}}
+               (:json r128))))
+      (let [r50k (post-raw (nest 50000))]
+        (is (= 400 (:status r50k)))
+        (is (= {"jsonrpc" "2.0" "id" nil
+                "error" {"code" -32700
+                         "message" "parse error: recursion limit exceeded at line 1 column 128"}}
+               (:json r50k)))))))

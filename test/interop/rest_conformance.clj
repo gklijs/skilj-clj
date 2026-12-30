@@ -131,10 +131,14 @@
                   "commands" [(deposit-of "s-%u" 1) {"payload" {}} (deposit-of "s-%u" 1)]})]
      ["trigger batch too large" (json-post "/v1/commands/trigger/batch" deposit
                                            {"commands" (vec (repeat 101 (deposit-of "a" 1)))})]
-     ["trigger batch too large, unknown token"
-      {:method "POST" :path "/v1/commands/trigger/batch"
-       :headers {"authorization" "Bearer abc.def" "content-type" "application/json"}
-       :body (json/write-ordered {"commands" (vec (repeat 101 (deposit-of "a" 1)))})}]
+     ["trigger body too large"
+      (let [base "{\"payload\":{\"account_id\":\"a\",\"amount\":1}}"
+            pad (- (inc (* 2 1024 1024)) (count base))]
+        {:method "POST" :path trigger :headers (bearer deposit)
+         :body (str base (apply str (repeat pad " ")))})]
+     ["trigger recursion limit"
+      {:method "POST" :path trigger :headers (bearer deposit)
+       :body (str (apply str (repeat 128 "[")) (apply str (repeat 128 "]")))}]
      ["empty trigger batch" (json-post "/v1/commands/trigger/batch" deposit {"commands" []})]
      ["external event" (json-post "/v1/events/external" external
                                   (assoc (deposit-of "x-%u" 1) "sourceContent" "raw" "sourceContext" "t:0:1"

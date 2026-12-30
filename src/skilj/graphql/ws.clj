@@ -192,48 +192,51 @@
 
 (defn- receive! [engine state ch text]
   (reset! (:last-received state) (System/currentTimeMillis))
-  (let [m (client-message text)
-        legacy? (= "graphql-ws" (:protocol state))]
-    (if-let [error (:error m)]
-      (close! state ch 1002 error)
-      (case (get m "type")
-        "connection_init"
-        (if-not (compare-and-set! (:init state) :none :pending)
-          (if legacy?
-            (do (send-json! ch {"type" "connection_error" "payload" {"message" "Too many initialisation requests."}})
-                (close! state ch 1000 ""))
-            (close! state ch 4429 "Too many initialisation requests."))
-          (try
-            (let [{:keys [role valid-until]} (init-caller engine (get m "payload"))]
-              (reset! (:caller state) (if role (:id role) :anonymous))
-              (reset! (:init state) :done)
-              (send-json! ch {"type" "connection_ack"})
-              (when role (watch-role! engine state ch (:id role) valid-until)))
-            (catch clojure.lang.ExceptionInfo e
+  (let [max-bytes (:max-request-body-bytes (limits/of engine))]
+    (if (body/utf8-exceeds? text max-bytes)
+      (close! state ch 1009 (str "message exceeds " max-bytes " bytes"))
+      (let [m (client-message text)
+            legacy? (= "graphql-ws" (:protocol state))]
+        (if-let [error (:error m)]
+          (close! state ch 1002 error)
+          (case (get m "type")
+            "connection_init"
+            (if-not (compare-and-set! (:init state) :none :pending)
               (if legacy?
-                (do (send-json! ch {"type" "connection_error" "payload" {"message" (.getMessage e)}})
+                (do (send-json! ch {"type" "connection_error" "payload" {"message" "Too many initialisation requests."}})
                     (close! state ch 1000 ""))
-                (close! state ch 1002 (.getMessage e))))))
+                (close! state ch 4429 "Too many initialisation requests."))
+              (try
+                (let [{:keys [role valid-until]} (init-caller engine (get m "payload"))]
+                  (reset! (:caller state) (if role (:id role) :anonymous))
+                  (reset! (:init state) :done)
+                  (send-json! ch {"type" "connection_ack"})
+                  (when role (watch-role! engine state ch (:id role) valid-until)))
+                (catch clojure.lang.ExceptionInfo e
+                  (if legacy?
+                    (do (send-json! ch {"type" "connection_error" "payload" {"message" (.getMessage e)}})
+                        (close! state ch 1000 ""))
+                    (close! state ch 1002 (.getMessage e))))))
 
-        ("start" "subscribe")
-        (if-not (= :done @(:init state))
-          (close! state ch 1011 "The handshake is not completed.")
-          (let [p (get m "payload")]
-            (if (and (map? p) (string? (get p "query")))
-              (start! engine state ch (get m "id") p)
-              (close! state ch 1002 (if (map? p) "missing field `query`"
-                                        "invalid type: expected struct Request")))))
+            ("start" "subscribe")
+            (if-not (= :done @(:init state))
+              (close! state ch 1011 "The handshake is not completed.")
+              (let [p (get m "payload")]
+                (if (and (map? p) (string? (get p "query")))
+                  (start! engine state ch (get m "id") p)
+                  (close! state ch 1002 (if (map? p) "missing field `query`"
+                                            "invalid type: expected struct Request")))))
 
-        ("stop" "complete")
-        (when-let [cancel (get @(:streams state) (get m "id"))]
-          (swap! (:streams state) dissoc (get m "id"))
-          (cancel)
-          (send-json! ch {"type" "complete" "id" (get m "id")}))
+            ("stop" "complete")
+            (when-let [cancel (get @(:streams state) (get m "id"))]
+              (swap! (:streams state) dissoc (get m "id"))
+              (cancel)
+              (send-json! ch {"type" "complete" "id" (get m "id")}))
 
-        "connection_terminate" (close! state ch 1000 "")
-        ;; skilj answers every ping with a pong without payload.
-        "ping" (send-json! ch {"type" "pong"})
-        "pong" nil))))
+            "connection_terminate" (close! state ch 1000 "")
+            ;; skilj answers every ping with a pong without payload.
+            "ping" (send-json! ch {"type" "pong"})
+            "pong" nil))))))
 
 (defn handler
   "Answers a WebSocket upgrade of `GET /graphql` (an http-kit request), or

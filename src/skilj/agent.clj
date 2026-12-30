@@ -363,10 +363,8 @@
                                        url (str " resource_metadata=\"" (metadata-url url) "\"")
                                        (and url presented?) (str ", error=\"invalid_token\""))}))
 
-(defn- post [engine {:keys [headers body body-bytes]}]
-  (if (> (long (or body-bytes (count (.getBytes (str body) "UTF-8")))) (long max-body-bytes))
-    {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
-     :body "Failed to buffer the request body: length limit exceeded"}
+(defn- post [engine {:keys [headers] :as request}]
+  (if-let [text (body/read-body request max-body-bytes)]
     (if (header headers "origin")
       ;; What could be DNS rebinding: agents send no Origin, browsers do.
       (json-response 403 {"error" "requests with an Origin header are refused: browser clients aren't supported"})
@@ -379,7 +377,7 @@
           (json-response 400 {"error" (str "unsupported MCP-Protocol-Version; supported: "
                                            (str/join ", " protocol-versions))})
           :else
-          (let [[message problem] (try [(body/read-json body)]
+          (let [[message problem] (try [(body/read-json text)]
                                        (catch clojure.lang.ExceptionInfo e
                                          [nil (or (::body/syntax (ex-data e)) (throw e))]))]
             (cond
@@ -389,7 +387,9 @@
                                                             " aren't supported)")))
               :else (if-let [response (answer engine caller message)]
                       (json-response 200 response)
-                      {:status 202 :headers {} :body ""}))))))))
+                      {:status 202 :headers {} :body ""}))))))
+    {:status 413 :headers {"content-type" "text/plain; charset=utf-8"}
+     :body "Failed to buffer the request body: length limit exceeded"}))
 
 (defn- metadata [{:keys [agent-endpoint identity-provider]}]
   (json-response 200 {"resource" (:url agent-endpoint)
@@ -422,4 +422,6 @@
           {:status 405 :headers {"allow" "POST,GET,HEAD,DELETE"} :body ""}))
       (catch Exception e
         (log/error e "skilj: the agent endpoint failed to answer a request")
-        (json-response 500 {"error" "internal error"})))))
+        (json-response 500 {"error" "internal error"}))
+      (finally
+        (body/close-stream! request)))))
