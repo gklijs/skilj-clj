@@ -7094,6 +7094,14 @@ rule ResyncBoundedContextFromTemplate {
 -- operation this file has at all. A resync is additive in exactly the way
 -- every registration is.
 --
+-- Projection protections (`requires_capability` and `owner_tag_key`) are
+-- copied on creation and backfill-only on resync, matching
+-- command_approval_policies: when the tenant's existing projection already
+-- holds a non-null value, resync keeps it rather than stripping it when the
+-- template omits one or overwriting it when the template declares a
+-- different one. The same effective values apply whether the registration
+-- is created, reconciled trivially, or stages a rebuild.
+--
 -- The order of the three loops is the reconciliation loop's order, and
 -- for the reason stated there: event types before command types, so that
 -- a CommandType consistency-checking on a tag key becomes submittable
@@ -7122,7 +7130,21 @@ rule ApplyTemplateRegistrations {
         for source in template.command_types:
             TemplateCommandTypeApplied(bounded_context: bounded_context, source: source)
         for source in template.projections:
-            TemplateProjectionApplied(bounded_context: bounded_context, source: source)
+            let existing = Projection{bounded_context: bounded_context, name: source.name}
+            let effective_requires_capability =
+                if exists existing and existing.requires_capability != null:
+                    existing.requires_capability
+                else: source.requires_capability
+            let effective_owner_tag_key =
+                if exists existing and existing.owner_tag_key != null:
+                    existing.owner_tag_key
+                else: source.owner_tag_key
+            TemplateProjectionApplied(
+                bounded_context: bounded_context,
+                source: source,
+                requires_capability: effective_requires_capability,
+                owner_tag_key: effective_owner_tag_key
+            )
 }
 
 -- RegisterEventType, RegisterCommandType and RegisterProjection below are
@@ -8369,6 +8391,18 @@ rule ReconcileProjectionAtStartup {
         and schema_is_backwards_compatible(schema, existing.schema)
     let keep_newer = stored_version_newer or stored_schema_newer
 
+    -- Startup never removes a protection. A stored capability or owner tag
+    -- key that the process omits is kept; an explicit different value
+    -- replaces the stored one.
+    let merged_requires_capability =
+        if requires_capability != null: requires_capability
+        else if exists existing: existing.requires_capability
+        else: null
+    let merged_owner_tag_key =
+        if owner_tag_key != null: owner_tag_key
+        else if exists existing: existing.owner_tag_key
+        else: null
+
     ensures:
         if keep_newer:
             RegistrationKeptNewer(
@@ -8385,8 +8419,8 @@ rule ReconcileProjectionAtStartup {
                 schema: schema,
                 consumed_event_types: consumed_event_types,
                 sync: sync,
-                requires_capability: requires_capability,
-                owner_tag_key: owner_tag_key
+                requires_capability: merged_requires_capability,
+                owner_tag_key: merged_owner_tag_key
             )
             RegistrationStamped(
                 bounded_context: bounded_context,

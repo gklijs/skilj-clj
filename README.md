@@ -625,6 +625,10 @@ schemas, the answers, the events each side writes and the registrations it store
 ;; createSuperadmin mutation, as skilj does.
 ```
 
+JWKS fetches are cached for five minutes, capped at 2 MiB (2,097,152 bytes), and subject
+to a 10-second total header-and-body timeout; oversized, stalled, malformed, or non-object
+JWKS responses fail closed with `:jwks-fetch-failed`.
+
 Served: roles, grants, capabilities and their delegation, and the access trail; bounded
 contexts (list, add, archive, delete, and tenants created from a template and resynced
 from it) and payload limits; access tokens; registering event and command types and
@@ -708,6 +712,9 @@ claude mcp add --transport http wallet https://api.example.com/v1/mcp \
 - `:agent-endpoint {:url "https://api.example.com/v1/mcp"}`, the endpoint's public URL, turns
   on OAuth discovery: clients find the identity provider by themselves. The endpoint then
   accepts only JWTs whose `aud` includes exactly that URL, so not the ones GraphQL accepts.
+  Ports must be in `1..65535` (omitting the scheme's default port), IPv6 and numeric IPv4
+  literals must be in canonical form, and host names use LDH/underscore characters (with
+  punycode rather than raw Unicode).
 - Requests with an `Origin` header are refused, so browser clients don't work.
 - `(skilj/agent-tool-definitions contexts)` gives the definitions as data, for an agent
   framework's own function calling.

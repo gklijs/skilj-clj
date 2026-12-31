@@ -17,19 +17,26 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [jsonista.core :as jsonista]
             [next.jdbc :as jdbc]
             [skilj.context :as context]
             [skilj.db :as db]
             [skilj.events :as events]
             [skilj.ids :as ids]
             [skilj.json :as json])
-  (:import (java.math BigInteger)
+  (:import (com.fasterxml.jackson.databind DeserializationFeature ObjectMapper)
+           (java.io ByteArrayOutputStream)
+           (java.math BigInteger)
            (java.net URI)
-           (java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers)
-           (java.security KeyFactory MessageDigest Signature)
-           (java.security.spec ECGenParameterSpec ECPoint ECPublicKeySpec RSAPublicKeySpec)
+           (java.net.http HttpClient HttpRequest HttpResponse HttpResponse$BodyHandler HttpResponse$BodySubscriber HttpResponse$ResponseInfo HttpTimeoutException)
+           (java.nio ByteBuffer)
+           (java.nio.charset StandardCharsets)
+           (java.security AlgorithmParameters KeyFactory MessageDigest PublicKey Signature)
+           (java.security.interfaces ECPublicKey RSAPublicKey)
+           (java.security.spec ECGenParameterSpec ECParameterSpec ECPoint ECPublicKeySpec RSAPublicKeySpec)
            (java.time Duration)
-           (java.util Base64)))
+           (java.util Base64 List)
+           (java.util.concurrent CompletableFuture ExecutionException Flow$Subscription TimeUnit TimeoutException)))
 
 (def admin-context "skilj's admin bounded context." "admin")
 
@@ -413,8 +420,42 @@
 ;; --- identity provider -----------------------------------------------------------
 
 (def ^:private algorithms
-  {:rs256 ["SHA256withRSA" "RS256"] :rs384 ["SHA384withRSA" "RS384"] :rs512 ["SHA512withRSA" "RS512"]
-   :es256 ["SHA256withECDSA" "ES256"] :es384 ["SHA384withECDSA" "ES384"]})
+  {:rs256 {:java "SHA256withRSA" :jws "RS256" :kty :rsa}
+   :rs384 {:java "SHA384withRSA" :jws "RS384" :kty :rsa}
+   :rs512 {:java "SHA512withRSA" :jws "RS512" :kty :rsa}
+   :es256 {:java "SHA256withECDSAinP1363Format" :jws "ES256" :kty :ec :curve "P-256" :sig-len 64}
+   :es384 {:java "SHA384withECDSAinP1363Format" :jws "ES384" :kty :ec :curve "P-384" :sig-len 96}})
+
+(def ^:private ec-curve-names {"P-256" "secp256r1" "P-384" "secp384r1"})
+
+(def ^:private ec-param-specs
+  (delay
+    (into {}
+          (map (fn [[crv std-name]]
+                 (let [params (doto (AlgorithmParameters/getInstance "EC")
+                                (.init (ECGenParameterSpec. std-name)))]
+                   [crv (.getParameterSpec params ECParameterSpec)])))
+          ec-curve-names)))
+
+(defn- ec-curve-matches? [^ECParameterSpec actual ^ECParameterSpec expected]
+  (and actual expected
+       (= (.getCurve actual) (.getCurve expected))
+       (= (.getGenerator actual) (.getGenerator expected))
+       (= (.getOrder actual) (.getOrder expected))
+       (= (.getCofactor actual) (.getCofactor expected))))
+
+(defn- key-matches-alg? [key {:keys [kty curve]}]
+  (case kty
+    :rsa (instance? RSAPublicKey key)
+    :ec (and (instance? ECPublicKey key)
+             (ec-curve-matches? (.getParams ^ECPublicKey key) (get @ec-param-specs curve)))
+    false))
+
+(def ^:private max-jwks-bytes (* 2 1024 1024))
+(def ^:private jwks-fetch-timeout (Duration/ofSeconds 10))
+(def ^:private max-valid-until-epoch 4294967295.0)
+(def ^:private ^ObjectMapper strict-jwks-mapper
+  (.enable (jsonista/object-mapper {}) DeserializationFeature/FAIL_ON_TRAILING_TOKENS))
 
 (defn identity-provider
   "A trusted identity provider - skilj's `IdpConfig`: `{:jwks-url ..
@@ -438,26 +479,137 @@
   (case kty
     "RSA" (.generatePublic (KeyFactory/getInstance "RSA")
                            (RSAPublicKeySpec. (BigInteger. 1 (b64url n)) (BigInteger. 1 (b64url e))))
-    "EC" (let [params (doto (java.security.AlgorithmParameters/getInstance "EC")
-                        (.init (ECGenParameterSpec. (case crv "P-256" "secp256r1" "P-384" "secp384r1"))))
-               spec (.getParameterSpec params java.security.spec.ECParameterSpec)]
+    "EC" (when-let [^ECParameterSpec spec (get @ec-param-specs crv)]
            (.generatePublic (KeyFactory/getInstance "EC")
                             (ECPublicKeySpec. (ECPoint. (BigInteger. 1 (b64url x)) (BigInteger. 1 (b64url y))) spec)))
     nil))
 
+(defn- oversized-content-length? [^HttpResponse$ResponseInfo info ^long max-bytes]
+  (some (fn [^String v]
+          (try
+            (> (Long/parseLong (str/trim v)) max-bytes)
+            (catch NumberFormatException _ false)))
+        (.allValues (.headers info) "content-length")))
+
+(defn- failed-jwks-subscriber [^Throwable err]
+  (let [cf (doto (CompletableFuture.) (.completeExceptionally err))]
+    (reify HttpResponse$BodySubscriber
+      (getBody [_] cf)
+      (onSubscribe [_ sub] (.cancel ^Flow$Subscription sub))
+      (onNext [_ _])
+      (onError [_ _])
+      (onComplete [_]))))
+
+(defn- bounded-jwks-subscriber [^long max-bytes abort-ref]
+  (let [cf (CompletableFuture.)
+        out (ByteArrayOutputStream.)
+        done? (atom false)
+        sub-ref (atom nil)
+        total-ref (atom 0)
+        scratch (byte-array 8192)
+        abort! (fn [^Throwable err]
+                 (when (compare-and-set! done? false true)
+                   (when-let [^Flow$Subscription sub @sub-ref] (.cancel sub))
+                   (.completeExceptionally cf err)))]
+    (reset! abort-ref abort!)
+    (reify HttpResponse$BodySubscriber
+      (getBody [_] cf)
+      (onSubscribe [_ sub]
+        (if @done?
+          (.cancel ^Flow$Subscription sub)
+          (do
+            (reset! sub-ref sub)
+            (if @done?
+              (.cancel ^Flow$Subscription sub)
+              (.request ^Flow$Subscription sub Long/MAX_VALUE)))))
+      (onNext [_ items]
+        (when-not @done?
+          (loop [bufs (seq ^List items)]
+            (when (and bufs (not @done?))
+              (let [^ByteBuffer buf (first bufs)
+                    rem (long (.remaining buf))]
+                (cond
+                  (zero? rem)
+                  (recur (next bufs))
+
+                  (> rem (- max-bytes (long @total-ref)))
+                  (abort! (ex-info (str "JWKS response exceeds " max-bytes " bytes") {}))
+
+                  :else
+                  (do
+                    (loop [left rem]
+                      (when (pos? left)
+                        (let [n (int (min left (long (alength scratch))))]
+                          (.get buf scratch 0 n)
+                          (.write out scratch 0 n)
+                          (recur (- left n)))))
+                    (swap! total-ref + rem)
+                    (recur (next bufs)))))))))
+      (onError [_ t]
+        (when (compare-and-set! done? false true)
+          (.completeExceptionally cf t)))
+      (onComplete [_]
+        (when (compare-and-set! done? false true)
+          (try
+            (.complete cf (String. (.toByteArray out) StandardCharsets/UTF_8))
+            (catch Throwable t
+              (.completeExceptionally cf t))))))))
+
+(defn- bounded-jwks-handler [^long max-bytes abort-ref]
+  (reify HttpResponse$BodyHandler
+    (apply [_ info]
+      (let [status (.statusCode info)]
+        (cond
+          (not (<= 200 status 299))
+          (failed-jwks-subscriber (ex-info (str "HTTP status " status) {}))
+
+          (oversized-content-length? info max-bytes)
+          (failed-jwks-subscriber (ex-info (str "JWKS response exceeds " max-bytes " bytes") {}))
+
+          :else
+          (bounded-jwks-subscriber max-bytes abort-ref))))))
+
 (defn- refetch! [{:keys [jwks-url cache]}]
-  (let [body (try (let [r (.send ^HttpClient @http (-> (HttpRequest/newBuilder (URI/create jwks-url))
-                                                        (.timeout (Duration/ofSeconds 10)) .GET .build)
-                                 (HttpResponse$BodyHandlers/ofString))]
-                    (when-not (<= 200 (.statusCode r) 299)
-                      (throw (ex-info (str "HTTP status " (.statusCode r)) {})))
-                    (.body r))
-                  (catch Exception e
-                    (fail :jwks-fetch-failed (str "fetching the trusted IdP's JWKS failed: " (.getMessage e))
-                          {"0" (.getMessage e)})))
-        keys (into {} (keep (fn [jwk] (when-let [kid (get jwk "kid")]
-                                        (when-let [k (try (jwk->key jwk) (catch Exception _ nil))] [kid k]))))
-                   (get (json/read-str body) "keys"))]
+  (let [keys (try
+               (let [^Duration timeout jwks-fetch-timeout
+                     req (-> (HttpRequest/newBuilder (URI/create jwks-url))
+                             (.timeout timeout)
+                             .GET
+                             .build)
+                     abort-ref (atom nil)
+                     fut (.sendAsync ^HttpClient @http req (bounded-jwks-handler max-jwks-bytes abort-ref))
+                     ^HttpResponse r (try
+                                       (.get fut (.toNanos timeout) TimeUnit/NANOSECONDS)
+                                       (catch TimeoutException _
+                                         (when-let [abort! @abort-ref]
+                                           (abort! (HttpTimeoutException. "request timed out")))
+                                         (.cancel fut true)
+                                         (throw (HttpTimeoutException. "request timed out")))
+                                       (catch ExecutionException e
+                                         (throw (or (.getCause e) e)))
+                                       (catch InterruptedException e
+                                         (when-let [abort! @abort-ref] (abort! e))
+                                         (.cancel fut true)
+                                         (.interrupt (Thread/currentThread))
+                                         (throw e)))
+                     body ^String (.body r)
+                     parsed (jsonista/read-value body strict-jwks-mapper)
+                     _ (when-not (map? parsed)
+                         (throw (ex-info "JWKS response is not a JSON object" {})))
+                     jwks-keys (get parsed "keys")
+                     _ (when-not (sequential? jwks-keys)
+                         (throw (ex-info "JWKS keys field is not an array" {})))]
+                 (into {}
+                       (keep (fn [jwk]
+                               (when (map? jwk)
+                                 (let [kid (get jwk "kid")]
+                                   (when (string? kid)
+                                     (when-let [k (try (jwk->key jwk) (catch Exception _ nil))]
+                                       [kid k]))))))
+                       jwks-keys))
+               (catch Exception e
+                 (let [msg (or (.getMessage e) (some-> (.getCause e) .getMessage) (.getSimpleName (class e)))]
+                   (fail :jwks-fetch-failed (str "fetching the trusted IdP's JWKS failed: " msg) {"0" msg}))))]
     (swap! cache assoc :keys keys :fetched-at (System/currentTimeMillis))))
 
 (defn- key-for [{:keys [cache] :as idp} kid]
@@ -471,15 +623,11 @@
                   (refetch! idp)
                   (when (fresh?) (get-in @cache [:keys kid])))))))))
 
-(defn- der-signature
-  "A JWS ECDSA signature (r and s concatenated) as the DER Java verifies."
-  ^bytes [^bytes raw]
-  (let [half (quot (alength raw) 2)
-        int-der (fn [^bytes b] (let [i (BigInteger. 1 b) bs (.toByteArray i)] (concat [2 (count bs)] bs)))
-        r (int-der (java.util.Arrays/copyOfRange raw 0 half))
-        s (int-der (java.util.Arrays/copyOfRange raw half (alength raw)))
-        body (concat r s)]
-    (byte-array (map unchecked-byte (concat [0x30 (count body)] body)))))
+(defn- claim-epoch [v]
+  (when (number? v)
+    (let [d (double v)]
+      (when (and (Double/isFinite d) (not (neg? d)))
+        d))))
 
 (defn verify-jwt
   "skilj's `verify_jwt`: the subject (and `:valid-until`, epoch seconds) of a
@@ -491,37 +639,42 @@
   (let [parts (str/split jwt #"\." -1)
         malformed #(fail :malformed-jwt (str "the presented JWT is malformed: " %) {"0" %})
         _ (when-not (= 3 (count parts)) (malformed "InvalidToken"))
-        header (try (json/read-str (String. (b64url (first parts)) "UTF-8")) (catch Exception _ (malformed "InvalidToken")))
+        header (try (json/read-str (String. (b64url (first parts)) StandardCharsets/UTF_8)) (catch Exception _ (malformed "InvalidToken")))
         _ (when-not (map? header) (malformed "InvalidToken"))
         kid (or (get header "kid") (fail :jwt-missing-key-id "the presented JWT has no key id (kid) header, so no JWKS entry can verify it"))
         key (or (key-for idp kid)
                 (fail :unknown-signing-key "the presented JWT's key id (kid) doesn't match any key in the trusted IdP's JWKS, even after a refetch"))
-        [java-alg jws-alg] (algorithms algorithm)
+        {:keys [java jws sig-len] :as alg-spec} (algorithms algorithm)
         failed #(fail :jwt-verification-failed (str "the presented JWT failed verification: " %) {"0" %})
-        _ (when-not (= jws-alg (get header "alg")) (failed "InvalidAlgorithm"))
+        _ (when-not (= jws (get header "alg")) (failed "InvalidAlgorithm"))
+        _ (when-not (key-matches-alg? key alg-spec) (failed "InvalidSignature"))
         sig (try (b64url (nth parts 2)) (catch Exception _ (failed "InvalidSignature")))
-        sig (if (str/starts-with? jws-alg "ES") (der-signature sig) sig)
-        ok (try (doto (Signature/getInstance java-alg) (.initVerify ^java.security.PublicKey key)
-                  (.update (.getBytes (str (first parts) "." (second parts)) "UTF-8")))
+        _ (when (and sig-len (not= (long sig-len) (long (alength sig)))) (failed "InvalidSignature"))
+        ok (try (doto (Signature/getInstance java)
+                  (.initVerify ^PublicKey key)
+                  (.update (.getBytes (str (first parts) "." (second parts)) StandardCharsets/UTF_8)))
                 (catch Exception _ nil))
         _ (when-not (and ok (try (.verify ^Signature ok sig) (catch Exception _ false))) (failed "InvalidSignature"))
-        claims (try (json/read-str (String. (b64url (second parts)) "UTF-8")) (catch Exception _ (failed "InvalidToken")))
+        claims (try (json/read-str (String. (b64url (second parts)) StandardCharsets/UTF_8)) (catch Exception _ (failed "InvalidToken")))
+        _ (when-not (map? claims) (failed "InvalidToken"))
         now (quot (System/currentTimeMillis) 1000)
         leeway 60]
     (doseq [c ["exp" "iss" "aud"]]
       (when-not (contains? claims c) (failed (str "Missing required claim: " c))))
-    (when-not (number? (get claims "exp")) (failed "exp is not a number"))
-    (when (< (+ (get claims "exp") leeway) now) (failed "ExpiredSignature"))
-    (when (and (number? (get claims "nbf")) (> (get claims "nbf") (+ now leeway))) (failed "ImmatureSignature"))
-    (when-not (= issuer (get claims "iss")) (failed "InvalidIssuer"))
-    (let [aud (get claims "aud")
-          auds (if (sequential? aud) aud [aud])]
-      (when-not (some (set audiences) auds) (failed "InvalidAudience")))
-    (let [subject (get claims subject-claim)]
-      (when-not (string? subject)
-        (fail :missing-subject-claim (str "the presented JWT's verified claims have no " subject-claim
-                                          " claim to trust as the subject") {"0" subject-claim}))
-      {:subject subject :valid-until (+ (long (get claims "exp")) leeway)})))
+    (let [exp (or (claim-epoch (get claims "exp")) (failed "exp is not a valid timestamp"))]
+      (when (< (+ exp leeway) now) (failed "ExpiredSignature"))
+      (when (contains? claims "nbf")
+        (let [nbf (or (claim-epoch (get claims "nbf")) (failed "nbf is not a valid timestamp"))]
+          (when (> nbf (+ now leeway)) (failed "ImmatureSignature"))))
+      (when-not (= issuer (get claims "iss")) (failed "InvalidIssuer"))
+      (let [aud (get claims "aud")
+            auds (if (sequential? aud) aud [aud])]
+        (when-not (some (set audiences) auds) (failed "InvalidAudience")))
+      (let [subject (get claims subject-claim)]
+        (when-not (string? subject)
+          (fail :missing-subject-claim (str "the presented JWT's verified claims have no " subject-claim
+                                            " claim to trust as the subject") {"0" subject-claim}))
+        {:subject subject :valid-until (+ (long (min max-valid-until-epoch exp)) leeway)}))))
 
 (defn role-for-jwt
   "The active Role whose external subject the verified JWT names; throws

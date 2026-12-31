@@ -8,6 +8,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [next.jdbc :as jdbc]
+            [skilj.agent :as agent]
             [skilj.blind :as blind]
             [skilj.core :as skilj]
             [skilj.db :as db]
@@ -174,6 +175,31 @@
    (fn []
      (doseq [[n code config] breakages]
        (is (= code (start-error (assoc config :database-url gt/*url*))) (str n ": start! refuses it alike"))))))
+
+(deftest agent-endpoint-url-hardening-refused-by-doctor-and-start
+  (let [urls ["https://x.example:0/v1/mcp"
+              "https://x.example:65536/v1/mcp"
+              "https://[:::]/v1/mcp"
+              "https://[0:0:0:0:0:0:0:1]/v1/mcp"
+              "https://127.1/v1/mcp"
+              "https://0177.0.0.1/v1/mcp"
+              "https://x\"y.example/v1/mcp"
+              "https://x\uff02y.example/v1/mcp"]
+        cfg (fn [url] {:contexts {"people" (people)} :agent-endpoint {:url url} :identity-provider {}})]
+    (doseq [url urls]
+      (let [report (doctor/doctor (cfg url) {:check-database? false})]
+        (is (contains? (codes report :error) "agent_endpoint_url_invalid")
+            (str (pr-str url) ":\n" (doctor/report-text report)))
+        (is (doctor/has-errors? report) (pr-str url))
+        (is (= [:agent-endpoint-url-invalid]
+               (mapv :code (agent/endpoint-refusals {:url url} {})))
+            (pr-str url))))
+    (gt/fresh-database
+     (fn []
+       (doseq [url urls]
+         (is (= "agent_endpoint_url_invalid"
+                (start-error (assoc (cfg url) :database-url gt/*url*)))
+             (str (pr-str url) ": start! refuses it alike")))))))
 
 (deftest every-problem-is-reported-in-one-run-each-once
   (let [report (doctor/doctor

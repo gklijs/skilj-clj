@@ -10,6 +10,7 @@
             [org.httpkit.server :as hk]
             [skilj.core :as skilj]
             [skilj.db :as db]
+            [skilj.graphql :as graphql]
             [skilj.graphql.federation]
             [skilj.graphql.ws :as gql-ws]
             [skilj.ids :as ids]
@@ -21,7 +22,8 @@
   (:import (com.sun.net.httpserver HttpHandler HttpServer)
            (java.net InetSocketAddress)
            (java.security KeyPairGenerator Signature)
-           (java.security.interfaces RSAPublicKey)
+           (java.security.interfaces ECPublicKey RSAPublicKey)
+           (java.security.spec ECGenParameterSpec)
            (java.util Base64)))
 
 (def ^:private admin-url (System/getenv "SKILJ_TEST_DATABASE_URL"))
@@ -795,3 +797,110 @@
                             [:send (nest 50000)]
                             [:recv 1]])))
         (finally ((:stop server)))))))
+
+(deftest malformed-ecdsa-jwt-returns-auth-error-not-500
+  (let [fixed-bytes (fn [^BigInteger n ^long len]
+                      (let [bs (.toByteArray n)
+                            out (byte-array len)]
+                        (if (> (alength bs) len)
+                          (System/arraycopy bs (- (alength bs) len) out 0 len)
+                          (System/arraycopy bs 0 out (- len (alength bs)) (alength bs)))
+                        out))
+        ec-jwk (fn [kid crv coord-len kp]
+                 (let [^ECPublicKey pub (.getPublic kp)
+                       w (.getW pub)]
+                   {"kty" "EC" "use" "sig" "kid" kid "crv" crv
+                    "x" (b64 (fixed-bytes (.getAffineX w) coord-len))
+                    "y" (b64 (fixed-bytes (.getAffineY w) coord-len))}))
+        sign-bytes (fn [java-alg kp ^String input]
+                     (let [sig (doto (Signature/getInstance java-alg)
+                                 (.initSign (.getPrivate kp))
+                                 (.update (.getBytes input "UTF-8")))]
+                       (.sign sig)))
+        zero-pad (fn [^bytes raw]
+                   (let [half (quot (alength raw) 2)
+                         out (byte-array (+ 2 (alength raw)))]
+                     (System/arraycopy raw 0 out 1 half)
+                     (System/arraycopy raw half out (+ 2 half) half)
+                     out))
+        run (fn []
+              (let [p256 (.generateKeyPair (doto (KeyPairGenerator/getInstance "EC")
+                                             (.initialize (ECGenParameterSpec. "secp256r1"))))
+                    p384 (.generateKeyPair (doto (KeyPairGenerator/getInstance "EC")
+                                             (.initialize (ECGenParameterSpec. "secp384r1"))))
+                    jwks-body (json/write-str {"keys" [(ec-jwk "p256" "P-256" 32 p256)
+                                                       (ec-jwk "p384" "P-384" 48 p384)]})
+                    server (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+                    jwks-url (str "http://127.0.0.1:" (do (.createContext server "/jwks.json"
+                                                                           (reify HttpHandler
+                                                                             (handle [_ ex]
+                                                                               (let [bs (.getBytes jwks-body "UTF-8")]
+                                                                                 (.sendResponseHeaders ex 200 (alength bs))
+                                                                                 (with-open [o (.getResponseBody ex)] (.write o bs))))))
+                                                           (.start server)
+                                                           (.getPort (.getAddress server)))
+                                  "/jwks.json")
+                    app (try
+                          (skilj/start! {:database-url *url*
+                                         :contexts {"wallet" wallet/context}
+                                         :background? false
+                                         :identity-provider {:jwks-url jwks-url
+                                                             :issuer "test-issuer"
+                                                             :audiences ["skilj"]
+                                                             :algorithm :es256}})
+                          (catch Throwable t
+                            (.stop server 0)
+                            (throw t)))
+                    handler (graphql/handler app)
+                    exp (+ 3600 (quot (System/currentTimeMillis) 1000))
+                    claims {"iss" "test-issuer" "aud" "skilj" "sub" "alice" "exp" exp}
+                    hdr {"typ" "JWT" "alg" "ES256" "kid" "p256"}
+                    hdr-b64 (b64 (.getBytes (json/write-str hdr) "UTF-8"))
+                    claims-b64 (b64 (.getBytes (json/write-str claims) "UTF-8"))
+                    sign-input (str hdr-b64 "." claims-b64)
+                    raw-p256 (sign-bytes "SHA256withECDSAinP1363Format" p256 sign-input)
+                    der-p256 (sign-bytes "SHA256withECDSA" p256 sign-input)
+                    post (fn [token]
+                           (try
+                             (let [resp (handler {:method "POST" :path "/graphql"
+                                                  :headers {"content-type" "application/json"
+                                                            "authorization" (str "Bearer " token)}
+                                                  :body "{\"query\":\"{ boundedContexts { name } }\"}"})]
+                               {:status (:status resp)
+                                :code (get-in (json/read-str (:body resp)) ["errors" 0 "extensions" "code"])})
+                             (catch Exception e
+                               {:thrown (class e) :message (.getMessage e)})))]
+                (try
+                  (testing "sanity: valid ES256 P1363 JWT passes verification"
+                    (is (= {:status 200 :code "unrecognised_subject"}
+                           (post (str sign-input "." (b64 raw-p256))))))
+                  (doseq [[label token]
+                          [["non-object JSON claims 123"
+                            (let [inp (str hdr-b64 "." (b64 (.getBytes "123" "UTF-8")))]
+                              (str inp "." (b64 (sign-bytes "SHA256withECDSAinP1363Format" p256 inp))))]
+                           ["zero-padded 66-byte ES256 signature"
+                            (str sign-input "." (b64 (zero-pad raw-p256)))]
+                           ["non-numeric nbf claim"
+                            (let [inp (str hdr-b64 "." (b64 (.getBytes (json/write-str (assoc claims "nbf" "bad")) "UTF-8")))]
+                              (str inp "." (b64 (sign-bytes "SHA256withECDSAinP1363Format" p256 inp))))]
+                           ["empty signature"
+                            (str sign-input "." (b64 (byte-array 0)))]
+                           ["1-byte signature"
+                            (str sign-input "." (b64 (byte-array [1])))]
+                           ["odd-length 63-byte signature"
+                            (str sign-input "." (b64 (byte-array 63)))]
+                           ["odd-length 65-byte signature"
+                            (str sign-input "." (b64 (byte-array 65)))]
+                           ["DER-encoded ES256 signature"
+                            (str sign-input "." (b64 der-p256))]
+                           ["wrong-curve P-384 JWK under ES256"
+                            (let [inp (str (b64 (.getBytes (json/write-str {"typ" "JWT" "alg" "ES256" "kid" "p384"}) "UTF-8"))
+                                           "." claims-b64)]
+                              (str inp "." (b64 (sign-bytes "SHA256withECDSAinP1363Format" p384 inp))))]]]
+                    (is (= {:status 200 :code "jwt_verification_failed"}
+                           (post token))
+                        label))
+                  (finally
+                    (skilj/stop! app)
+                    (.stop server 0)))))]
+    (if *url* (run) (fresh-database run))))

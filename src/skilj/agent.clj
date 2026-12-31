@@ -30,7 +30,7 @@
 
 ;; --- configuration -------------------------------------------------------------------
 
-(def ^:private default-ports {"https" "443" "http" "80" "ftp" "21" "ws" "80" "wss" "443"})
+(def ^:private default-ports {"https" 443 "http" 80 "ftp" 21 "ws" 80 "wss" 443})
 
 (defn- percent-encode
   "The characters a URL parser (WHATWG) percent-encodes in a path."
@@ -59,6 +59,107 @@
          (str/join "/")
          (str "/"))))
 
+(defn- canonical-ipv4? [s]
+  (let [parts (str/split s #"\." -1)]
+    (and (= 4 (count parts))
+         (every? #(and (re-matches #"0|[1-9][0-9]{0,2}" %)
+                       (<= (Integer/parseInt %) 255))
+                 parts))))
+
+(defn- ends-in-a-number? [labels]
+  (boolean (re-matches #"[0-9]+|0[xX][0-9A-Fa-f]*" (peek labels))))
+
+(defn- allowed-ascii-host-char? [ch]
+  (let [c (int ch)]
+    (or (<= (int \A) c (int \Z))
+        (<= (int \a) c (int \z))
+        (<= (int \0) c (int \9))
+        (= c (int \.))
+        (= c (int \_))
+        (= c (int \-)))))
+
+(defn- parse-ipv6-side [part allow-ipv4?]
+  (if (= "" part)
+    []
+    (let [parts (str/split part #":" -1)
+          last-idx (dec (count parts))]
+      (when-not (some #(= "" %) parts)
+        (loop [i 0 acc []]
+          (if (= i (count parts))
+            acc
+            (let [piece (nth parts i)]
+              (if (and allow-ipv4? (= i last-idx) (str/includes? piece "."))
+                (when (canonical-ipv4? piece)
+                  (let [[a b c d] (map #(Integer/parseInt %) (str/split piece #"\." -1))]
+                    (recur (inc i)
+                           (conj acc
+                                 (bit-or (bit-shift-left a 8) b)
+                                 (bit-or (bit-shift-left c 8) d)))))
+                (when (re-matches #"[0-9A-Fa-f]{1,4}" piece)
+                  (recur (inc i) (conj acc (Integer/parseInt piece 16))))))))))))
+
+(defn- parse-ipv6 [s]
+  (when-not (str/includes? s ":::")
+    (let [halves (str/split s #"::" -1)]
+      (case (count halves)
+        1 (let [groups (parse-ipv6-side (first halves) true)]
+            (when (and groups (= 8 (count groups))) groups))
+        2 (let [left (parse-ipv6-side (first halves) false)
+                right (parse-ipv6-side (second halves) true)]
+            (when (and left right (< (+ (count left) (count right)) 8))
+              (into (into left (repeat (- 8 (count left) (count right)) 0)) right)))
+        nil))))
+
+(defn- format-ipv6 [groups]
+  (let [[best-start best-len]
+        (loop [i 0 cur-start nil cur-len 0 best-start -1 best-len 0]
+          (cond
+            (= i 8) (if (> cur-len best-len) [cur-start cur-len] [best-start best-len])
+            (zero? (nth groups i)) (recur (inc i) (or cur-start i) (inc cur-len) best-start best-len)
+            (> cur-len best-len) (recur (inc i) nil 0 cur-start cur-len)
+            :else (recur (inc i) nil 0 best-start best-len)))
+        hex #(Integer/toHexString %)]
+    (if (>= best-len 2)
+      (str (str/join ":" (map hex (subvec groups 0 best-start)))
+           "::"
+           (str/join ":" (map hex (subvec groups (+ best-start best-len)))))
+      (str/join ":" (map hex groups)))))
+
+(defn- normalize-ipv6 [host]
+  (when (and (str/starts-with? host "[") (str/ends-with? host "]"))
+    (some-> (subs host 1 (dec (count host)))
+            parse-ipv6
+            format-ipv6
+            (->> (format "[%s]")))))
+
+(defn- normalize-host [host]
+  (cond
+    (nil? host) nil
+    (str/starts-with? host "[") (normalize-ipv6 host)
+    (or (empty? host)
+        (some (fn [ch] (and (< (int ch) 128) (not (allowed-ascii-host-char? ch)))) host)) nil
+    :else
+    (when-let [ascii (try (java.net.IDN/toASCII host)
+                          (catch IllegalArgumentException _ nil))]
+      (when (and (seq ascii) (every? allowed-ascii-host-char? ascii))
+        (let [lower (str/lower-case ascii)
+              raw-labels (str/split lower #"\." -1)
+              labels (if (and (> (count raw-labels) 1) (= "" (peek raw-labels)))
+                       (pop raw-labels)
+                       raw-labels)]
+          (when (and (every? (fn [label]
+                               (and (seq label)
+                                    (not (str/starts-with? label "-"))
+                                    (not (str/ends-with? label "-"))))
+                             labels)
+                     (or (not (ends-in-a-number? labels))
+                         (canonical-ipv4? lower)))
+            lower))))))
+
+(defn- normalize-port [scheme port-num]
+  (when (and port-num (not= port-num (default-ports scheme)))
+    (str port-num)))
+
 (defn- url-problem
   "Why `url` can't be the endpoint's public URL (skilj's
   `check_endpoint_url`), or nil. The text itself is the metadata's resource
@@ -67,14 +168,14 @@
   (let [[_ scheme authority raw-path query fragment]
         (re-matches #"(?s)([A-Za-z][A-Za-z0-9+.-]*)://([^/?#\\]*)([^?#]*)(\?[^#]*)?(#.*)?" url)
         [_ user-info host port] (some->> authority (re-matches #"(?s)(?:(.*)@)?(\[[0-9A-Fa-f:.]+\]|[^\[\]:@\s<>^|%]+)(?::(\d*))?"))
-        ascii-host (when host
-                     (try (if (str/starts-with? host "[") host (java.net.IDN/toASCII host))
-                          (catch IllegalArgumentException _ nil)))]
-    (if (nil? ascii-host)
-      "isn't an absolute URL"
+        host' (normalize-host host)
+        port-num (when (seq port) (bigint port))]
+    (cond
+      (nil? host') "isn't an absolute URL"
+      (and port-num (not (<= 1 port-num 65535))) "has a port outside 1..65535"
+      :else
       (let [scheme' (str/lower-case scheme)
-            host' (str/lower-case ascii-host)
-            port' (when (and (seq port) (not= port (default-ports scheme'))) (str (bigint port)))
+            port' (normalize-port scheme' port-num)
             path' (if (= "" raw-path) "/" (normal-path raw-path))
             normal (str scheme' "://" (when user-info (str user-info "@")) host' (when port' (str ":" port'))
                         path' query fragment)]

@@ -11,6 +11,7 @@
     skilj.tokens-test
     skilj.filters-test
     skilj.rest-body-test
+    skilj.access-test
     skilj.timestamp-test
     skilj.slow-commands-test
     skilj.integration-test

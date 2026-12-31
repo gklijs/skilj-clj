@@ -293,7 +293,7 @@ listed here as a gap.
   `OnlyMarkedCommandTypesAreTools`, a tenant's under its own name, and
   `SameAuthorisationAsDirectSubmission`. Startup refuses a marked type that can't be a tool
   (`agent_tool_refused`). With the endpoint's `:url` (`agent_endpoint_url`, refused as skilj
-  refuses it) it serves the OAuth protected-resource metadata and accepts only JWTs issued
+  refuses it, with the stricter port and host checks under Known deviations) it serves the OAuth protected-resource metadata and accepts only JWTs issued
   for that URL. Checked against the Rust demo server's endpoint, status, headers and body
   text (`scripts/agent-conformance.sh`).
 - The read-only MCP server for debugging (skilj's `skilj::mcp::run`, docs/architecture.md §262,
@@ -444,7 +444,13 @@ listed here as a gap.
 
 ## Not yet
 
-Nothing skilj implements.
+- `ApplyTemplateRegistrations` on `ResyncBoundedContextFromTemplate` does not yet keep a
+  tenant projection's existing non-null `requires_capability` and `owner_tag_key`
+  backfill-only on resync (added upstream in `SkilJ#334`).
+- `ReconcileProjectionAtStartup` does not yet retain stored projection
+  `requires_capability` and `owner_tag_key` protections when the process declaration
+  omits them, and `skilj-clj` does not yet match `SkilJ#334`'s stored projection
+  `owner_tag_key` and `requires_capability` enforcement on reads and folds.
 
 ## Known deviations
 
@@ -537,3 +543,16 @@ Nothing skilj implements.
   filesystems without hard links (`vfat`, CIFS, some FUSE mounts), it falls back to a
   non-replacing `Files/move`, avoiding partial or torn files while sharing Rust
   `KeyFileProvider::create_file`'s existence-check-then-rename window there.
+- `skilj.access/refetch!` caps JWKS HTTP responses at 2 MiB (2,097,152 bytes) via a
+  `Content-Length` check and a bounded `HttpResponse$BodySubscriber` under a total
+  10-second header-and-body timeout (`jwks-fetch-timeout`), failing closed with
+  `:jwks-fetch-failed` on oversized, stalled, malformed, or non-object responses (and when
+  `keys` is not an array), where Rust `skilj`'s `JwksCache::refetch` reads without a body
+  cap.
+- `:agent-endpoint` `:url` validation (`skilj.agent/options` and
+  `skilj.agent/endpoint-refusals`) rejects ports outside `1..65535` (including port `0`),
+  malformed or non-canonical IPv6 and numeric IPv4 literals, leading or trailing label
+  hyphens, and non-LDH/underscore ASCII host characters (including `"`, both before and
+  after `IDN/toASCII`), narrowing Rust `skilj`'s `url` crate (`url` 2.5.9 / `idna` 1.1.0
+  `AsciiDenyList::URL`, which denies only `0x00..=0x20`, `0x7F`, and `"%#/:<>?@[\\]^|"`,
+  allows `Hyphens::Allow`, and permits port `0`).

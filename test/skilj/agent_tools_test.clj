@@ -79,3 +79,109 @@
       (is (= :agent-endpoint-url-invalid (refused bad {})) (pr-str bad)))
     (is (= :invalid-config (try (agent/options {:uri "https://x.example/v1/mcp"} {})
                                 (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e))))))))
+
+(deftest endpoint-url-hardening
+  (let [opt-err (fn [url idp]
+                  (try (agent/options {:url url} idp) nil
+                       (catch clojure.lang.ExceptionInfo e (:skilj/error (ex-data e)))))
+        rejected ["https://x.example:0/v1/mcp"
+                  "https://x.example:00/v1/mcp"
+                  "https://x.example:65536/v1/mcp"
+                  "https://x.example:999999999999999999999999999999/v1/mcp"
+                  "https://x.example:0443/v1/mcp"
+                  "https://x.example:08080/v1/mcp"
+                  "https://x.example:443/v1/mcp"
+                  "http://localhost:80/v1/mcp"
+                  "https://x.example:/v1/mcp"
+                  "https://x.example:abc/v1/mcp"
+                  "https://x.example:-1/v1/mcp"
+                  ;; IPv6 malformed and non-canonical forms
+                  "https://[:::]/v1/mcp"
+                  "https://[::::]/v1/mcp"
+                  "https://[1::2::3]/v1/mcp"
+                  "https://[1:2:3:4:5:6:7]/v1/mcp"
+                  "https://[1:2:3:4:5:6:7:8:9]/v1/mcp"
+                  "https://[1:2:3:4::5:6:7:8]/v1/mcp"
+                  "https://[1:2:3:4:5:6:7:1.2.3.4]/v1/mcp"
+                  "https://[1.2.3.4::1]/v1/mcp"
+                  "https://[::1.2.3.04]/v1/mcp"
+                  "https://[::256.0.0.1]/v1/mcp"
+                  "https://[::1.2.3.4.]/v1/mcp"
+                  "https://[:1::2]/v1/mcp"
+                  "https://[1::2:]/v1/mcp"
+                  "https://[00001::1]/v1/mcp"
+                  "https://[]/v1/mcp"
+                  "https://[0:0:0:0:0:0:0:1]/v1/mcp"
+                  "https://[2001:DB8::1]/v1/mcp"
+                  "https://[2001:0db8::1]/v1/mcp"
+                  "https://[2001:db8::0:1]/v1/mcp"
+                  "https://[2001:db8:0:1:0:0:1:1]/v1/mcp"
+                  "https://[2001:db8:0:0:1:0:0:1]/v1/mcp"
+                  "https://[::1:2:3:4:5:6:7]/v1/mcp"
+                  "https://[::ffff:192.0.2.128]/v1/mcp"
+                  ;; Numeric and malformed IPv4 hosts
+                  "https://127.1/v1/mcp"
+                  "https://2130706433/v1/mcp"
+                  "https://0177.0.0.1/v1/mcp"
+                  "https://127.0.0.01/v1/mcp"
+                  "https://0x7f.0.0.1/v1/mcp"
+                  "https://0x7f000001/v1/mcp"
+                  "https://127.0.0.1./v1/mcp"
+                  "https://256.0.0.1/v1/mcp"
+                  "https://1.2.3.4.5/v1/mcp"
+                  "https://example.123/v1/mcp"
+                  "https://foo.0x/v1/mcp"
+                  "https://foo.0x1a/v1/mcp"
+                  ;; Forbidden, non-LDH/underscore, and non-normal IDN hosts
+                  "https://x\"y.example/v1/mcp"
+                  "https://x'y.example/v1/mcp"
+                  "https://x`y.example/v1/mcp"
+                  "https://x{y}.example/v1/mcp"
+                  "https://x;y.example/v1/mcp"
+                  "https://x,y.example/v1/mcp"
+                  "https://x(y).example/v1/mcp"
+                  "https://x!y.example/v1/mcp"
+                  "https://x+y.example/v1/mcp"
+                  "https://x=y.example/v1/mcp"
+                  "https://x~y.example/v1/mcp"
+                  "https://x%22y.example/v1/mcp"
+                  "https://x\u0000y.example/v1/mcp"
+                  "https://x\u007fy.example/v1/mcp"
+                  "https://x\uff02y.example/v1/mcp"
+                  "https://x\uff0fy.example/v1/mcp"
+                  "https://./v1/mcp"
+                  "https://-bad.example/v1/mcp"
+                  "https://bad-.example/v1/mcp"
+                  "https://x..y.example/v1/mcp"
+                  "https://.x.example/v1/mcp"
+                  "https://m\u00fcnchen.example/v1/mcp"
+                  ;; Non-loopback plain http
+                  "http://0.0.0.0/v1/mcp"]
+        accepted ["https://x.example:1/v1/mcp"
+                  "https://x.example:8443/v1/mcp"
+                  "https://x.example:65535/v1/mcp"
+                  "https://x.example:80/v1/mcp"
+                  "https://[::]/v1/mcp"
+                  "https://[::1]/v1/mcp"
+                  "https://[2001:db8:0:1:1:1:1:1]/v1/mcp"
+                  "https://[2001:db8::1:0:0:1]/v1/mcp"
+                  "https://[2001:db8:0:1::1:1]/v1/mcp"
+                  "https://[::ffff:c000:280]/v1/mcp"
+                  "https://192.0.2.1/v1/mcp"
+                  "http://127.0.0.1/v1/mcp"
+                  "https://0.0.0.0/v1/mcp"
+                  "https://a1.example/v1/mcp"
+                  "https://my_service.example/v1/mcp"
+                  "https://xn--mnchen-3ya.example/v1/mcp"
+                  "https://x.example./v1/mcp"]]
+    (doseq [bad rejected]
+      (is (= :agent-endpoint-url-invalid (opt-err bad {})) (pr-str bad))
+      (is (= [:agent-endpoint-url-invalid] (mapv :code (agent/endpoint-refusals {:url bad} {})))
+          (str "endpoint-refusals " (pr-str bad))))
+    (doseq [bad ["https://x.example:0/v1/mcp" "https://x\"y.example/v1/mcp" "https://x\uff02y.example/v1/mcp"]]
+      (is (= [:agent-endpoint-url-invalid :agent-endpoint-needs-identity-provider]
+             (mapv :code (agent/endpoint-refusals {:url bad} nil)))
+          (str "endpoint-refusals without idp " (pr-str bad))))
+    (doseq [ok accepted]
+      (is (= {:url ok} (agent/options {:url ok} {})) (pr-str ok))
+      (is (nil? (agent/endpoint-refusals {:url ok} {})) (str "endpoint-refusals " (pr-str ok))))))
